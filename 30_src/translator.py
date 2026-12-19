@@ -526,7 +526,7 @@ def main():
     ap.add_argument("--sample-test", type=int, default=None, help="随机抽取 N 条做试跑对比（不写正式输出）")
     ap.add_argument("--scan-only", action="store_true", help="仅做语种与过滤扫描，不启动模型")
     ap.add_argument("--fresh", action="store_true", help="忽略已有断点，从头翻译")
-    ap.add_argument("--extract-from", default=None, help="直接从游戏根目录提取原文 JSON 再翻译（免 MTool）")
+    ap.add_argument("--extract-from", default=None, help="直接从游戏根目录提取原文 JSON 再翻译")
     ap.add_argument("--game-dir", default=None, help="翻译完成后直接无损安装补丁到指定游戏目录")
     ap.add_argument("--patch-engine", choices=("auto", "renpy", "nwjs", "all", "none"), default=None, help="补丁引擎模式（默认跟随 config.json）")
     args = ap.parse_args()
@@ -727,7 +727,7 @@ def main():
     with open(report_path, "w", encoding="utf-8") as f:
         json.dump(report, f, ensure_ascii=False, indent=2)
 
-    # 自动生成免 MTool 补丁包（或直接安装到指定游戏目录）
+    # 自动生成便携中文补丁包（或直接安装到指定游戏目录）
     patch_mode = args.patch_engine if args.patch_engine is not None else cfg.auto_build_patch
     patch_outputs: List[str] = []
     if args.game_dir:
@@ -746,7 +746,7 @@ def main():
     print(f"[DONE] 输出已保存: {out_path}", flush=True)
     print(f"       已翻译 {changed:,} 条 | 本次耗时 {elapsed:.1f}s | 异常/回退 {run_stats['failed']} 条", flush=True)
     for po in patch_outputs:
-        print(f"       免MTool补丁: {po}", flush=True)
+        print(f"       游戏补丁包: {po}", flush=True)
     print(f"       抽样对照: {sample_path}", flush=True)
     print(f"       复核清单: {review_path}", flush=True)
     print("=" * 64, flush=True)

@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""免 MTool 游戏原文提取器（纯 Python 标准库，零重依赖）。
+"""游戏原文提取器（纯 Python 标准库，零重依赖；输出兼容 MTool ManualTransFile.json 格式）。
 
 支持引擎：
 1. RPG Maker MV / MZ（www/data/*.json 或 data/*.json）
@@ -7,7 +7,7 @@
 3. TyranoBuilder / TyranoScript（data/scenario/*.ks）
 4. Twine / SugarCube（入口 HTML 内 <tw-passagedata>）
 
-输出标准 {原文: 原文} JSON，可直接送入本地高速翻译器与免 MTool 补丁器。
+输出标准 {原文: 原文} JSON（兼容 MTool 译文格式），可直接送入本地翻译器与无损补丁器。
 """
 from __future__ import annotations
 
@@ -327,7 +327,7 @@ def _iter_rpa_scripts(rpa_path: str, warnings: List[str]) -> Iterable[Tuple[str,
                 offset = int(parts[1], 16)
                 key = 0
             else:
-                warnings.append(f"跳过非标准/加密归档 {os.path.basename(rpa_path)}（若缺失文本请改用 MTool 导出）")
+                warnings.append(f"跳过非标准/加密归档 {os.path.basename(rpa_path)}（若缺失文本可导入 MTool 导出的 JSON）")
                 return
 
             f.seek(offset)
@@ -772,9 +772,9 @@ def detect_extractable_engine(game_dir: str) -> str:
         return "twine"
 
     raise RuntimeError(
-        f"未识别到支持免 MTool 直接提取原文的游戏引擎: {game_dir}\n"
+        f"未识别到支持直接提取原文的游戏引擎: {game_dir}\n"
         "当前支持原生提取：Ren'Py、RPG Maker MV/MZ、TyranoBuilder、Twine。\n"
-        "若是 Unity / RPG Maker XP & VX Ace / 加密打包游戏，请先用 MTool 导出 ManualTransFile.json 后直接导入翻译。"
+        "若是 Unity / RPG Maker XP & VX Ace / 加密打包游戏，可导入 MTool 导出的 ManualTransFile.json 进行翻译。"
     )
 
 
@@ -801,7 +801,7 @@ def extract_from_game_dir(
     if not items:
         raise RuntimeError(
             f"未能从 {game_dir} ({engine}) 提取到有效原文"
-            + (f"（提示: {'; '.join(warnings[:3])}）" if warnings else "，可能是加密打包版本，请改用 MTool 导出。")
+            + (f"（提示: {'; '.join(warnings[:3])}）" if warnings else "，可能是加密打包版本，建议导入 MTool 导出的 JSON 进行翻译。")
         )
 
     if out_json_path is None:
@@ -826,7 +826,7 @@ def extract_from_game_dir(
 
 
 def main():
-    ap = argparse.ArgumentParser(description="免 MTool 原生游戏原文提取器（Ren'Py / RPG Maker MV&MZ / Tyrano / Twine）")
+    ap = argparse.ArgumentParser(description="原生游戏原文提取器（Ren'Py / RPG Maker MV&MZ / Tyrano / Twine，兼容 MTool JSON 格式）")
     ap.add_argument("game_dir", help="游戏根目录路径")
     ap.add_argument("--out", default=None, help="输出 JSON 路径（默认 00_input/<游戏名>_extracted.json）")
     args = ap.parse_args()

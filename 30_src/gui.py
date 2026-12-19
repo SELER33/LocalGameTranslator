@@ -3,7 +3,7 @@
 特点：
 - 绿色单文件展开：所有目录、模型、运行时与缓存严格落在程序所在目录；
 - 右上角内置「使用说明书」与「游戏类型与补丁说明」随时查阅；
-- 支持自动硬件检测（CUDA/Vulkan/CPU）+ 多源测速展开 + 高速并发翻译 + 免 MTool 补丁安装/卸载。
+- 支持自动硬件检测（CUDA/Vulkan/CPU）+ 多源测速展开 + 高速并发翻译 + 无损补丁安装/卸载（兼容 MTool 文件格式）。
 """
 from __future__ import annotations
 
@@ -60,26 +60,26 @@ from .translator import (
 # ============================================================================
 USER_MANUAL_TEXT = """【一、什么是“基地车模式”？】
 本程序采用单文件绿色免安装设计：把本 exe 放进任意空文件夹双击，程序会自动在同级目录展开以下结构，不往 C 盘或系统目录写入垃圾文件：
-  • 00_input\\   ：放 MTool 导出的待翻译 JSON（如 ManualTransFile.json）
+  • 00_input\\   ：存放待翻译 JSON（支持本工具提取文件及 MTool 导出的 ManualTransFile.json）
   • 10_model\\   ：存放本地翻译模型（HY-MT1.5-1.8B GGUF）
   • 20_env\\     ：存放自动匹配的 llama.cpp 显卡加速引擎
   • 40_work\\    ：按文件哈希隔离的断点缓存（换新游戏绝不串行）
-  • 50_output\\  ：输出译文 .zh.json 及免 MTool 补丁包
+  • 50_output\\  ：输出译文 .zh.json（兼容 MTool 格式）及便携补丁包
   • 60_logs\\    ：运行报告、抽样对照与待复核异常清单
 
-【二、两种使用流程（推荐方式 A 全程免 MTool）】
+【二、两种使用流程（参照 MTool 思路开发，支持原生一条龙与兼容导入）】
 
-  ★ 方式 A：一条龙全自动汉化（Ren'Py / RPG Maker MV&MZ / Tyrano / Twine 适用，全程无需 MTool）
+  ★ 方式 A：一条龙全自动汉化（适用 Ren'Py / RPG Maker MV&MZ / Tyrano / Twine）
     第 1 步（仅首次）：点击「一键展开部署」，自动识别显卡并从最快镜像下载推理引擎与 HY-MT1.5 模型。
     第 2 步：在下方第 3 栏选中「游戏根目录」，直接点击「一条龙汉化（提取→翻译→打补丁）」：
       • 自动提取纯净原文到 00_input\\（自动跳过 Ren'Py 的 tl/ 多语包与 RPG Maker 的插件代码）；
       • 自动识别游戏第一源语言（英/日等）并高速并发翻译；
-      • 翻完自动向游戏目录安装无损中文补丁，并生成 uninstall_zh_patch.bat 一键还原脚本！
+      • 翻完自动向游戏目录安装无损中文补丁，并生成 uninstall_zh_patch.bat 一键还原脚本。
 
-  ★ 方式 B：导入外部 / MTool 导出的 ManualTransFile.json（适用于所有游戏兜底）
-    第 1 步：用 MTool 加载游戏 →「翻译」页 →「为外部翻译导出文本」，在游戏根目录得到 ManualTransFile.json。
+  ★ 方式 B：导入外部翻译文件（完整兼容 MTool 导出的 ManualTransFile.json）
+    第 1 步：可将 MTool 导出的 ManualTransFile.json（或其他 {原文: 原文} JSON）放入 00_input\\。
     第 2 步：在第 2 栏选中该 JSON → 点击「开始翻译」（自动跳过西语/已有中文/代码，支持随时停止与断点续跑）。
-    第 3 步：在第 3 栏选中游戏根目录 → 点击「安装中文补丁」即可直接启动游戏本体游玩。
+    第 3 步：译文输出在 50_output\\*.zh.json，既可在第 3 栏一键安装为本地无损补丁，也可直接导回 MTool 使用。
 
 【三、术语表（glossary.json）怎么用？】
 点击界面下方「编辑术语表」即可修改根目录下的 glossary.json：
@@ -100,13 +100,13 @@ USER_MANUAL_TEXT = """【一、什么是“基地车模式”？】
   3. 本工具内置的 HY-MT1.5 属于专用翻译模型，不缺汉字、对成人/口语对白无拒答、且严格校验 %s/{0}/[name] 等占位符，极少数异常条会自动回退原文并记入 60_logs\\*_review.txt。
 """
 
-ENGINE_GUIDE_TEXT = """【本工具免 MTool 补丁支持的引擎类型与工作原理】
+ENGINE_GUIDE_TEXT = """【支持的游戏引擎类型与补丁工作原理】
 
 ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
-1. Ren'Py 视觉小说引擎（原生直挂 · 完全免解包）
+1. Ren'Py 视觉小说引擎（原生直挂 · 无需解包）
 ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
 • 如何判断：游戏根目录下有 game\\ 和 renpy\\ 文件夹（里面常见 .rpa / .rpyc / .rpy 文件）。
-• 原文提取（免 MTool）：纯 Python 只读解析标准 RPA-2/3 归档（不解压音视频）+ 安全无执行读取 .rpyc AST + 扫描 .rpy，自动跳过 tl\\ 多语包，比 MTool 导出更干净。仅极少数魔改加密 .rpa 需回退 MTool 导出。
+• 原文提取：纯 Python 只读解析标准 RPA-2/3 归档（不解压音视频）+ 安全无执行读取 .rpyc AST + 扫描 .rpy，自动跳过 tl\\ 多语包。少数魔改加密 .rpa 可搭配 MTool 导出后导入本工具翻译。
 • 补丁原理：
   1) 向 game\\ 写入精简译文词典 zh_patch.json（只含实际译文，不含代码键）与轻量脚本 z_zh_patch.rpy；
   2) 通过 Ren'Py 官方钩子 config.replace_text 与 config.say_menu_text_filter 在文本显示前实时替换为中文，支持外层 {i}...{/i} 标签与多行自动匹配，且与游戏原有钩子链式兼容；
@@ -117,7 +117,7 @@ ENGINE_GUIDE_TEXT = """【本工具免 MTool 补丁支持的引擎类型与工�
 2. NW.js — RPG Maker MV / MZ 游戏（无损运行时挂钩）
 ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
 • 如何判断：游戏根目录有 package.json + nw.exe / Game.exe，且存在 www\\index.html（MV）或 index.html + js\\rmmz_core.js（MZ）。
-• 原文提取（免 MTool）：直接解析 www\\data\\*.json 或 data\\*.json 中的对话（401）、说话人（101）、选项（102）、字幕（405）及数据库安全字段，零代码污染、1 秒提取完成。
+• 原文提取：直接解析 www\\data\\*.json 或 data\\*.json 中的对话（401）、说话人（101）、选项（102）、字幕（405）及数据库安全字段，零代码污染、1 秒提取完成。
 • 补丁原理：
   1) 自动读取 package.json 的 main 字段精确定位入口 HTML，首次注入时自动备份原文件为 index.html.zh_bak；
   2) 注入单个 zh_patch_nwjs.js，在游戏启动时同步加载 zh_patch.json；
@@ -129,7 +129,7 @@ ENGINE_GUIDE_TEXT = """【本工具免 MTool 补丁支持的引擎类型与工�
 3. NW.js — 通用 HTML5 / Twine / TyranoBuilder / PixiJS / Canvas2D
 ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
 • 如何判断：游戏根目录有 package.json + index.html，基于网页 DOM 或 Canvas/PixiJS 渲染的 NW.js 游戏。
-• 原文提取（免 MTool）：支持 TyranoBuilder（data\\scenario\\*.ks）与 Twine/SugarCube（<tw-passagedata>）原生提取；其余混淆压缩的纯 JS 游戏建议先用 MTool 导出原文，再用本工具翻译与打补丁。
+• 原文提取：支持 TyranoBuilder（data\\scenario\\*.ks）与 Twine/SugarCube（<tw-passagedata>）原生提取；其余混淆压缩的纯 JS 游戏可导入 MTool 导出的原文 JSON 配合翻译与打补丁。
 • 补丁原理：
   • 同样通过无损注入 zh_patch_nwjs.js，自动识别为非 RPG Maker 环境后启用：
     - DOM MutationObserver：实时翻译网页文字节点、按钮值、标题与悬浮提示；
@@ -140,10 +140,11 @@ ENGINE_GUIDE_TEXT = """【本工具免 MTool 补丁支持的引擎类型与工�
 ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
 4. 其他引擎（Unity / RPG Maker XP / VX / VX Ace 等）
 ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
-• 本工具同样可以高速翻译它们由 MTool 导出的 ManualTransFile.json（在 50_output\\ 生成 *.zh.json）；
-• 免 MTool 回填建议：
-  - Unity 游戏：配合开源 BepInEx + XUnity.AutoTranslator，将译文导入本地文本词典即可；
-  - RPG Maker XP / VX / VX Ace（.rvdata2 加密包）：可用免费工具 Translator++ 导入 *.zh.json 重新打包回游戏。
+• 本工具完整兼容 MTool 导出的 ManualTransFile.json，可高速生成 *.zh.json；
+• 译文回填方式：
+  - 可直接导回 MTool 加载使用；
+  - Unity 游戏：也可配合 BepInEx + XUnity.AutoTranslator 导入本地文本词典；
+  - RPG Maker XP / VX / VX Ace（.rvdata2 加密包）：也可用 Translator++ 导入 *.zh.json 重新打包。
 """
 
 
@@ -167,7 +168,7 @@ def _open_path(path: str):
 class TranslatorApp:
     def __init__(self, root: tk.Tk):
         self.root = root
-        self.root.title("本地高速游戏翻译基地车 (HY-MT1.5 · 免 MTool 补丁)")
+        self.root.title("LocalGameTranslator — 本地高速游戏翻译与补丁工具 (HY-MT1.5)")
         self.root.geometry("900x720")
         self.root.minsize(820, 650)
 
@@ -256,7 +257,7 @@ class TranslatorApp:
         ttk.Label(title_box, text="本地高速游戏翻译基地车", style="Title.TLabel").pack(anchor=tk.W)
         ttk.Label(
             title_box,
-            text=f"工作根目录: {ROOT}  |  HY-MT1.5 · 自动识别第一语言 · 免 MTool 原生补丁",
+            text=f"工作根目录: {ROOT}  |  HY-MT1.5 · 自动识别第一语言 · 兼容 MTool 译文格式",
             style="Sub.TLabel",
         ).pack(anchor=tk.W)
 
@@ -304,7 +305,7 @@ class TranslatorApp:
         self.btn_cancel_deploy.pack(side=tk.LEFT)
 
         # ==================== 卡片 2：一键高速翻译 ====================
-        c2 = ttk.LabelFrame(main, text=" 2. 一键翻译 MTool JSON ", padding=10)
+        c2 = ttk.LabelFrame(main, text=" 2. 一键翻译 JSON（兼容 MTool 格式） ", padding=10)
         c2.pack(fill=tk.X, pady=(0, 8))
 
         f_row = ttk.Frame(c2)
@@ -348,8 +349,8 @@ class TranslatorApp:
         self.status_var = tk.StringVar(value="就绪：把 ManualTransFile.json 放进 00_input\\ 或点击浏览选择文件。")
         ttk.Label(prog_row, textvariable=self.status_var, style="Sub.TLabel").pack(anchor=tk.W, pady=(3, 0))
 
-        # ==================== 卡片 3：免 MTool 提取 + 一条龙 + 补丁安装 ====================
-        c3 = ttk.LabelFrame(main, text=" 3. 游戏目录：免 MTool 原文提取 · 一条龙汉化 · 补丁安装（Ren'Py / NW.js） ", padding=10)
+        # ==================== 卡片 3：原生原文提取 + 一条龙 + 补丁安装 ====================
+        c3 = ttk.LabelFrame(main, text=" 3. 游戏目录：原文提取 · 一条龙汉化 · 无损补丁安装（Ren'Py / NW.js） ", padding=10)
         c3.pack(fill=tk.X, pady=(0, 8))
 
         g_row = ttk.Frame(c3)
@@ -362,7 +363,7 @@ class TranslatorApp:
 
         hint_row = ttk.Frame(c3)
         hint_row.pack(fill=tk.X, pady=(4, 0))
-        self.engine_hint_var = tk.StringVar(value="选择游戏根目录后会自动识别引擎（支持 Ren'Py / RPG Maker MV&MZ / Tyrano / Twine 一条龙免 MTool）")
+        self.engine_hint_var = tk.StringVar(value="选择游戏根目录后自动识别引擎（支持 Ren'Py / RPG Maker MV&MZ / Tyrano / Twine 一条龙汉化）")
         ttk.Label(hint_row, textvariable=self.engine_hint_var, style="Sub.TLabel").pack(anchor=tk.W)
 
         p_row1 = ttk.Frame(c3)
@@ -502,7 +503,7 @@ class TranslatorApp:
     # -------------------- 文件与目录选择 --------------------
     def _browse_input(self):
         path = filedialog.askopenfilename(
-            title="选择 MTool 导出的待翻译 JSON",
+            title="选择待翻译 JSON（兼容 MTool ManualTransFile.json）",
             initialdir=INPUT_DIR if os.path.isdir(INPUT_DIR) else ROOT,
             filetypes=[("JSON 文件", "*.json"), ("所有文件", "*.*")],
         )
@@ -517,7 +518,7 @@ class TranslatorApp:
     def _on_game_dir_changed(self, *_args):
         d = self.game_dir_var.get().strip()
         if not d or not os.path.isdir(d):
-            self.engine_hint_var.set("选择游戏根目录后会自动识别引擎（支持 Ren'Py / RPG Maker MV&MZ / Tyrano / Twine 一条龙免 MTool）")
+            self.engine_hint_var.set("选择游戏根目录后自动识别引擎（支持 Ren'Py / RPG Maker MV&MZ / Tyrano / Twine 一条龙汉化）")
             return
         ext_eng = None
         try:
@@ -537,10 +538,10 @@ class TranslatorApp:
             "twine": "Twine (NW.js)",
         }
         if ext_eng and patch_eng:
-            self.engine_hint_var.set(f"已识别: {eng_labels.get(ext_eng, ext_eng)} — 支持免 MTool 一条龙（提取原文 + 翻译 + 无损补丁）")
+            self.engine_hint_var.set(f"已识别: {eng_labels.get(ext_eng, ext_eng)} — 支持一条龙（原文提取 + 翻译 + 无损补丁）")
         elif patch_eng:
             rel = os.path.relpath(target, d) if os.path.isfile(target) else os.path.basename(target)
-            self.engine_hint_var.set(f"已识别: {patch_eng.upper()} ({rel}) — 支持无损打补丁（原文请由 MTool 导出后导入第 2 栏）")
+            self.engine_hint_var.set(f"已识别: {patch_eng.upper()} ({rel}) — 支持无损打补丁（兼容导入 MTool JSON 翻译）")
         else:
             self.engine_hint_var.set("未识别为 Ren'Py 或 NW.js 目录，请确认选择了游戏根目录")
 
@@ -655,7 +656,7 @@ class TranslatorApp:
         threading.Thread(target=_worker, daemon=True).start()
 
     def _start_oneclick_pipeline(self):
-        """一条龙全自动：从游戏目录提取原文 -> 本地高速翻译 -> 自动安装免 MTool 补丁。"""
+        """一条龙全自动：从游戏目录提取原文 -> 本地高速翻译 -> 自动安装无损中文补丁。"""
         if self.is_busy:
             return
         llama_ok, model_ok, _ = check_ready()
@@ -836,7 +837,7 @@ class TranslatorApp:
                     self._log(f"[已暂停] 已保存断点与阶段性译文 ({changed:,} 条)，下次点击开始翻译自动续跑。")
                     self._set_progress(0.0, f"已暂停并保存断点（累计已翻 {changed:,} 条）")
                 elif oneclick_game_dir:
-                    self._log(f"[一条龙 3/3] 正在向游戏安装免 MTool 中文补丁: {oneclick_game_dir}")
+                    self._log(f"[一条龙 3/3] 正在向游戏安装无损中文补丁: {oneclick_game_dir}")
                     eng, pmsg = install_patch_to_game(out_path, oneclick_game_dir, forced_engine="auto")
                     self._log(f"[一条龙完成:{eng}] {pmsg}")
                     self._set_progress(100.0, f"一条龙汉化完成！已翻译 {changed:,} 条并打好补丁，可直接启动游戏！")
@@ -844,7 +845,7 @@ class TranslatorApp:
                         0,
                         lambda: messagebox.showinfo(
                             "一条龙汉化完成",
-                            f"全程免 MTool 汉化完成！\n\n"
+                            f"一条龙本地汉化完成！\n\n"
                             f"• 已翻译：{changed:,} 条（耗时 {elapsed:.1f} 秒）\n"
                             f"• {pmsg}\n\n现在直接双击游戏主程序即可玩中文版！",
                         ),
@@ -853,14 +854,14 @@ class TranslatorApp:
                     if cfg.auto_build_patch and cfg.auto_build_patch != "none":
                         pkgs = build_patches_for_output(out_path, engine=cfg.auto_build_patch)
                         for p in pkgs:
-                            self._log(f"[补丁包] 已自动生成免 MTool 补丁包: {p}")
+                            self._log(f"[补丁包] 已自动生成便携补丁包: {p}")
                     self._log(f"[完成] 译文已保存: {out_path}（累计 {changed:,} 条，耗时 {elapsed:.1f}s）")
                     self._set_progress(100.0, f"翻译完成！累计 {changed:,} 条，耗时 {elapsed:.1f}s")
                     self.root.after(
                         0,
                         lambda: messagebox.showinfo(
                             "翻译完成",
-                            f"已翻译 {changed:,} 条，耗时 {elapsed:.1f} 秒。\n输出位置：{out_path}\n\n现在可在下方第 3 栏直接安装免 MTool 补丁到游戏！",
+                            f"已翻译 {changed:,} 条，耗时 {elapsed:.1f} 秒。\n输出位置：{out_path}\n\n现在可在下方第 3 栏直接安装中文补丁，或将译文导入 MTool 使用！",
                         ),
                     )
             except Exception as e:

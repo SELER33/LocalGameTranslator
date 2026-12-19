@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""免 MTool 原生游戏汉化补丁生成与无损安装器（支持 Ren'Py 与 NW.js [RPG Maker MV/MZ + HTML5]）。
+"""原生游戏汉化补丁生成与无损安装器（支持 Ren'Py 与 NW.js [RPG Maker MV/MZ + HTML5]）。
 
 设计原则：
 1. 不改动游戏原始打包文件（.rpa / data/*.json），所有补丁独立存放并附带一键卸载脚本；
@@ -33,7 +33,7 @@ PATCH_TAG_END = "<!-- ZH_PATCH_END -->"
 # Ren'Py 无损运行时补丁模板（同时兼容 Ren'Py 7 [Python 2] 与 Ren'Py 8 [Python 3]）
 # ============================================================================
 RENPY_PATCH_RPY = r'''# -*- coding: utf-8 -*-
-# 自动生成：免 MTool Ren'Py 原生中文补丁（无损可逆，删掉本文件与 zh_patch.json 即还原）
+# 自动生成：Ren'Py 原生中文补丁（无损可逆，删掉本文件与 zh_patch.json 即还原）
 
 init -999 python:
     import io
@@ -148,7 +148,7 @@ init 999 python:
 # ============================================================================
 # NW.js 通用无损运行时补丁模板（覆盖 RPG Maker MV/MZ + 通用 HTML5 / Twine / Tyrano / Canvas / PixiJS）
 # ============================================================================
-NWJS_PATCH_JS = r'''/* 自动生成：免 MTool NW.js 通用中文补丁（支持 RPG Maker MV/MZ 及 HTML5/DOM/Canvas/PixiJS） */
+NWJS_PATCH_JS = r'''/* 自动生成：NW.js 通用中文补丁（支持 RPG Maker MV/MZ 及 HTML5/DOM/Canvas/PixiJS） */
 (function () {
   "use strict";
   if (window.__ZH_PATCH_LOADED__) return;
@@ -580,7 +580,7 @@ def filter_changed_translations(data: Dict[str, str]) -> Dict[str, str]:
 
 
 def guess_engine_from_json(keys: List[str]) -> str:
-    """从 MTool JSON 原文特征推断游戏引擎（renpy / nwjs / both）。"""
+    """从译文 JSON 原文特征推断游戏引擎（renpy / nwjs / both）。"""
     renpy_hits = 0
     nwjs_hits = 0
     for k in keys[:20000]:
@@ -689,7 +689,7 @@ def build_renpy_patch_package(changed_map: Dict[str, str], out_dir: str, include
 
     with open(os.path.join(out_dir, "使用说明.txt"), "w", encoding="utf-8") as f:
         f.write(
-            "=== Ren'Py 免 MTool 中文补丁包 ===\n"
+            "=== Ren'Py 无损中文补丁包 ===\n"
             f"有效译文条数: {len(changed_map):,}\n"
             f"内置中文字体: {font_copied or '未找到系统字体，请自行放 fonts/zh_font.ttf'}\n\n"
             "【安装方法】\n"
@@ -713,7 +713,7 @@ def build_nwjs_patch_package(changed_map: Dict[str, str], out_dir: str) -> str:
 
     with open(os.path.join(out_dir, "使用说明.txt"), "w", encoding="utf-8") as f:
         f.write(
-            "=== NW.js / RPG Maker MV & MZ 免 MTool 中文补丁包 ===\n"
+            "=== NW.js / RPG Maker MV & MZ 无损中文补丁包 ===\n"
             f"有效译文条数: {len(changed_map):,}\n\n"
             "【推荐安装方法（全自动无损）】\n"
             "直接把游戏根目录拖到程序目录的「安装游戏补丁.bat」上即可自动注入并生成卸载脚本。\n\n"
@@ -805,7 +805,7 @@ def install_patch_to_game(
 
 
 def build_patches_for_output(json_path: str, engine: str = "auto") -> List[str]:
-    """翻译完成后自动在 50_output 下生成对应的免 MTool 补丁包目录。"""
+    """翻译完成后自动在 50_output 下生成对应的便携中文补丁包目录。"""
     with open(json_path, "r", encoding="utf-8") as f:
         raw = json.load(f)
     changed = filter_changed_translations(raw)
@@ -847,7 +847,7 @@ def pick_latest_translated_json() -> str:
 
 
 def main():
-    ap = argparse.ArgumentParser(description="免 MTool 游戏汉化补丁生成与自动安装器（Ren'Py / NW.js）")
+    ap = argparse.ArgumentParser(description="原生游戏汉化补丁生成与自动安装器（Ren'Py / NW.js）")
     ap.add_argument("--json", default=None, help="已翻译的 .zh.json 路径（默认 50_output 下最新 .json）")
     ap.add_argument("--game-dir", default=None, help="直接安装补丁到指定游戏目录（自动识别 Ren'Py / NW.js）")
     ap.add_argument("--engine", choices=("auto", "renpy", "nwjs", "all"), default="auto", help="指定引擎（默认 auto）")
@@ -868,7 +868,7 @@ def main():
         print("[WARN] 译文文件中没有有效翻译条目，未生成补丁包。", flush=True)
         return
     for d in created:
-        print(f"[Patch] 已生成免 MTool 补丁包: {d}", flush=True)
+        print(f"[Patch] 已生成便携补丁包: {d}", flush=True)
 
 
 if __name__ == "__main__":

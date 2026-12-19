@@ -1,0 +1,756 @@
+# -*- coding: utf-8 -*-
+"""异步高并发本地游戏翻译主程序（自动吃满可用显存 + 短句微打包 + 贪婪解码 + 哈希断点续传）。"""
+from __future__ import annotations
+
+import argparse
+import asyncio
+import hashlib
+import json
+import os
+import random
+import re
+import sys
+import threading
+import time
+from typing import Callable, Dict, List, Tuple
+
+import httpx
+
+from .config import (
+    AppConfig,
+    INPUT_DIR,
+    LOGS_DIR,
+    OUTPUT_DIR,
+    WORK_DIR,
+    load_config,
+)
+from .detector import ScanResult, scan_entries
+from .extractor import extract_from_game_dir
+from .glossary import Glossary, LANG_DISPLAY_ZH, TARGET_DISPLAY_ZH
+from .patcher import build_patches_for_output, install_patch_to_game
+from .quality import (
+    PLACEHOLDER_RE,
+    clean_output,
+    estimate_max_tokens,
+    validate_translation,
+)
+from .server import LlamaServer, query_gpu_vram_mb
+
+BATCH_LINE_RE = re.compile(r"^\[(\d+)\]\s*(.*)$")
+
+
+def sha256_file_short(path: str, n_hex: int = 8) -> str:
+    h = hashlib.sha256()
+    with open(path, "rb") as f:
+        while True:
+            b = f.read(1024 * 1024)
+            if not b:
+                break
+            h.update(b)
+    return h.hexdigest()[:n_hex]
+
+
+def text_hash(s: str) -> str:
+    return hashlib.sha256(s.encode("utf-8")).hexdigest()[:16]
+
+
+def pick_default_input() -> str:
+    if not os.path.isdir(INPUT_DIR):
+        raise FileNotFoundError(f"输入目录不存在: {INPUT_DIR}")
+    cands = [
+        os.path.join(INPUT_DIR, f)
+        for f in os.listdir(INPUT_DIR)
+        if f.lower().endswith(".json") and os.path.isfile(os.path.join(INPUT_DIR, f))
+    ]
+    if not cands:
+        raise FileNotFoundError(f"{INPUT_DIR} 中没有找到 .json 文件")
+    cands.sort(key=lambda p: os.path.getmtime(p), reverse=True)
+    return cands[0]
+
+
+def load_checkpoint(path: str) -> Dict[str, str]:
+    done: Dict[str, str] = {}
+    if not os.path.isfile(path):
+        return done
+    with open(path, "r", encoding="utf-8") as f:
+        for line in f:
+            line = line.strip()
+            if not line:
+                continue
+            try:
+                rec = json.loads(line)
+                h = rec.get("h")
+                v = rec.get("v")
+                if isinstance(h, str) and isinstance(v, str):
+                    done[h] = v
+            except Exception:
+                continue
+    return done
+
+
+def mask_placeholders(s: str) -> Tuple[str, List[str]]:
+    phs: List[str] = []
+
+    def rep(m: re.Match[str]) -> str:
+        idx = len(phs)
+        phs.append(m.group(0))
+        return f"[[P{idx}]]"
+
+    return PLACEHOLDER_RE.sub(rep, s), phs
+
+
+def unmask_placeholders(s: str, phs: List[str]) -> Tuple[str, bool]:
+    ok = True
+    for idx, ph in enumerate(phs):
+        pat = re.compile(rf"\[\[\s*P\s*{idx}\s*\]\]", re.I)
+        if pat.search(s):
+            s = pat.sub(lambda _m, _ph=ph: _ph, s, count=1)
+        else:
+            ok = False
+    return s, ok
+
+
+async def call_llm(
+    client: httpx.AsyncClient,
+    url: str,
+    prompt: str,
+    max_tokens: int,
+    cfg: AppConfig,
+    is_retry: bool = False,
+) -> Tuple[str, int]:
+    """主通道使用纯贪婪解码（最快最稳）；重试通道使用轻度采样脱困避免原地循环。"""
+    if not is_retry:
+        payload = {
+            "model": "local",
+            "messages": [{"role": "user", "content": prompt}],
+            "temperature": cfg.temperature,
+            "top_p": cfg.top_p,
+            "top_k": cfg.top_k,
+            "repeat_penalty": cfg.repeat_penalty,
+            "max_tokens": max_tokens,
+            "stream": False,
+        }
+    else:
+        payload = {
+            "model": "local",
+            "messages": [{"role": "user", "content": prompt}],
+            "temperature": cfg.retry_temperature,
+            "top_p": cfg.retry_top_p,
+            "top_k": cfg.retry_top_k,
+            "repeat_penalty": cfg.retry_repeat_penalty,
+            "max_tokens": max_tokens,
+            "stream": False,
+        }
+    resp = await client.post(url, json=payload)
+    resp.raise_for_status()
+    data = resp.json()
+    content = (data.get("choices") or [{}])[0].get("message", {}).get("content", "")
+    usage = data.get("usage") or {}
+    comp_toks = int(usage.get("completion_tokens") or 0)
+    return content, comp_toks
+
+
+async def translate_one(
+    client: httpx.AsyncClient,
+    api_url: str,
+    src: str,
+    primary_lang: str,
+    glossary: Glossary,
+    cfg: AppConfig,
+) -> Tuple[str, bool, str, int]:
+    """单条翻译 + 针对性脱困重试。"""
+    total_toks = 0
+    prompt = glossary.build_prompt(src, cfg.target_lang)
+    max_toks = estimate_max_tokens(src, cfg.min_max_tokens, cfg.cap_max_tokens)
+
+    # 第 1 次：纯贪婪解码
+    try:
+        raw, toks = await call_llm(client, api_url, prompt, max_toks, cfg, is_retry=False)
+        total_toks += toks
+        cand = clean_output(raw, src)
+        ok, reason = validate_translation(src, cand, primary_lang)
+        if ok:
+            return cand, True, "ok", total_toks
+    except Exception as e:
+        cand, reason = "", f"http_err:{type(e).__name__}"
+
+    # 第 2 次 A：多行文本异常 -> 逐行切分翻译再拼回
+    if "\n" in src and reason in ("truncated", "too_long", "repeat_loop", "empty"):
+        parts = src.split("\n")
+        out_parts: List[str] = []
+        all_ok = True
+        for part in parts:
+            if not part.strip():
+                out_parts.append(part)
+                continue
+            p_prompt = glossary.build_prompt(part, cfg.target_lang)
+            p_max = estimate_max_tokens(part, cfg.min_max_tokens, cfg.cap_max_tokens)
+            try:
+                p_raw, p_toks = await call_llm(client, api_url, p_prompt, p_max, cfg, is_retry=False)
+                total_toks += p_toks
+                p_cand = clean_output(p_raw, part)
+                p_ok, _ = validate_translation(part, p_cand, primary_lang)
+                if p_ok:
+                    out_parts.append(p_cand)
+                else:
+                    all_ok = False
+                    out_parts.append(part)
+            except Exception:
+                all_ok = False
+                out_parts.append(part)
+        joined = "\n".join(out_parts)
+        j_ok, _ = validate_translation(src, joined, primary_lang)
+        if j_ok and all_ok:
+            return joined, True, "ok_multiline_retry", total_toks
+
+    # 第 2 次 B：占位符丢失 -> 掩码 [[P0]] 后重译并还原
+    if reason.startswith("missing_placeholder"):
+        masked, phs = mask_placeholders(src)
+        m_prompt = glossary.build_prompt(masked, cfg.target_lang)
+        try:
+            m_raw, m_toks = await call_llm(client, api_url, m_prompt, max_toks, cfg, is_retry=True)
+            total_toks += m_toks
+            m_cand = clean_output(m_raw, masked)
+            restored, u_ok = unmask_placeholders(m_cand, phs)
+            if u_ok:
+                v_ok, _ = validate_translation(src, restored, primary_lang)
+                if v_ok:
+                    return restored, True, "ok_ph_retry", total_toks
+        except Exception:
+            pass
+
+    # 第 2 次 C：轻度采样 + 高重复惩罚脱困重试（摆脱贪婪循环）
+    tgt_name = TARGET_DISPLAY_ZH.get(cfg.target_lang.lower(), "简体中文")
+    plain_prompt = f"将以下文本翻译为{tgt_name}，注意只需要输出翻译后的结果，不要额外解释：\n{src}"
+    try:
+        r_raw, r_toks = await call_llm(client, api_url, plain_prompt, max_toks, cfg, is_retry=True)
+        total_toks += r_toks
+        r_cand = clean_output(r_raw, src)
+        r_ok, r_reason = validate_translation(src, r_cand, primary_lang)
+        if r_ok:
+            return r_cand, True, "ok_retry", total_toks
+        reason = r_reason
+        if r_cand and not cand:
+            cand = r_cand
+    except Exception as e:
+        reason = f"retry_err:{type(e).__name__}"
+
+    if reason.startswith("missing_placeholder") or reason in ("empty", "refusal", "repeat_loop", "too_long") or reason.startswith(("http_err", "retry_err")):
+        return src, False, reason, total_toks
+    return (cand or src), False, reason, total_toks
+
+
+def _parse_numbered_batch(raw: str, expected_n: int) -> List[str] | None:
+    """严格解析 [1] ... [N] 逐行输出；行数或编号稍有错位即返回 None 触发单条兜底。"""
+    lines = [ln.strip() for ln in (raw or "").splitlines() if ln.strip()]
+    if len(lines) != expected_n:
+        return None
+    out: List[str] = []
+    for idx, ln in enumerate(lines, 1):
+        m = BATCH_LINE_RE.match(ln)
+        if not m or int(m.group(1)) != idx:
+            return None
+        val = m.group(2).strip()
+        if not val:
+            return None
+        out.append(val)
+    return out
+
+
+async def translate_micro_batch(
+    client: httpx.AsyncClient,
+    api_url: str,
+    batch: List[Tuple[str, str]],
+    primary_lang: str,
+    glossary: Glossary,
+    cfg: AppConfig,
+) -> Tuple[List[Tuple[str, str, str, bool, str]], int, bool]:
+    """将 2~6 条无换行短句微打包成 1 次请求，严格逐条校验；错位或单项失败自动单条兜底。
+    返回 ([(h, src, zh, ok, reason), ...], total_tokens, batch_aligned)。
+    """
+    tgt_name = TARGET_DISPLAY_ZH.get(cfg.target_lang.lower(), "简体中文")
+    body = "\n".join(f"[{j + 1}] {src}" for j, (_, src) in enumerate(batch))
+    prompt = (
+        f"将以下文本逐行翻译为{tgt_name}，保留每行开头的[1][2]编号，"
+        f"不要合并行，不要额外解释：\n{body}"
+    )
+    total_chars = sum(len(src) for _, src in batch)
+    max_toks = estimate_max_tokens("x" * total_chars, min_tok=160, cap_tok=min(cfg.cap_max_tokens, 640))
+
+    total_toks = 0
+    parsed: List[str] | None = None
+    try:
+        raw, toks = await call_llm(client, api_url, prompt, max_toks, cfg, is_retry=False)
+        total_toks += toks
+        parsed = _parse_numbered_batch(raw, len(batch))
+    except Exception:
+        parsed = None
+
+    outputs: List[Tuple[str, str, str, bool, str]] = []
+    if parsed is not None:
+        # 对齐成功：逐条做质量与占位符校验；仅对未通过的个别条目单条兜底
+        for (h, src), cand_raw in zip(batch, parsed):
+            cand = clean_output(cand_raw, src)
+            ok, reason = validate_translation(src, cand, primary_lang)
+            if ok:
+                outputs.append((h, src, cand, True, "ok_batch"))
+            else:
+                zh, s_ok, s_reason, s_toks = await translate_one(
+                    client, api_url, src, primary_lang, glossary, cfg
+                )
+                total_toks += s_toks
+                outputs.append((h, src, zh, s_ok, s_reason))
+        return outputs, total_toks, True
+
+    # 批次未对齐：安全回退为逐条独立翻译，绝不串行
+    for h, src in batch:
+        zh, s_ok, s_reason, s_toks = await translate_one(
+            client, api_url, src, primary_lang, glossary, cfg
+        )
+        total_toks += s_toks
+        outputs.append((h, src, zh, s_ok, s_reason))
+    return outputs, total_toks, False
+
+
+def build_work_units(
+    todo_items: List[Tuple[str, str]],
+    glossary: Glossary,
+    cfg: AppConfig,
+) -> List[List[Tuple[str, str]]]:
+    """把待翻列表拆成“短句微包（相邻短句自然保留对话上下文）”+“长句/多行/命中术语单条”。
+    然后按总字符长度降序（LPT 调度）排列，确保并发槽始终吃满、无尾部拖慢。
+    """
+    bsize = max(1, int(cfg.micro_batch_size))
+    max_chars = max(0, int(cfg.micro_batch_max_chars))
+
+    units: List[List[Tuple[str, str]]] = []
+    cur_batch: List[Tuple[str, str]] = []
+
+    def flush_cur():
+        nonlocal cur_batch
+        if cur_batch:
+            units.append(cur_batch)
+            cur_batch = []
+
+    for h, src in todo_items:
+        eligible = (
+            bsize >= 2
+            and "\n" not in src
+            and len(src) <= max_chars
+            and not src.lstrip().startswith("[")
+            and not glossary.match_terms(src)
+        )
+        if eligible:
+            cur_batch.append((h, src))
+            if len(cur_batch) >= bsize:
+                flush_cur()
+        else:
+            flush_cur()
+            units.append([(h, src)])
+
+    flush_cur()
+    # LPT 降序：最长的单句/大微包先跑，短包收尾
+    units.sort(key=lambda u: sum(len(s) for _, s in u), reverse=True)
+    return units
+
+
+async def run_batch_async(
+    base_url: str,
+    todo_items: List[Tuple[str, str]],
+    primary_lang: str,
+    glossary: Glossary,
+    cfg: AppConfig,
+    ckpt_path: str | None,
+    concurrency: int,
+    progress_cb: Callable[[int, int, float, float, int, str], None] | None = None,
+    log_cb: Callable[[str], None] | None = None,
+    cancel_event: threading.Event | None = None,
+) -> Tuple[Dict[str, str], List[Tuple[str, str, str]], Dict[str, int]]:
+    """异步高并发调度（支持短句微打包 + 单条并发）。"""
+    api_url = f"{base_url}/v1/chat/completions"
+    results: Dict[str, str] = {}
+    failed_reviews: List[Tuple[str, str, str]] = []
+    stats = {
+        "done": 0,
+        "ok": 0,
+        "retried_ok": 0,
+        "failed": 0,
+        "tokens": 0,
+        "batch_total": 0,
+        "batch_aligned": 0,
+    }
+
+    units = build_work_units(todo_items, glossary, cfg)
+    queue: asyncio.Queue[List[Tuple[str, str]] | None] = asyncio.Queue()
+    for u in units:
+        queue.put_nowait(u)
+    for _ in range(concurrency):
+        queue.put_nowait(None)
+
+    pending_ckpt: List[Tuple[str, str]] = []
+    ckpt_fp = open(ckpt_path, "a", encoding="utf-8") if ckpt_path else None
+    t0 = time.time()
+    last_log = [t0]
+    total = len(todo_items)
+
+    def flush_ckpt():
+        if not ckpt_fp or not pending_ckpt:
+            return
+        for h, v in pending_ckpt:
+            ckpt_fp.write(json.dumps({"h": h, "v": v}, ensure_ascii=False) + "\n")
+        ckpt_fp.flush()
+        pending_ckpt.clear()
+
+    limits = httpx.Limits(
+        max_connections=concurrency + 8,
+        max_keepalive_connections=concurrency + 8,
+    )
+    timeout = httpx.Timeout(connect=10.0, read=90.0, write=10.0, pool=15.0)
+
+    try:
+        async with httpx.AsyncClient(limits=limits, timeout=timeout) as client:
+            async def worker():
+                while True:
+                    unit = await queue.get()
+                    if unit is None:
+                        queue.task_done()
+                        return
+                    if cancel_event and cancel_event.is_set():
+                        queue.task_done()
+                        continue
+
+                    if len(unit) > 1:
+                        outs, toks, aligned = await translate_micro_batch(
+                            client, api_url, unit, primary_lang, glossary, cfg
+                        )
+                        stats["batch_total"] += 1
+                        if aligned:
+                            stats["batch_aligned"] += 1
+                        stats["tokens"] += toks
+                        for h, src, zh, ok, reason in outs:
+                            results[h] = zh
+                            stats["done"] += 1
+                            if ok:
+                                stats["ok"] += 1
+                                if reason not in ("ok", "ok_batch"):
+                                    stats["retried_ok"] += 1
+                            else:
+                                stats["failed"] += 1
+                                failed_reviews.append((src, zh, reason))
+                            if ckpt_fp:
+                                pending_ckpt.append((h, zh))
+                    else:
+                        h, src = unit[0]
+                        zh, ok, reason, toks = await translate_one(
+                            client, api_url, src, primary_lang, glossary, cfg
+                        )
+                        results[h] = zh
+                        stats["done"] += 1
+                        stats["tokens"] += toks
+                        if ok:
+                            stats["ok"] += 1
+                            if reason != "ok":
+                                stats["retried_ok"] += 1
+                        else:
+                            stats["failed"] += 1
+                            failed_reviews.append((src, zh, reason))
+                        if ckpt_fp:
+                            pending_ckpt.append((h, zh))
+
+                    if ckpt_fp and len(pending_ckpt) >= cfg.checkpoint_flush_every:
+                        flush_ckpt()
+
+                    now = time.time()
+                    if now - last_log[0] >= 1.0 or stats["done"] == total:
+                        el = max(now - t0, 1e-6)
+                        epm = stats["done"] / el * 60.0
+                        tps = stats["tokens"] / el
+                        rem = int((total - stats["done"]) / max(stats["done"] / el, 1e-6))
+                        eta_m, eta_s = divmod(rem, 60)
+                        pct = stats["done"] * 100.0 / max(total, 1)
+                        b_info = (
+                            f"微包命中 {stats['batch_aligned']}/{stats['batch_total']} | "
+                            if stats["batch_total"]
+                            else ""
+                        )
+                        line = (
+                            f"[{stats['done']}/{total}] {pct:5.1f}% | "
+                            f"{epm:6.0f} 条/分 | {tps:5.0f} tok/s | "
+                            f"{b_info}异常 {stats['failed']} | 预计剩余 {eta_m:02d}:{eta_s:02d}"
+                        )
+                        if progress_cb:
+                            progress_cb(stats["done"], total, epm, tps, rem, line)
+                        if now - last_log[0] >= 4.0 or stats["done"] == total:
+                            last_log[0] = now
+                            if log_cb:
+                                log_cb(line)
+                            else:
+                                print(line, flush=True)
+                    queue.task_done()
+
+            workers = [asyncio.create_task(worker()) for _ in range(concurrency)]
+            await asyncio.gather(*workers)
+            flush_ckpt()
+    finally:
+        if ckpt_fp:
+            ckpt_fp.close()
+
+    return results, failed_reviews, stats
+
+
+def print_scan_summary(scan: ScanResult, src_path: str):
+    p_name = LANG_DISPLAY_ZH.get(scan.primary_lang, scan.primary_lang)
+    print("=" * 64, flush=True)
+    print(f"输入文件 : {src_path}", flush=True)
+    print(f"总条目数 : {scan.total:,}", flush=True)
+    print(f"识别主语言: {p_name} ({scan.primary_lang})  [本次仅翻译主语言]", flush=True)
+    print(f"  - 待翻译 ({scan.primary_lang})  : {scan.counts.get('translate', 0):,}", flush=True)
+    print(f"  - 跳过已有中文    : {scan.counts.get('skip_existing_zh', 0):,}", flush=True)
+    print(f"  - 跳过副语言包    : {scan.counts.get('skip_secondary_lang', 0):,}", flush=True)
+    print(f"  - 跳过代码/资源   : {scan.counts.get('skip_code_or_asset', 0):,}", flush=True)
+    if scan.lang_distribution:
+        dist_str = ", ".join(f"{k}:{v:,}" for k, v in list(scan.lang_distribution.items())[:8])
+        print(f"  - 语种分布明细    : {dist_str}", flush=True)
+    print("=" * 64, flush=True)
+
+
+def main():
+    ap = argparse.ArgumentParser(description="本地高速游戏文本翻译引擎（HY-MT1.5 / 通用 GGUF）")
+    ap.add_argument("--input", default=None, help="待翻译 JSON 路径（默认 00_input 下最新 .json）")
+    ap.add_argument("--output", default=None, help="输出 JSON 路径（默认 50_output/<stem>.zh.json）")
+    ap.add_argument("--config", default=None, help="配置文件路径（默认 config.json）")
+    ap.add_argument("--model", default=None, help="覆盖模型路径（支持任意 .gguf）")
+    ap.add_argument("--lang", default=None, help="指定源语言（auto/en/ja/ko/ru/...，默认 auto）")
+    ap.add_argument("--all-langs", action="store_true", help="不跳过副语言包（默认自动跳过副语言）")
+    ap.add_argument("--limit", type=int, default=None, help="仅翻译前 N 条（测试用）")
+    ap.add_argument("--sample-test", type=int, default=None, help="随机抽取 N 条做试跑对比（不写正式输出）")
+    ap.add_argument("--scan-only", action="store_true", help="仅做语种与过滤扫描，不启动模型")
+    ap.add_argument("--fresh", action="store_true", help="忽略已有断点，从头翻译")
+    ap.add_argument("--extract-from", default=None, help="直接从游戏根目录提取原文 JSON 再翻译（免 MTool）")
+    ap.add_argument("--game-dir", default=None, help="翻译完成后直接无损安装补丁到指定游戏目录")
+    ap.add_argument("--patch-engine", choices=("auto", "renpy", "nwjs", "all", "none"), default=None, help="补丁引擎模式（默认跟随 config.json）")
+    args = ap.parse_args()
+
+    cfg = load_config(args.config)
+    if args.model:
+        cfg.model_path = args.model
+    if args.lang:
+        cfg.source_lang = args.lang
+    if args.all_langs:
+        cfg.skip_secondary_languages = False
+
+    if args.extract_from:
+        ext_res = extract_from_game_dir(args.extract_from, log_cb=lambda m: print(m, flush=True))
+        src_path = ext_res.out_json_path
+        if not args.game_dir:
+            args.game_dir = os.path.abspath(args.extract_from)
+    else:
+        src_path = os.path.abspath(args.input) if args.input else pick_default_input()
+    if not os.path.isfile(src_path):
+        print(f"[ERR] 找不到输入文件: {src_path}", file=sys.stderr)
+        sys.exit(1)
+
+    for d in (WORK_DIR, OUTPUT_DIR, LOGS_DIR):
+        os.makedirs(d, exist_ok=True)
+
+    t_all = time.time()
+    with open(src_path, "r", encoding="utf-8") as f:
+        data = json.load(f)
+    if not isinstance(data, dict):
+        print("[ERR] 输入 JSON 顶层必须是 {原文: 原文} 字典对象。", file=sys.stderr)
+        sys.exit(2)
+
+    keys = list(data.keys())
+    file_sig = sha256_file_short(src_path, 8)
+    stem = os.path.splitext(os.path.basename(src_path))[0]
+    safe_stem = re.sub(r"[^\w\-]+", "_", stem).strip("_") or "input"
+
+    t_scan = time.time()
+    scan = scan_entries(
+        keys,
+        forced_lang=cfg.source_lang,
+        skip_secondary=cfg.skip_secondary_languages,
+    )
+    print_scan_summary(scan, src_path)
+    print(f"[Scan] 耗时 {time.time() - t_scan:.2f}s", flush=True)
+
+    if args.scan_only:
+        return
+
+    glossary = Glossary.load(cfg.glossary_abs_path)
+
+    # 抽样测试模式
+    if args.sample_test is not None:
+        pool = [keys[i] for i in scan.to_translate_indices]
+        random.seed(42)
+        picked = random.sample(pool, min(args.sample_test, len(pool)))
+        todo_items = [(text_hash(s), s) for s in picked]
+        print(f"\n[SampleTest] 启动模型试跑 {len(todo_items)} 条真实文本: {os.path.basename(cfg.model_abs_path)}", flush=True)
+        with LlamaServer(cfg) as srv:
+            eff = srv.effective_parallel()
+            conc = cfg.concurrency if cfg.concurrency > 0 else eff
+            conc = min(conc, eff, max(len(todo_items), 1))
+            vram_after = query_gpu_vram_mb()
+            if vram_after:
+                used = vram_after[1] - vram_after[0]
+                print(f"[Server] 已就绪 (并发槽={eff}, 实时显存占用={used}/{vram_after[1]} MiB, 剩余={vram_after[0]} MiB)", flush=True)
+            t0 = time.time()
+            res_map, reviews, stats = asyncio.run(
+                run_batch_async(srv.base_url, todo_items, scan.primary_lang, glossary, cfg, None, conc)
+            )
+            dt = max(time.time() - t0, 1e-6)
+        out_txt = os.path.join(LOGS_DIR, f"{safe_stem}_sample_test.txt")
+        with open(out_txt, "w", encoding="utf-8") as f:
+            f.write(
+                f"# 试跑 {len(todo_items)} 条 | 模型: {os.path.basename(cfg.model_abs_path)} | "
+                f"耗时: {dt:.2f}s | {len(todo_items)/dt*60:.0f} 条/分 | "
+                f"{stats['tokens']/dt:.0f} tok/s | 微包对齐: {stats['batch_aligned']}/{stats['batch_total']} | 异常: {stats['failed']}\n\n"
+            )
+            for h, s in todo_items:
+                f.write(f"SRC: {s}\nZH : {res_map.get(h, '')}\n\n")
+        print(
+            f"\n[SampleTest DONE] 耗时 {dt:.2f}s ({len(todo_items)/dt*60:.0f} 条/分, {stats['tokens']/dt:.0f} tok/s, "
+            f"微包对齐 {stats['batch_aligned']}/{stats['batch_total']})",
+            flush=True,
+        )
+        print(f"试跑结果已保存: {out_txt}", flush=True)
+        return
+
+    # 正式翻译模式
+    ckpt_path = os.path.join(WORK_DIR, f"{safe_stem}_{file_sig}.jsonl")
+    out_path = os.path.abspath(args.output) if args.output else os.path.join(OUTPUT_DIR, f"{safe_stem}.zh.json")
+    report_path = os.path.join(LOGS_DIR, f"{safe_stem}_report.json")
+    sample_path = os.path.join(LOGS_DIR, f"{safe_stem}_sample.txt")
+    review_path = os.path.join(LOGS_DIR, f"{safe_stem}_review.txt")
+
+    if args.fresh and os.path.isfile(ckpt_path):
+        os.remove(ckpt_path)
+
+    done_map = load_checkpoint(ckpt_path)
+    exact_hits = 0
+    todo_items: List[Tuple[str, str]] = []
+    seen_hash = set()
+
+    for idx in scan.to_translate_indices:
+        k = keys[idx]
+        ex = glossary.match_exact(k)
+        if ex is not None:
+            exact_hits += 1
+            continue
+        h = text_hash(k)
+        if h in done_map or h in seen_hash:
+            continue
+        seen_hash.add(h)
+        todo_items.append((h, k))
+
+    if args.limit is not None:
+        todo_items = todo_items[: args.limit]
+
+    print(
+        f"[Plan] 模型: {os.path.basename(cfg.model_abs_path)} | "
+        f"已有断点: {len(done_map):,} | 精确术语直出: {exact_hits:,} | 本次待翻: {len(todo_items):,}",
+        flush=True,
+    )
+
+    run_stats = {
+        "done": 0, "ok": 0, "retried_ok": 0, "failed": 0,
+        "tokens": 0, "batch_total": 0, "batch_aligned": 0,
+    }
+    failed_reviews: List[Tuple[str, str, str]] = []
+
+    if todo_items:
+        with LlamaServer(cfg) as srv:
+            eff = srv.effective_parallel()
+            conc = cfg.concurrency if cfg.concurrency > 0 else eff
+            conc = min(conc, eff)
+            vram_after = query_gpu_vram_mb()
+            vram_msg = f", 实时显存={vram_after[1]-vram_after[0]}/{vram_after[1]} MiB" if vram_after else ""
+            print(f"[Server] llama-server 已就绪 (并发槽={eff}, 短句微包={cfg.micro_batch_size}条{vram_msg})", flush=True)
+            new_res, failed_reviews, run_stats = asyncio.run(
+                run_batch_async(srv.base_url, todo_items, scan.primary_lang, glossary, cfg, ckpt_path, conc)
+            )
+            done_map.update(new_res)
+
+    translate_set = set(scan.to_translate_indices)
+    out_data: Dict[str, str] = {}
+    changed = 0
+    for i, k in enumerate(keys):
+        if i not in translate_set:
+            out_data[k] = data[k]
+            continue
+        ex = glossary.match_exact(k)
+        if ex is not None:
+            v = ex
+        else:
+            v = done_map.get(text_hash(k), data[k])
+        out_data[k] = v
+        if v != k:
+            changed += 1
+
+    tmp_out = out_path + ".tmp"
+    with open(tmp_out, "w", encoding="utf-8") as f:
+        json.dump(out_data, f, ensure_ascii=False, indent=2)
+    os.replace(tmp_out, out_path)
+
+    pairs = [(k, out_data[k]) for i, k in enumerate(keys) if i in translate_set and out_data[k] != k]
+    random.seed(7)
+    sample = random.sample(pairs, min(60, len(pairs)))
+    with open(sample_path, "w", encoding="utf-8") as f:
+        for s, z in sample:
+            f.write(f"SRC: {s}\nZH : {z}\n\n")
+
+    with open(review_path, "w", encoding="utf-8") as f:
+        f.write(f"# 待复核 {len(failed_reviews)} 条\n\n")
+        for s, z, reason in failed_reviews:
+            f.write(f"[{reason}]\nSRC: {s}\nZH : {z}\n\n")
+
+    elapsed = round(time.time() - t_all, 1)
+    report = {
+        "input": src_path,
+        "output": out_path,
+        "file_sha8": file_sig,
+        "model": os.path.basename(cfg.model_abs_path),
+        "primary_lang": scan.primary_lang,
+        "total_entries": scan.total,
+        "scan_counts": scan.counts,
+        "lang_distribution": scan.lang_distribution,
+        "exact_glossary_hits": exact_hits,
+        "translated_total": changed,
+        "translated_this_run": run_stats["done"],
+        "micro_batch_aligned": f"{run_stats['batch_aligned']}/{run_stats['batch_total']}",
+        "retried_ok": run_stats["retried_ok"],
+        "failed_or_fallback": run_stats["failed"],
+        "completion_tokens": run_stats["tokens"],
+        "elapsed_s": elapsed,
+        "output_bytes": os.path.getsize(out_path),
+    }
+    with open(report_path, "w", encoding="utf-8") as f:
+        json.dump(report, f, ensure_ascii=False, indent=2)
+
+    # 自动生成免 MTool 补丁包（或直接安装到指定游戏目录）
+    patch_mode = args.patch_engine if args.patch_engine is not None else cfg.auto_build_patch
+    patch_outputs: List[str] = []
+    if args.game_dir:
+        try:
+            eng, msg = install_patch_to_game(out_path, args.game_dir, forced_engine="auto" if patch_mode in ("auto", "all", "none") else patch_mode)
+            patch_outputs.append(msg)
+        except Exception as e:
+            print(f"[WARN] 自动安装补丁失败: {e}", flush=True)
+    elif patch_mode and patch_mode != "none":
+        try:
+            patch_outputs = build_patches_for_output(out_path, engine=patch_mode)
+        except Exception as e:
+            print(f"[WARN] 自动生成补丁包失败: {e}", flush=True)
+
+    print("=" * 64, flush=True)
+    print(f"[DONE] 输出已保存: {out_path}", flush=True)
+    print(f"       已翻译 {changed:,} 条 | 本次耗时 {elapsed:.1f}s | 异常/回退 {run_stats['failed']} 条", flush=True)
+    for po in patch_outputs:
+        print(f"       免MTool补丁: {po}", flush=True)
+    print(f"       抽样对照: {sample_path}", flush=True)
+    print(f"       复核清单: {review_path}", flush=True)
+    print("=" * 64, flush=True)
+
+
+if __name__ == "__main__":
+    main()

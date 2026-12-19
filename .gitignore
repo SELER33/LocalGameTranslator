@@ -1,0 +1,28 @@
+# Python & build artifacts
+__pycache__/
+*.py[cod]
+*.egg-info/
+nuitka-crash-report.xml
+
+# Runtime environments & large model weights (auto-deployed at runtime)
+20_env/
+10_model/*.gguf
+10_model/*.bin
+10_model/*.safetensors
+
+# User game data, checkpoints, outputs, logs & local handoff/backups
+00_input/*.json
+40_work/*.jsonl
+50_output/*
+60_logs/*
+HANDOFF.md
+*_backup.json
+
+# Compiled binary (distributed via GitHub Releases)
+GameTranslator.exe
+
+# Temp / OS files
+*.tmp
+*.part
+.DS_Store
+Thumbs.db

@@ -45,6 +45,7 @@ from .patcher import (
     detect_game_engine,
     install_patch_to_game,
     pick_latest_translated_json,
+    uninstall_patch_from_game,
 )
 from .server import LlamaServer, query_gpu_vram_mb
 from .translator import (
@@ -905,21 +906,12 @@ class TranslatorApp:
         if not game_dir or not os.path.isdir(game_dir):
             messagebox.showwarning("提示", "请先选择要卸载补丁的游戏根目录。")
             return
-        bat = os.path.join(game_dir, "uninstall_zh_patch.bat")
-        if not os.path.isfile(bat):
-            messagebox.showinfo("未找到卸载脚本", f"在 {game_dir} 下未找到 uninstall_zh_patch.bat。")
-            return
         try:
-            env = os.environ.copy()
-            env["NOPAUSE"] = "1"
-            flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
-            rc = subprocess.call(["cmd.exe", "/c", bat], env=env, creationflags=flags)
-            if rc == 0:
-                self._log(f"[卸载成功] 已还原游戏目录: {game_dir}")
-                messagebox.showinfo("卸载成功", "已清理中文补丁并恢复游戏原文件。")
-            else:
-                messagebox.showwarning("卸载异常", f"卸载脚本返回码: {rc}")
+            eng, msg = uninstall_patch_from_game(game_dir)
+            self._log(f"[卸载:{eng}] {msg}")
+            messagebox.showinfo("卸载完成", msg)
         except Exception as e:
+            self._log(f"[卸载失败] {e}")
             messagebox.showerror("卸载失败", str(e))
 
     def _request_cancel(self):

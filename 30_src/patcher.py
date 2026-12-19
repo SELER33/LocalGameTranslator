@@ -9,6 +9,7 @@
 from __future__ import annotations
 
 import argparse
+import base64
 import json
 import os
 import re
@@ -98,6 +99,10 @@ init -999 python:
             pass
         return s
 
+    # 仅在 init -999 加载词典与查询函数；挂钩延后到 init 999 防止被游戏自身 init 覆盖
+
+
+init 999 python:
     _zh_orig_replace_text = getattr(config, "replace_text", None)
 
     def _zh_replace_text_hook(s):
@@ -122,8 +127,6 @@ init -999 python:
 
     config.say_menu_text_filter = _zh_say_menu_filter_hook
 
-
-init 999 python:
     # 仅在补丁字体存在时覆盖默认字体，避免英文游戏显示中文时出现方块乱码
     _zh_font = "fonts/zh_font.ttf"
     if renpy.loadable(_zh_font):
@@ -551,10 +554,84 @@ NWJS_PATCH_JS = r'''/* 自动生成：NW.js 通用中文补丁（支持 RPG Make
 '''
 
 
+def _safe_join_within(base_dir: str, rel_path: str) -> str | None:
+    """安全拼接相对路径，严格阻止 ../ 路径穿越与绝对路径逃逸。"""
+    if not rel_path or not isinstance(rel_path, str):
+        return None
+    cleaned = rel_path.strip()
+    if not cleaned or os.path.isabs(cleaned) or re.match(r"^[A-Za-z]:", cleaned) or cleaned.startswith(("/", "\\")):
+        return None
+    base_real = os.path.realpath(base_dir)
+    cand_real = os.path.realpath(os.path.join(base_real, cleaned))
+    try:
+        if os.path.commonpath([base_real, cand_real]) != base_real:
+            return None
+    except ValueError:
+        return None
+    return cand_real
+
+
+def _is_pure_ascii(s: str) -> bool:
+    try:
+        s.encode("ascii")
+        return True
+    except UnicodeEncodeError:
+        return False
+
+
 def _write_bat_ascii_crlf(path: str, lines: List[str]):
     content = "\r\n".join(lines) + "\r\n"
     with open(path, "wb") as f:
-        f.write(content.encode("ascii", errors="ignore"))
+        f.write(content.encode("ascii"))
+
+
+def _write_uninstall_bat(
+    bat_path: str,
+    rel_deletes: List[str],
+    rel_restore_pair: Tuple[str, str] | None = None,
+    done_msg: str = "Chinese patch removed.",
+):
+    """生成纯 ASCII+CRLF 卸载脚本；若任何相对路径含非 ASCII（如中文子目录），改用 PowerShell UTF-16LE Base64 避免 cmd 乱码截断。"""
+    all_rels = list(rel_deletes) + (list(rel_restore_pair) if rel_restore_pair else [])
+    if all(_is_pure_ascii(p) for p in all_rels):
+        lines = ["@echo off", "setlocal", 'cd /d "%~dp0"']
+        if rel_restore_pair:
+            src_bak, dst_orig = rel_restore_pair
+            lines.append(f'if exist "{src_bak}" move /y "{src_bak}" "{dst_orig}" >nul')
+        if rel_deletes:
+            quoted = " ".join(f'"{p}"' for p in rel_deletes)
+            lines.append(f"del /f /q {quoted} 2>nul")
+        lines.append(f"echo [OK] {done_msg}")
+        lines.append("if not defined NOPAUSE pause")
+        _write_bat_ascii_crlf(bat_path, lines)
+        return
+
+    # 含中文/日文等非 ASCII 相对路径：在纯 ASCII bat 中通过 Base64 EncodedCommand 执行安全 PowerShell
+    def _ps_quote(s: str) -> str:
+        return "'" + s.replace("'", "''") + "'"
+
+    ps_lines = ["$ProgressPreference='SilentlyContinue'", "$base = (Get-Location).Path"]
+    if rel_restore_pair:
+        src_bak, dst_orig = rel_restore_pair
+        ps_lines.append(
+            f"$bak = Join-Path $base {_ps_quote(src_bak)}; $dst = Join-Path $base {_ps_quote(dst_orig)}; "
+            "if (Test-Path -LiteralPath $bak) { Move-Item -LiteralPath $bak -Destination $dst -Force }"
+        )
+    for rel in rel_deletes:
+        ps_lines.append(
+            f"$p = Join-Path $base {_ps_quote(rel)}; "
+            "if (Test-Path -LiteralPath $p) { Remove-Item -LiteralPath $p -Force }"
+        )
+    ps_script = "; ".join(ps_lines)
+    encoded = base64.b64encode(ps_script.encode("utf-16-le")).decode("ascii")
+    _write_bat_ascii_crlf(bat_path, [
+        "@echo off",
+        "setlocal",
+        'cd /d "%~dp0"',
+        f"powershell -NoProfile -ExecutionPolicy Bypass -EncodedCommand {encoded}",
+        f"echo [OK] {done_msg}",
+        "if not defined NOPAUSE pause",
+    ])
 
 
 def pick_chinese_font() -> str | None:
@@ -616,7 +693,7 @@ def detect_game_engine(game_dir: str) -> Tuple[str, str]:
     if os.path.basename(game_dir).lower() == "game" and os.path.isdir(os.path.join(os.path.dirname(game_dir), "renpy")):
         return ("renpy", game_dir)
 
-    # 2) 检查 NW.js：存在 package.json（读取 main 指向的 html）或 www/index.html / index.html
+    # 2) 检查 NW.js：存在 package.json（严格防路径穿越读取 main 指向的 html）或 www/index.html / index.html
     pkg_path = os.path.join(game_dir, "package.json")
     if os.path.isfile(pkg_path):
         try:
@@ -624,9 +701,13 @@ def detect_game_engine(game_dir: str) -> Tuple[str, str]:
                 pkg = json.load(f)
             main_rel = (pkg.get("main") or "").strip()
             if main_rel:
-                main_abs = os.path.normpath(os.path.join(game_dir, main_rel))
+                main_abs = _safe_join_within(game_dir, main_rel)
+                if main_abs is None:
+                    raise ValueError(f"package.json 中的 main 字段存在非法路径穿越: {main_rel}")
                 if os.path.isfile(main_abs) and main_abs.lower().endswith((".html", ".htm")):
                     return ("nwjs", main_abs)
+        except ValueError:
+            raise
         except Exception:
             pass
 
@@ -769,14 +850,17 @@ def install_patch_to_game(
 
         rel_game = os.path.relpath(target, game_root)
         uninst = os.path.join(game_root, "uninstall_zh_patch.bat")
-        _write_bat_ascii_crlf(uninst, [
-            "@echo off",
-            "setlocal",
-            'cd /d "%~dp0"',
-            f'del /f /q "{rel_game}\\z_zh_patch.rpy" "{rel_game}\\z_zh_patch.rpyc" "{rel_game}\\zh_patch.json" "{rel_game}\\fonts\\zh_font.ttf" 2>nul',
-            "echo [OK] Ren'Py Chinese patch removed.",
-            "if not defined NOPAUSE pause",
-        ])
+        _write_uninstall_bat(
+            uninst,
+            rel_deletes=[
+                os.path.join(rel_game, "z_zh_patch.rpy"),
+                os.path.join(rel_game, "z_zh_patch.rpyc"),
+                os.path.join(rel_game, "zh_patch.json"),
+                os.path.join(rel_game, "fonts", "zh_font.ttf"),
+            ],
+            rel_restore_pair=None,
+            done_msg="Ren'Py Chinese patch removed.",
+        )
         return ("renpy", f"已安装 Ren'Py 补丁到 {target}（{len(changed):,} 条译文），卸载脚本: {uninst}")
 
     # NW.js 安装
@@ -792,16 +876,77 @@ def install_patch_to_game(
     rel_bak = os.path.relpath(bak_path, game_root)
     rel_dir = os.path.relpath(html_dir, game_root)
     uninst = os.path.join(game_root, "uninstall_zh_patch.bat")
-    _write_bat_ascii_crlf(uninst, [
-        "@echo off",
-        "setlocal",
-        'cd /d "%~dp0"',
-        f'if exist "{rel_bak}" move /y "{rel_bak}" "{rel_html}" >nul',
-        f'del /f /q "{rel_dir}\\zh_patch.json" "{rel_dir}\\zh_patch_nwjs.js" 2>nul',
-        "echo [OK] NW.js Chinese patch removed and original HTML restored.",
-        "if not defined NOPAUSE pause",
-    ])
+    _write_uninstall_bat(
+        uninst,
+        rel_deletes=[
+            os.path.join(rel_dir, "zh_patch.json"),
+            os.path.join(rel_dir, "zh_patch_nwjs.js"),
+        ],
+        rel_restore_pair=(rel_bak, rel_html),
+        done_msg="NW.js Chinese patch removed and original HTML restored.",
+    )
     return ("nwjs", f"已安装 NW.js 补丁到 {html_dir}（入口 {os.path.basename(html_path)}，{len(changed):,} 条译文），卸载脚本: {uninst}")
+
+
+def uninstall_patch_from_game(game_dir: str) -> Tuple[str, str]:
+    """纯 Python 安全卸载游戏目录中的中文补丁（绝不执行外部 .bat，完整支持非 ASCII 路径）。"""
+    engine, target = detect_game_engine(game_dir)
+    game_root = (
+        os.path.dirname(target)
+        if engine == "renpy" and os.path.basename(target).lower() == "game"
+        else os.path.abspath(game_dir)
+    )
+    removed: List[str] = []
+
+    def _safe_rm(p: str):
+        if os.path.isfile(p):
+            os.remove(p)
+            removed.append(os.path.basename(p))
+
+    if engine == "renpy":
+        for rel in ("z_zh_patch.rpy", "z_zh_patch.rpyc", "zh_patch.json", os.path.join("fonts", "zh_font.ttf")):
+            full = _safe_join_within(target, rel)
+            if full:
+                _safe_rm(full)
+        uninst_bat = _safe_join_within(game_root, "uninstall_zh_patch.bat")
+        if uninst_bat:
+            _safe_rm(uninst_bat)
+        if not removed:
+            return ("renpy", f"未在 {target} 中检测到已安装的中文补丁文件。")
+        return ("renpy", f"已安全移除 Ren'Py 中文补丁（清理 {len(removed)} 个文件: {', '.join(removed)}）。")
+
+    # NW.js 安全卸载
+    html_path = target
+    html_dir = os.path.dirname(html_path)
+    bak_path = html_path + ".zh_bak"
+    restored_html = False
+    if os.path.isfile(bak_path):
+        os.replace(bak_path, html_path)
+        restored_html = True
+    else:
+        # 即使没有 .zh_bak，也安全剔除我们注入的标记块
+        if os.path.isfile(html_path):
+            with open(html_path, "r", encoding="utf-8", errors="replace") as f:
+                html = f.read()
+            block_re = re.compile(re.escape(PATCH_TAG_START) + r".*?" + re.escape(PATCH_TAG_END), re.S)
+            cleaned = block_re.sub("", html)
+            if cleaned != html:
+                with open(html_path, "w", encoding="utf-8") as f:
+                    f.write(cleaned)
+                restored_html = True
+
+    for rel in ("zh_patch.json", "zh_patch_nwjs.js"):
+        full = _safe_join_within(html_dir, rel)
+        if full:
+            _safe_rm(full)
+    uninst_bat = _safe_join_within(game_root, "uninstall_zh_patch.bat")
+    if uninst_bat:
+        _safe_rm(uninst_bat)
+
+    if not removed and not restored_html:
+        return ("nwjs", f"未在 {html_dir} 中检测到已安装的中文补丁文件。")
+    status = "并已还原原版 HTML" if restored_html else ""
+    return ("nwjs", f"已安全移除 NW.js 中文补丁{status}（清理 {len(removed)} 个文件）。")
 
 
 def build_patches_for_output(json_path: str, engine: str = "auto") -> List[str]:
@@ -850,8 +995,14 @@ def main():
     ap = argparse.ArgumentParser(description="原生游戏汉化补丁生成与自动安装器（Ren'Py / NW.js）")
     ap.add_argument("--json", default=None, help="已翻译的 .zh.json 路径（默认 50_output 下最新 .json）")
     ap.add_argument("--game-dir", default=None, help="直接安装补丁到指定游戏目录（自动识别 Ren'Py / NW.js）")
+    ap.add_argument("--uninstall", default=None, help="安全卸载指定游戏目录中的中文补丁（纯 Python 执行）")
     ap.add_argument("--engine", choices=("auto", "renpy", "nwjs", "all"), default="auto", help="指定引擎（默认 auto）")
     args = ap.parse_args()
+
+    if args.uninstall:
+        eng, msg = uninstall_patch_from_game(args.uninstall)
+        print(f"[Uninstall:{eng}] {msg}", flush=True)
+        return
 
     json_path = os.path.abspath(args.json) if args.json else pick_latest_translated_json()
     if not os.path.isfile(json_path):

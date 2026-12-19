@@ -13,34 +13,53 @@ if not exist "%PY%" (
   goto :end
 )
 
-set "FILE=%~1"
-if not "%FILE%"=="" goto :checkfile
+set "ARG1=%~1"
+if "%ARG1%"=="" goto :autopick
+if "%ARG1:~0,1%"=="-" goto :pass_flags
 
-for /f "delims=" %%F in ('dir /b /o-d "%INPDIR%\*.json" 2^>nul') do (
-  set "FILE=%INPDIR%\%%F"
-  goto :checkfile
-)
-echo [ERR] No .json file found in %INPDIR%
-goto :end
-
-:checkfile
+set "FILE=%ARG1%"
 if not exist "%FILE%" (
   echo [ERR] File not found: %FILE%
   goto :end
 )
-
+shift
 echo ============================================================
-echo  Local Game Translator (HY-MT1.5 / llama.cpp CUDA)
+echo  LocalGameTranslator (HY-MT1.5 / llama.cpp)
 echo  Input : %FILE%
 echo  Output: %OUTDIR%
 echo ============================================================
 echo.
-
-"%PY%" -m 30_src.translator --input "%FILE%" %2 %3 %4 %5
+"%PY%" -m 30_src.translator --input "%FILE%" %1 %2 %3 %4 %5 %6 %7 %8
 set "RC=%ERRORLEVEL%"
+goto :report
+
+:autopick
+for /f "delims=" %%F in ('dir /b /o-d "%INPDIR%\*.json" 2^>nul') do (
+  set "FILE=%INPDIR%\%%F"
+  goto :run_auto
+)
+echo [ERR] No .json file found in %INPDIR%
+goto :end
+
+:run_auto
+echo ============================================================
+echo  LocalGameTranslator (HY-MT1.5 / llama.cpp)
+echo  Input : %FILE%
+echo  Output: %OUTDIR%
+echo ============================================================
+echo.
+"%PY%" -m 30_src.translator --input "%FILE%"
+set "RC=%ERRORLEVEL%"
+goto :report
+
+:pass_flags
+"%PY%" -m 30_src.translator %*
+set "RC=%ERRORLEVEL%"
+
+:report
 echo.
 if "%RC%"=="0" (
-  echo [OK] Done. Output saved in "%OUTDIR%".
+  echo [OK] Done. Check "%OUTDIR%".
 ) else (
   echo [FAIL] Exit code %RC%. Check "%ROOT%60_logs".
 )

@@ -678,15 +678,34 @@ _TWINE_LINK_RE = re.compile(r"\[\[([^\[\]|>]+)(?:\||->|<-)[^\[\]]+\]\]|\[\[([^\[
 _HTML_TAG_RE = re.compile(r"<[^>]+>")
 
 
+def _safe_join_within(base_dir: str, rel_path: str) -> str | None:
+    if not rel_path or not isinstance(rel_path, str):
+        return None
+    cleaned = rel_path.strip()
+    if not cleaned or os.path.isabs(cleaned) or re.match(r"^[A-Za-z]:", cleaned) or cleaned.startswith(("/", "\\")):
+        return None
+    base_real = os.path.realpath(base_dir)
+    cand_real = os.path.realpath(os.path.join(base_real, cleaned))
+    try:
+        if os.path.commonpath([base_real, cand_real]) != base_real:
+            return None
+    except ValueError:
+        return None
+    return cand_real
+
+
 def _find_twine_html(game_dir: str) -> str | None:
     cands = []
     pkg_path = os.path.join(game_dir, "package.json")
     if os.path.isfile(pkg_path):
         try:
-            pkg = json.load(open(pkg_path, "r", encoding="utf-8"))
+            with open(pkg_path, "r", encoding="utf-8") as f:
+                pkg = json.load(f)
             m = (pkg.get("main") or "").strip()
             if m:
-                cands.append(os.path.normpath(os.path.join(game_dir, m)))
+                safe = _safe_join_within(game_dir, m)
+                if safe:
+                    cands.append(safe)
         except Exception:
             pass
     for rel in ("index.html", "www/index.html"):

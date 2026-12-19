@@ -1,18 +1,19 @@
 # -*- coding: utf-8 -*-
-"""基地车（MCV）自动展开模块：硬件检测（CUDA/Vulkan/CPU）+ 多源测速 + 12线程断点下载 + 自动解压。"""
+"""基地车（MCV）自动展开模块：硬件检测（CUDA/Vulkan/CPU）+ 多源测速 + 真断点分片下载 + SHA-256 强校验 + 防 Zip Slip 安全解压。"""
 from __future__ import annotations
 
 import concurrent.futures
+import hashlib
 import json
 import os
 import re
-import shutil
+import stat
 import subprocess
 import threading
 import time
 import zipfile
 from dataclasses import dataclass
-from typing import Callable, List, Tuple
+from typing import Callable, Dict, List, Set, Tuple
 
 import httpx
 
@@ -30,6 +31,18 @@ from .config import (
 )
 
 LLAMA_TAG = "b13494"
+
+# 官方发布文件 SHA-256 白名单（来源：ggml-org/llama.cpp b13494 Release API 与 tencent/HY-MT1.5-1.8B-GGUF LFS）
+# 任何第三方镜像或代理下载的文件都必须通过此处 SHA-256 校验，否则立即删除并拒绝执行/解压。
+EXPECTED_SHA256: Dict[str, str] = {
+    "llama-b13494-bin-win-cuda-12.4-x64.zip": "cd37e242e9178fedc64b9a8adf44efa64ff1ff1d6956834aa794ef4afc8d99c8",
+    "cudart-llama-bin-win-cuda-12.4-x64.zip": "8c79a9b226de4b3cacfd1f83d24f962d0773be79f1e7b75c6af4ded7e32ae1d6",
+    "llama-b13494-bin-win-vulkan-x64.zip": "8f818781ad7e71cd4456761a57a8dde9b070dc4ec925d8aa76fc5ba84985452f",
+    "llama-b13494-bin-win-cpu-x64.zip": "60d3182c9ef369847771545e47a28904823e3309ca5c36044f1ab503c00acf9f",
+    "HY-MT1.5-1.8B-Q8_0.gguf": "6789b06d0902f2f5312c0e1703d56ccbddfcfb6c653d22519b7c720f7db9a98e",
+    "HY-MT1.5-1.8B-Q6_K.gguf": "c3819200ab9a79cb29b9a05ce8920e2eb01ae7ce520094fc5b57356494f3c641",
+    "HY-MT1.5-1.8B-Q4_K_M.gguf": "4383ac0c3c8e476de98ff979c2a3f069f8c4fb385e7860cf2d28da896cc477c7",
+}
 
 MODEL_CATALOG = {
     "Q8_0": {
@@ -70,6 +83,62 @@ class HardwareInfo:
     recommended_quant: str      # Q8_0 / Q4_K_M
 
 
+def compute_sha256(path: str) -> str:
+    h = hashlib.sha256()
+    with open(path, "rb") as f:
+        while True:
+            b = f.read(4 * 1024 * 1024)
+            if not b:
+                break
+            h.update(b)
+    return h.hexdigest().lower()
+
+
+def verify_sha256(path: str, expected_hex: str) -> str:
+    """校验文件 SHA-256；若不匹配则立即删除文件并抛出异常。"""
+    actual = compute_sha256(path)
+    if actual != expected_hex.lower():
+        try:
+            os.remove(path)
+        except OSError:
+            pass
+        raise ValueError(
+            f"SHA-256 校验失败 ({os.path.basename(path)}): 期望 {expected_hex.lower()}，实得 {actual}，已删除可疑文件。"
+        )
+    return actual
+
+
+def safe_extract_zip(zip_path: str, dest_dir: str):
+    """防 Zip Slip 路径穿越与符号链接攻击的安全 ZIP 解压。"""
+    dest_real = os.path.realpath(dest_dir)
+    os.makedirs(dest_real, exist_ok=True)
+
+    with zipfile.ZipFile(zip_path, "r") as zf:
+        for info in zf.infolist():
+            member = info.filename.replace("\\", "/")
+            if not member or member.startswith("/") or re.match(r"^[A-Za-z]:", member):
+                raise ValueError(f"ZIP 包含非法绝对路径条目: {info.filename}")
+            # 拒绝符号链接条目
+            mode = info.external_attr >> 16
+            if stat.S_ISLNK(mode):
+                raise ValueError(f"ZIP 包含符号链接条目（已拒绝）: {info.filename}")
+
+            target = os.path.realpath(os.path.join(dest_real, member))
+            if os.path.commonpath([dest_real, target]) != dest_real:
+                raise ValueError(f"ZIP 路径穿越攻击被拦截: {info.filename}")
+
+            if info.is_dir() or member.endswith("/"):
+                os.makedirs(target, exist_ok=True)
+            else:
+                os.makedirs(os.path.dirname(target), exist_ok=True)
+                with zf.open(info, "r") as src, open(target, "wb") as dst:
+                    while True:
+                        buf = src.read(1024 * 1024)
+                        if not buf:
+                            break
+                        dst.write(buf)
+
+
 def _run_quiet(cmd: List[str], timeout: float = 5.0) -> str:
     try:
         flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
@@ -87,7 +156,6 @@ def _run_quiet(cmd: List[str], timeout: float = 5.0) -> str:
 def detect_hardware() -> HardwareInfo:
     cores = os.cpu_count() or 4
 
-    # 1) 优先探测 NVIDIA GPU 与驱动 CUDA 版本
     nv = _run_quiet(
         ["nvidia-smi", "--query-gpu=name,memory.total,memory.free", "--format=csv,noheader,nounits"]
     ).strip()
@@ -98,7 +166,6 @@ def detect_hardware() -> HardwareInfo:
             name = parts[0]
             total_mb = int(re.sub(r"\D", "", parts[1]) or 0)
             free_mb = int(re.sub(r"\D", "", parts[2]) or 0)
-            # 查驱动支持的 CUDA 版本
             cuda_ver = ""
             q_out = _run_quiet(["nvidia-smi"])
             m = re.search(r"CUDA Version:\s*([0-9]+\.[0-9]+)", q_out)
@@ -124,7 +191,6 @@ def detect_hardware() -> HardwareInfo:
                 recommended_quant=quant,
             )
 
-    # 2) 非 N 卡：通过 PowerShell WMI 检测 AMD / Intel 显卡
     ps_out = _run_quiet(
         [
             "powershell", "-NoProfile", "-Command",
@@ -193,7 +259,6 @@ def check_ready() -> Tuple[bool, bool, str]:
     cfg = load_config()
     if os.path.isfile(cfg.model_abs_path):
         return llama_ok, True, cfg.model_path
-    # 若 config 指定的模型不在，自动找 10_model 下任意已有的 .gguf
     if os.path.isdir(MODEL_DIR):
         for fn in sorted(os.listdir(MODEL_DIR)):
             if fn.lower().endswith(".gguf") and os.path.getsize(os.path.join(MODEL_DIR, fn)) > 50 * 1024 * 1024:
@@ -219,13 +284,13 @@ def _github_urls(asset_name: str) -> List[Tuple[str, str]]:
     ]
 
 
-def pick_fastest_url(
+def rank_mirrors(
     candidates: List[Tuple[str, str]],
     log_cb: Callable[[str], None] | None = None,
     cancel_event: threading.Event | None = None,
-) -> Tuple[str, str]:
-    """对多个镜像/原站做 3 秒极速测速，返回速度最快的 (源名称, URL)。"""
-    best_name, best_url, best_speed = "", "", -1.0
+) -> List[Tuple[str, str]]:
+    """对多个镜像/原站做短时测速，按下载速度从快到慢排序返回可用源列表。"""
+    scored: List[Tuple[float, str, str]] = []
     for name, url in candidates:
         if cancel_event and cancel_event.is_set():
             raise RuntimeError("用户取消部署")
@@ -244,9 +309,7 @@ def pick_fastest_url(
                     spd = got / 1048576.0 / dt
                     if log_cb:
                         log_cb(f"  [测速] {name}: {spd:.2f} MB/s")
-                    if spd > best_speed:
-                        best_name, best_url, best_speed = name, url, spd
-                    # 如果已经很快（>= 8 MB/s），直接采用不再多花时间测后面源
+                    scored.append((spd, name, url))
                     if spd >= 8.0:
                         break
         except Exception:
@@ -254,11 +317,32 @@ def pick_fastest_url(
                 log_cb(f"  [测速] {name}: 不可用")
             continue
 
-    if not best_url:
+    if not scored:
         raise RuntimeError("所有下载源均连接失败，请检查网络连接。")
+    scored.sort(key=lambda x: -x[0])
     if log_cb:
-        log_cb(f"  => 选定最快源: {best_name} ({best_speed:.2f} MB/s)")
-    return best_name, best_url
+        log_cb(f"  => 首选最快源: {scored[0][1]} ({scored[0][0]:.2f} MB/s)")
+    return [(name, url) for _, name, url in scored]
+
+
+def _load_resume_meta(meta_path: str, total: int, chunk_size: int) -> Set[int]:
+    if not os.path.isfile(meta_path):
+        return set()
+    try:
+        with open(meta_path, "r", encoding="utf-8") as f:
+            data = json.load(f)
+        if data.get("total") == total and data.get("chunk_size") == chunk_size:
+            return {int(x) for x in data.get("completed", [])}
+    except Exception:
+        pass
+    return set()
+
+
+def _save_resume_meta(meta_path: str, total: int, chunk_size: int, completed: Set[int]):
+    tmp_meta = meta_path + ".tmp"
+    with open(tmp_meta, "w", encoding="utf-8") as f:
+        json.dump({"total": total, "chunk_size": chunk_size, "completed": sorted(completed)}, f)
+    os.replace(tmp_meta, meta_path)
 
 
 def download_turbo(
@@ -266,12 +350,14 @@ def download_turbo(
     dest: str,
     workers: int = 12,
     chunk_size: int = 4 * 1024 * 1024,
+    expected_sha256: str | None = None,
     progress_cb: Callable[[float, str], None] | None = None,
     cancel_event: threading.Event | None = None,
 ):
-    """多线程 HTTP Range 分片极速下载（支持不支持 Range 的服务器自动回退单流）。"""
-    os.makedirs(os.path.dirname(dest), exist_ok=True)
+    """多线程 HTTP Range 分片真断点下载 + 强制 SHA-256 完整性校验。"""
+    os.makedirs(os.path.dirname(os.path.abspath(dest)), exist_ok=True)
     tmp = dest + ".part"
+    meta_path = dest + ".part.meta"
     fname = os.path.basename(dest)
 
     with httpx.Client(follow_redirects=True, timeout=20.0) as client:
@@ -280,42 +366,73 @@ def download_turbo(
             total = int(r.headers.get("content-length") or 0)
             accept_ranges = "bytes" in (r.headers.get("accept-ranges") or "").lower()
 
-    if total <= 0 or not accept_ranges or total < 8 * 1024 * 1024:
-        # 单流下载回退
+    # 小文件或不支持 Range 的服务器：单流下载（若支持 Range 且已有 .part 则续传）
+    if total <= 0 or not accept_ranges or total < 2 * chunk_size:
+        existing = os.path.getsize(tmp) if os.path.isfile(tmp) else 0
+        headers = {}
+        mode = "wb"
         done = 0
+        if accept_ranges and 0 < existing < total:
+            headers["Range"] = f"bytes={existing}-"
+            mode = "ab"
+            done = existing
         t0 = time.time()
+        session_bytes = 0
         with httpx.Client(follow_redirects=True, timeout=httpx.Timeout(20.0, read=30.0)) as c:
-            with c.stream("GET", url) as r:
+            with c.stream("GET", url, headers=headers) as r:
+                if mode == "ab" and r.status_code != 206:
+                    mode = "wb"
+                    done = 0
                 r.raise_for_status()
-                with open(tmp, "wb") as f:
+                with open(tmp, mode) as f:
                     for b in r.iter_bytes(262144):
                         if cancel_event and cancel_event.is_set():
                             raise RuntimeError("用户取消下载")
                         f.write(b)
                         done += len(b)
+                        session_bytes += len(b)
                         if progress_cb and total > 0:
-                            spd = done / max(time.time() - t0, 1e-6) / 1048576.0
+                            spd = session_bytes / max(time.time() - t0, 1e-6) / 1048576.0
                             progress_cb(done / total, f"{fname} {done/1048576:.1f}/{total/1048576:.1f} MB ({spd:.1f} MB/s)")
+        if expected_sha256:
+            if progress_cb:
+                progress_cb(0.99, f"正在校验 {fname} SHA-256...")
+            verify_sha256(tmp, expected_sha256)
+        if os.path.isfile(meta_path):
+            try:
+                os.remove(meta_path)
+            except OSError:
+                pass
         os.replace(tmp, dest)
         return
 
-    with open(tmp, "wb") as f:
-        f.truncate(total)
-
-    ranges = []
+    # 分片真断点续传
+    ranges: List[Tuple[int, int, int]] = []
     pos = 0
+    idx = 0
     while pos < total:
         end = min(pos + chunk_size - 1, total - 1)
-        ranges.append((pos, end))
+        ranges.append((idx, pos, end))
         pos = end + 1
+        idx += 1
 
-    done_bytes = 0
+    completed: Set[int] = set()
+    if os.path.isfile(tmp) and os.path.getsize(tmp) == total:
+        completed = _load_resume_meta(meta_path, total, chunk_size)
+    else:
+        with open(tmp, "wb") as f:
+            f.truncate(total)
+        _save_resume_meta(meta_path, total, chunk_size, completed)
+
+    pending = [r for r in ranges if r[0] not in completed]
+    done_bytes = sum(end - start + 1 for cid, start, end in ranges if cid in completed)
+    session_bytes = 0
     lock = threading.Lock()
     t0 = time.time()
     last_cb = [0.0]
 
-    def fetch_part(start: int, end: int):
-        nonlocal done_bytes
+    def fetch_part(cid: int, start: int, end: int):
+        nonlocal done_bytes, session_bytes
         for attempt in range(5):
             if cancel_event and cancel_event.is_set():
                 raise RuntimeError("用户取消下载")
@@ -332,15 +449,18 @@ def download_turbo(
                         expected = end - start + 1
                         if len(buf) != expected:
                             raise RuntimeError(f"chunk size mismatch {len(buf)}!={expected}")
-                with open(tmp, "r+b") as f:
-                    f.seek(start)
-                    f.write(buf)
                 with lock:
+                    with open(tmp, "r+b") as f:
+                        f.seek(start)
+                        f.write(buf)
+                    completed.add(cid)
+                    _save_resume_meta(meta_path, total, chunk_size, completed)
                     done_bytes += expected
+                    session_bytes += expected
                     now = time.time()
                     if progress_cb and (now - last_cb[0] >= 0.25 or done_bytes >= total):
                         last_cb[0] = now
-                        spd = done_bytes / max(now - t0, 1e-6) / 1048576.0
+                        spd = session_bytes / max(now - t0, 1e-6) / 1048576.0
                         progress_cb(
                             done_bytes / total,
                             f"{fname} {done_bytes/1048576:.1f}/{total/1048576:.1f} MB ({spd:.1f} MB/s)",
@@ -353,14 +473,72 @@ def download_turbo(
                     raise
                 time.sleep(1.2 * (attempt + 1))
 
-    with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as ex:
-        futs = [ex.submit(fetch_part, s, e) for s, e in ranges]
-        for fut in concurrent.futures.as_completed(futs):
-            fut.result()
+    if pending:
+        with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as ex:
+            futs = [ex.submit(fetch_part, cid, s, e) for cid, s, e in pending]
+            for fut in concurrent.futures.as_completed(futs):
+                fut.result()
 
     if os.path.getsize(tmp) != total:
         raise RuntimeError("下载文件大小校验失败")
+
+    if expected_sha256:
+        if progress_cb:
+            progress_cb(0.99, f"正在校验 {fname} SHA-256...")
+        try:
+            verify_sha256(tmp, expected_sha256)
+        except Exception:
+            if os.path.isfile(meta_path):
+                try:
+                    os.remove(meta_path)
+                except OSError:
+                    pass
+            raise
+
+    if os.path.isfile(meta_path):
+        try:
+            os.remove(meta_path)
+        except OSError:
+            pass
     os.replace(tmp, dest)
+
+
+def _download_verified_from_mirrors(
+    filename: str,
+    dest: str,
+    candidates: List[Tuple[str, str]],
+    log_cb: Callable[[str], None] | None,
+    progress_cb: Callable[[float, str], None] | None,
+    cancel_event: threading.Event | None,
+):
+    expected = EXPECTED_SHA256.get(filename)
+    if not expected:
+        raise RuntimeError(f"拒绝下载未登记官方 SHA-256 哈希的文件: {filename}")
+
+    ranked = rank_mirrors(candidates, log_cb=log_cb, cancel_event=cancel_event)
+    last_err: Exception | None = None
+    for name, url in ranked:
+        try:
+            if log_cb:
+                log_cb(f"  正在从 [{name}] 下载 {filename}（完成后校验 SHA-256）...")
+            download_turbo(
+                url,
+                dest,
+                workers=12,
+                expected_sha256=expected,
+                progress_cb=progress_cb,
+                cancel_event=cancel_event,
+            )
+            if log_cb:
+                log_cb(f"  [安全校验通过] {filename} SHA-256 = {expected[:16]}...")
+            return
+        except Exception as e:
+            last_err = e
+            if cancel_event and cancel_event.is_set():
+                raise
+            if log_cb:
+                log_cb(f"  [WARN] 源 [{name}] 失败 ({e})，自动切换下一个候选源...")
+    raise RuntimeError(f"所有镜像源下载或校验 {filename} 均失败: {last_err}")
 
 
 def deploy_base(
@@ -370,7 +548,7 @@ def deploy_base(
     progress_cb: Callable[[float, str], None] | None = None,
     cancel_event: threading.Event | None = None,
 ):
-    """一键基地车展开：创建目录 + 下载匹配显卡的 llama.cpp + 下载模型 + 写入配置。"""
+    """一键基地车展开：创建目录 + 下载并校验 SHA-256 的 llama.cpp + 模型 + 写入配置。"""
     def emit(msg: str):
         if log_cb:
             log_cb(msg)
@@ -383,21 +561,21 @@ def deploy_base(
     server_exe = os.path.join(LLAMA_DIR, "llama-server.exe")
     if not os.path.isfile(server_exe):
         assets = LLAMA_ASSETS.get(backend, LLAMA_ASSETS["vulkan"])
-        emit(f"[部署 1/2] 准备下载推理引擎 llama.cpp ({backend.upper()})...")
+        emit(f"[部署 1/2] 准备下载并校验推理引擎 llama.cpp ({backend.upper()})...")
         for asset in assets:
-            _, url = pick_fastest_url(_github_urls(asset), log_cb=emit, cancel_event=cancel_event)
             zip_path = os.path.join(tmp_dir, asset)
-            download_turbo(url, zip_path, workers=12, progress_cb=progress_cb, cancel_event=cancel_event)
-            emit(f"  正在解压 {asset} -> 20_env\\llama\\ ...")
+            _download_verified_from_mirrors(
+                asset, zip_path, _github_urls(asset), emit, progress_cb, cancel_event
+            )
+            emit(f"  正在安全解压 {asset} -> 20_env\\llama\\ ...")
             if progress_cb:
-                progress_cb(0.98, f"正在解压 {asset}...")
-            with zipfile.ZipFile(zip_path, "r") as zf:
-                zf.extractall(LLAMA_DIR)
+                progress_cb(0.98, f"正在安全解压 {asset}...")
+            safe_extract_zip(zip_path, LLAMA_DIR)
             try:
                 os.remove(zip_path)
             except OSError:
                 pass
-        emit("[部署 1/2] llama.cpp 运行时已就绪。")
+        emit("[部署 1/2] llama.cpp 运行时校验与解压完成。")
     else:
         emit("[部署 1/2] 检测到本地已有 llama-server.exe，跳过下载。")
 
@@ -406,9 +584,10 @@ def deploy_base(
     fname = info["filename"]
     model_dest = os.path.join(MODEL_DIR, fname)
     if not os.path.isfile(model_dest):
-        emit(f"[部署 2/2] 准备下载翻译模型 {fname} ({info['size_mb']} MB)...")
-        _, url = pick_fastest_url(_model_urls(fname), log_cb=emit, cancel_event=cancel_event)
-        download_turbo(url, model_dest, workers=12, progress_cb=progress_cb, cancel_event=cancel_event)
+        emit(f"[部署 2/2] 准备下载并校验翻译模型 {fname} ({info['size_mb']} MB)...")
+        _download_verified_from_mirrors(
+            fname, model_dest, _model_urls(fname), emit, progress_cb, cancel_event
+        )
         emit(f"[部署 2/2] 模型 {fname} 已就绪。")
     else:
         emit(f"[部署 2/2] 检测到本地已有 {fname}，跳过下载。")
@@ -439,4 +618,4 @@ def deploy_base(
 
     if progress_cb:
         progress_cb(1.0, "基地车展开完成，全部就绪！")
-    emit("[完成] 基地车展开完毕，现在可以直接开始翻译与打补丁！")
+    emit("[完成] 基地车展开完毕，所有文件均通过 SHA-256 校验，现在可以直接开始翻译与打补丁！")

@@ -289,15 +289,15 @@ NWJS_PATCH_JS = r'''/* 自动生成：NW.js 通用中文补丁（支持 RPG Make
     } catch (e) {}
   }
 
-  // RPG Maker 常见转义符与 Yanfly 标签
-  var RPGM_ESC_SPLIT_RE = /(\x1b(?:[A-Za-z]+\[[^\]]*\]|[A-Za-z]+<[^>]*>|.)|\\(?:n[clr]?<[^>]*>|[A-Za-z]+\[[^\]]*\]|[.$|!><^{}G])|<\/?(?:WordWrap|br|i|b|u)[^>]*>)/gi;
+  // RPG Maker 常见转义符、Yanfly 标签与插件特效词（如 \Shake）
+  var RPGM_ESC_SPLIT_RE = /(\x1b(?:[A-Za-z]+\[[^\]]*\]|[A-Za-z]+<[^>]*>|[A-Za-z]{2,}\b|.)|\\(?:n[clr]?<[^>]*>|[A-Za-z]+\[[^\]]*\]|[A-Za-z]{2,}\b|[.$|!><^{}G])|<\/?(?:WordWrap|br|i|b|u)[^>]*>)/gi;
   var NAME_BOX_RE = /^((?:\\|\x1b)n[clr]?<)([^>]+)(>)$/i;
-  var LEADING_META_RE = /^((?:\s*(?:(?:\\|\x1b)(?:n[clr]?<[^>]*>|c\[\d+\]|fs\[\d+\]|fn<[^>]*>|px\[\d+\]|py\[\d+\]|af\[\d+\]|m\[\d+\]|s\[\d+\]|w\[\d+\]|[><{}])|<WordWrap>))+)/i;
+  var LEADING_META_RE = /^((?:\s*(?:(?:\\|\x1b)(?:n[clr]?<[^>]*>|c\[\d+\]|fs\[\d+\]|fn<[^>]*>|px\[\d+\]|py\[\d+\]|af\[\d+\]|m\[\d+\]|s\[\d+\]|w\[\d+\]|[A-Za-z]{2,}\b|[><{}])|<WordWrap>))+)/i;
   var TRAILING_META_RE = /((?:(?:\\|\x1b)(?:c\[\d+\]|[!^.|]|w\[\d+\]|fr)|<\/WordWrap>)\s*)+$/i;
-  // 句中不可见停顿/速度/字号/颜色控制符（MTool 导出长句时常把它们剥离掉，如 .\..\. 里的 \.）
-  var INLINE_STYLE_ESC_RE = /(?:\\|\x1b)(?:[.|!^><{}]|(?:w|s|c|fs|oc|ow|px|py|fb|fi|fr)(?:\[[^\]]*\])?)|<\/?(?:WordWrap|br|i|b|u)[^>]*>/gi;
+  // 句中不可见停顿/速度/字号/颜色控制符（MTool 导出长句时常把它们剥离掉，如 .\..\.. 里的 \.）
+  var INLINE_STYLE_ESC_RE = /(?:\\|\x1b)(?:[.|!^><{}]|(?:w|s|c|fs|oc|ow|px|py|fb|fi|fr)(?:\[[^\]]*\])?|[A-Za-z]{2,}\b)|<\/?(?:WordWrap|br|i|b|u)[^>]*>/gi;
 
-  function lookupDirect(s) {
+  function lookupRaw(s) {
     if (typeof s !== "string" || !s) return null;
     if (zhMap[s] !== undefined) return zhMap[s];
     var nk = normKey(s);
@@ -311,6 +311,32 @@ NWJS_PATCH_JS = r'''/* 自动生成：NW.js 通用中文补丁（支持 RPG Make
       var lead2 = s.slice(0, s.length - s.trimStart().length);
       var trail2 = s.slice(s.trimEnd().length);
       return lead2 + zhFlatMap[fk] + trail2;
+    }
+    return null;
+  }
+
+  function lookupDirect(s) {
+    var direct = lookupRaw(s);
+    if (direct !== null) return direct;
+    if (typeof s !== "string" || s.length < 3) return null;
+    var lead = s.slice(0, s.length - s.trimStart().length);
+    var trail = s.slice(s.trimEnd().length);
+    var trimmed = s.trim();
+    // 兼容部分词典去掉外层引号、括号或末尾 <3 颜文字的情况，命中后保留原包裹符号
+    var pairs = [['"', '"'], ['\u201c', '\u201d'], ['(', ')']];
+    for (var i = 0; i < pairs.length; i++) {
+      var o = pairs[i][0], c = pairs[i][1];
+      if (trimmed.length >= 3 && trimmed.charAt(0) === o && trimmed.charAt(trimmed.length - 1) === c) {
+        var innerHit = lookupRaw(trimmed.slice(1, -1));
+        if (innerHit !== null) return lead + o + innerHit + c + trail;
+      }
+    }
+    if (/\s*<3$/.test(trimmed)) {
+      var m3 = /^(.*?)(\s*<3)$/.exec(trimmed);
+      if (m3 && m3[1]) {
+        var heartHit = lookupRaw(m3[1]);
+        if (heartHit !== null) return lead + heartHit + m3[2] + trail;
+      }
     }
     return null;
   }

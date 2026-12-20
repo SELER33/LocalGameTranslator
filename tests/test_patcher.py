@@ -139,6 +139,9 @@ class TestPatcherSecurityAndCorrectness(unittest.TestCase):
                 "Custom HUD Label": "自定义界面标签",
                 "Silver Forest": "银色森林",
                 "Accept": "接受",
+                "WHAT ARE YOU DOOOOIIIING?": "你到底在干什么啊？",
+                "yes": "是的",
+                "Guh": "咕噜……",
             }, f, ensure_ascii=False)
         js_path = os.path.join(js_dir, "zh_patch_nwjs.js")
         with open(js_path, "w", encoding="utf-8") as f:
@@ -227,6 +230,11 @@ $gameMessage._texts = [
   "Goddess soft touch.\\..\\.."
 ];
 assert.strictEqual(wm.startMessage(), "\\n<教堂少女>哇，她走了。\n…你会感受到女神的温柔触碰……");
+// Test word-style plugin tag (\Shake), outer quotes/parens, and trailing <3
+assert.strictEqual(wb.convertEscapeCharacters("\\Shake WHAT ARE YOU DOOOOIIIING?"), "\x1bShake 你到底在干什么啊？");
+assert.strictEqual(wb.drawText("(yes)"), "(是的)");
+assert.strictEqual(wb.drawText("\"yes\""), "\"是的\"");
+assert.strictEqual(wb.drawText("Guh <3"), "咕噜…… <3");
 // Test DataManager.onLoad translating $dataMap displayName + joined 401 block + 102 choice
 const mapObj = {
   displayName: "Silver Forest",

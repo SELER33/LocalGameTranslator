@@ -131,6 +131,8 @@ class TestPatcherSecurityAndCorrectness(unittest.TestCase):
         with open(os.path.join(js_dir, "zh_patch.json"), "w", encoding="utf-8") as f:
             json.dump({
                 "Judging by the size,\nthere is a horde.": "从大小来看，\n里面有一群怪。",
+                "... and you'll feel the Goddess soft touch...": "…你会感受到女神的温柔触碰……",
+                "Church Girl": "教堂少女",
                 "Whew, she's gone.": "哇，她走了。",
                 "Goblin Layer": "哥布林图层",
                 "Increase Strength by 1.\\": "力量增加1。",
@@ -175,6 +177,9 @@ Window_Base.prototype.drawTextEx = function(t) { return this.convertEscapeCharac
 global.Bitmap = function() {};
 Bitmap.prototype.drawText = function(t) { return t; };
 
+global.Window_Message = function() {};
+Window_Message.prototype.startMessage = function() { return $gameMessage._texts.join("\n"); };
+
 global.DataManager = { onLoad(obj) { return obj; } };
 global.SceneManager = { run() {}, goto() {} };
 
@@ -200,6 +205,28 @@ const gm = new Game_Message();
 gm.add("Judging by the size, ");
 gm.add("there is a horde.");
 assert.strictEqual(gm.allText(), "从大小来看，\n里面有一群怪。");
+// Test inline \. pauses inside dramatic ellipsis (.\..\.. displays as "...") + Yanfly name box
+assert.strictEqual(
+  wb.convertEscapeCharacters("\\n<Church Girl>.\\..\\.. and you'll feel the Goddess soft touch.\\..\\.."),
+  "\x1bn<教堂少女>…你会感受到女神的温柔触碰……"
+);
+// Test trailing \. after 3 dots is preserved while body still matches
+assert.strictEqual(
+  wb.convertEscapeCharacters("\\n<Church Girl>.\\..\\.. and you'll feel the Goddess soft touch.\\..\\..\\."),
+  "\x1bn<教堂少女>…你会感受到女神的温柔触碰……\x1b."
+);
+// Test <WordWrap> split across two 401 lines matching single-line MTool key via flat-space index
+global.$gameMessage = new Game_Message();
+$gameMessage._texts = ["\\n<Church Girl><WordWrap>... and you'll feel the", "Goddess soft touch..."];
+const wm = new Window_Message();
+assert.strictEqual(wm.startMessage(), "\\n<教堂少女><WordWrap>…你会感受到女神的温柔触碰……");
+// Test mixed Show Text box: line 0 is short sentence with name box, lines 1-2 are wrapped long sentence with \. pauses
+$gameMessage._texts = [
+  "\\n<Church Girl>Whew, she's gone.",
+  ".\\..\\.. and you'll feel the",
+  "Goddess soft touch.\\..\\.."
+];
+assert.strictEqual(wm.startMessage(), "\\n<教堂少女>哇，她走了。\n…你会感受到女神的温柔触碰……");
 // Test DataManager.onLoad translating $dataMap displayName + joined 401 block + 102 choice
 const mapObj = {
   displayName: "Silver Forest",

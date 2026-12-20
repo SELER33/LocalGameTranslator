@@ -192,6 +192,7 @@ NWJS_PATCH_JS = r'''/* 自动生成：NW.js 通用中文补丁（支持 RPG Make
 
   var zhMap = Object.create(null);
   var zhNormMap = Object.create(null);
+  var zhFlatMap = Object.create(null);
   var zhCount = 0;
 
   function normKey(s) {
@@ -200,6 +201,10 @@ NWJS_PATCH_JS = r'''/* 自动生成：NW.js 通用中文补丁（支持 RPG Make
       .replace(/\r/g, "\n")
       .replace(/[ \t]*\n[ \t]*/g, "\n")
       .trim();
+  }
+
+  function flatKey(s) {
+    return s.replace(/\s+/g, " ").trim();
   }
 
   function registerEntry(k, v) {
@@ -211,11 +216,17 @@ NWJS_PATCH_JS = r'''/* 自动生成：NW.js 通用中文补丁（支持 RPG Make
     if (nk && zhNormMap[nk] === undefined) {
       zhNormMap[nk] = v;
     }
+    var fk = flatKey(k);
+    if (fk && zhFlatMap[fk] === undefined) {
+      zhFlatMap[fk] = v;
+    }
     // 兼容 MTool 在部分转义处遗留末尾反斜杠的键（如 "Increase Strength by 1.\\"）
     if (nk && /\\+$/.test(nk)) {
       var noSlash = nk.replace(/\\+$/, "").trim();
-      if (noSlash && zhNormMap[noSlash] === undefined) {
-        zhNormMap[noSlash] = v;
+      if (noSlash) {
+        if (zhNormMap[noSlash] === undefined) zhNormMap[noSlash] = v;
+        var fk2 = flatKey(noSlash);
+        if (fk2 && zhFlatMap[fk2] === undefined) zhFlatMap[fk2] = v;
       }
     }
   }
@@ -278,19 +289,70 @@ NWJS_PATCH_JS = r'''/* 自动生成：NW.js 通用中文补丁（支持 RPG Make
     } catch (e) {}
   }
 
-  // RPG Maker 常见转义符与 Yanfly 标签（用于分段保留控制符并精准翻译正文与名字框）
+  // RPG Maker 常见转义符与 Yanfly 标签
   var RPGM_ESC_SPLIT_RE = /(\x1b(?:[A-Za-z]+\[[^\]]*\]|[A-Za-z]+<[^>]*>|.)|\\(?:n[clr]?<[^>]*>|[A-Za-z]+\[[^\]]*\]|[.$|!><^{}G])|<\/?(?:WordWrap|br|i|b|u)[^>]*>)/gi;
   var NAME_BOX_RE = /^((?:\\|\x1b)n[clr]?<)([^>]+)(>)$/i;
+  var LEADING_META_RE = /^((?:\s*(?:(?:\\|\x1b)(?:n[clr]?<[^>]*>|c\[\d+\]|fs\[\d+\]|fn<[^>]*>|px\[\d+\]|py\[\d+\]|af\[\d+\]|m\[\d+\]|s\[\d+\]|w\[\d+\]|[><{}])|<WordWrap>))+)/i;
+  var TRAILING_META_RE = /((?:(?:\\|\x1b)(?:c\[\d+\]|[!^.|]|w\[\d+\]|fr)|<\/WordWrap>)\s*)+$/i;
+  // 句中不可见停顿/速度/字号/颜色控制符（MTool 导出长句时常把它们剥离掉，如 .\..\. 里的 \.）
+  var INLINE_STYLE_ESC_RE = /(?:\\|\x1b)(?:[.|!^><{}]|(?:w|s|c|fs|oc|ow|px|py|fb|fi|fr)(?:\[[^\]]*\])?)|<\/?(?:WordWrap|br|i|b|u)[^>]*>/gi;
 
   function lookupDirect(s) {
     if (typeof s !== "string" || !s) return null;
     if (zhMap[s] !== undefined) return zhMap[s];
     var nk = normKey(s);
-    if (!nk) return null;
-    if (zhNormMap[nk] !== undefined) {
+    if (nk && zhNormMap[nk] !== undefined) {
       var lead = s.slice(0, s.length - s.trimStart().length);
       var trail = s.slice(s.trimEnd().length);
       return lead + zhNormMap[nk] + trail;
+    }
+    var fk = flatKey(s);
+    if (fk && zhFlatMap[fk] !== undefined) {
+      var lead2 = s.slice(0, s.length - s.trimStart().length);
+      var trail2 = s.slice(s.trimEnd().length);
+      return lead2 + zhFlatMap[fk] + trail2;
+    }
+    return null;
+  }
+
+  function translateMetaPrefix(prefix) {
+    if (!prefix) return "";
+    return prefix.replace(/((?:\\|\x1b)n[clr]?<)([^>]+)(>)/gi, function (_m, p1, name, p3) {
+      var hit = lookupDirect(name);
+      return hit !== null ? p1 + hit + p3 : _m;
+    });
+  }
+
+  function translateStrippedInlineEsc(s) {
+    if (s.indexOf("\\") < 0 && s.indexOf("\x1b") < 0 && s.indexOf("<") < 0) return null;
+    var leadPrefix = "";
+    var body = s;
+    var lm = LEADING_META_RE.exec(body);
+    if (lm && lm[1]) {
+      leadPrefix = lm[1];
+      body = body.slice(leadPrefix.length);
+    }
+    var trailSuffix = "";
+    var tm = TRAILING_META_RE.exec(body);
+    if (tm && tm[0]) {
+      trailSuffix = tm[0];
+      body = body.slice(0, body.length - trailSuffix.length);
+    }
+    var cleanBody = body.replace(INLINE_STYLE_ESC_RE, "");
+    var hit = lookupDirect(cleanBody);
+    if (hit !== null) {
+      return translateMetaPrefix(leadPrefix) + hit + trailSuffix;
+    }
+    // 有些游戏会把整段前缀（如 \C[0]）之后再跟多行，也试试整体去内联控制符（保留 \n<Name>）
+    var noName = s.replace(/((?:\\|\x1b)n[clr]?<[^>]*>)/gi, "");
+    var names = s.match(/((?:\\|\x1b)n[clr]?<[^>]*>)/gi);
+    if (names && names.length) {
+      var cleanNoName = noName.replace(INLINE_STYLE_ESC_RE, "");
+      var hit2 = lookupDirect(cleanNoName);
+      if (hit2 !== null) {
+        var trNames = names.map(translateMetaPrefix).join("");
+        return trNames + hit2;
+      }
     }
     return null;
   }
@@ -304,7 +366,6 @@ NWJS_PATCH_JS = r'''/* 自动生成：NW.js 通用中文补丁（支持 RPG Make
       var seg = parts[i];
       if (!seg) continue;
       if (i % 2 === 1) {
-        // 控制符：若为 Yanfly 名字框 \n<Name>，尝试翻译其中的角色名
         var nm = NAME_BOX_RE.exec(seg);
         if (nm) {
           var nHit = lookupDirect(nm[2]);
@@ -314,7 +375,6 @@ NWJS_PATCH_JS = r'''/* 自动生成：NW.js 通用中文补丁（支持 RPG Make
           }
         }
       } else {
-        // 正文片段：先整段查，再按行查
         var hit = lookupDirect(seg);
         if (hit !== null) {
           parts[i] = hit;
@@ -339,30 +399,69 @@ NWJS_PATCH_JS = r'''/* 自动生成：NW.js 通用中文补丁（支持 RPG Make
     return changed ? parts.join("") : null;
   }
 
+  function trSingleLine(s) {
+    if (typeof s !== "string" || !s) return null;
+    var hit = lookupDirect(s);
+    if (hit !== null) return hit;
+    hit = translateStrippedInlineEsc(s);
+    if (hit !== null) return hit;
+    hit = translateByEscSegments(s);
+    if (hit !== null) return hit;
+    return null;
+  }
+
   function tr(s) {
     if (typeof s !== "string" || !s || zhCount === 0) return s;
-    // 1) 整段精确或规范化空白命中（完美覆盖 MTool 合并的 401 多行块）
+    // 1) 整段精确 / 规范化空白 / 折叠换行空格命中（完美覆盖 <WordWrap> 多行合并与双空格）
     var hit = lookupDirect(s);
     if (hit !== null) return hit;
 
-    // 2) 含 RPG Maker 转义符（\C[1]、\n<Name>、\.、\!、<WordWrap> 等）时保留控制符分段翻译
-    var escHit = translateByEscSegments(s);
-    if (escHit !== null) return escHit;
+    // 2) 剥离句中不可见停顿/颜色/字号控制符（如 .\..\.. 中的 \. 或 \w[10]）后整句查表，同时保留名字框与前后控制符
+    var strippedHit = translateStrippedInlineEsc(s);
+    if (strippedHit !== null) return strippedHit;
 
-    // 3) 含换行的多行文本：逐行匹配（每行也支持转义符分段）
+    // 3) 多行文本：优先贪心合并相邻 2~4 行（解决同一对话框内第 1 行短句 + 第 2~3 行折行长句混合），再逐行兜底
     if (s.indexOf("\n") >= 0) {
       var lines = s.replace(/\r\n/g, "\n").split("\n");
+      var out = [];
       var anyLine = false;
-      for (var i = 0; i < lines.length; i++) {
-        var lh = lookupDirect(lines[i]);
-        if (lh === null) lh = translateByEscSegments(lines[i]);
-        if (lh !== null) {
-          lines[i] = lh;
-          anyLine = true;
+      var i = 0;
+      while (i < lines.length) {
+        var matchedWin = false;
+        var maxSpan = Math.min(4, lines.length - i);
+        for (var span = maxSpan; span >= 2; span--) {
+          if (i === 0 && span === lines.length) continue;
+          var chunk = lines.slice(i, i + span).join("\n");
+          var wh = lookupDirect(chunk);
+          if (wh === null) wh = translateStrippedInlineEsc(chunk);
+          if (wh !== null) {
+            out.push(wh);
+            anyLine = true;
+            matchedWin = true;
+            i += span;
+            break;
+          }
         }
+        if (matchedWin) continue;
+        var lh = trSingleLine(lines[i]);
+        if (lh !== null) {
+          out.push(lh);
+          anyLine = true;
+        } else {
+          out.push(lines[i]);
+        }
+        i++;
       }
-      if (anyLine) return lines.join("\n");
+      if (anyLine) return out.join("\n");
+      // 若逐行与窗口都未命中，最后尝试跨行转义分段
+      var escMulti = translateByEscSegments(s);
+      if (escMulti !== null) return escMulti;
+      return s;
     }
+
+    // 4) 单行含 RPG Maker 控制符时按控制符分段翻译
+    var escHit = translateByEscSegments(s);
+    if (escHit !== null) return escHit;
     return s;
   }
 
@@ -412,9 +511,8 @@ NWJS_PATCH_JS = r'''/* 自动生成：NW.js 通用中文补丁（支持 RPG Make
           i++;
         }
         var joined = rawLines.join("\n");
-        var blockHit = lookupDirect(joined);
-        if (blockHit === null) blockHit = translateByEscSegments(joined);
-        if (blockHit !== null && blockHit !== joined) {
+        var blockHit = tr(joined);
+        if (blockHit !== joined) {
           var outLines = blockHit.replace(/\r\n/g, "\n").split("\n");
           var nCmds = i - start;
           if (outLines.length <= nCmds) {
@@ -427,12 +525,6 @@ NWJS_PATCH_JS = r'''/* 自动生成：NW.js 通用中文补丁（支持 RPG Make
               list[start + k2].parameters[0] = outLines[k2];
             }
             list[start + nCmds - 1].parameters[0] = outLines.slice(nCmds - 1).join("\n");
-          }
-        } else {
-          for (var m = start; m < i; m++) {
-            if (typeof list[m].parameters[0] === "string") {
-              list[m].parameters[0] = tr(list[m].parameters[0]);
-            }
           }
         }
         continue;
@@ -587,6 +679,29 @@ NWJS_PATCH_JS = r'''/* 自动生成：NW.js 通用中文补丁（支持 RPG Make
             return f + ', "Microsoft YaHei", "DengXian", "SimHei", sans-serif';
           }
           return f;
+        };
+      });
+    }
+
+    if (window.Window_Message && Window_Message.prototype) {
+      wrapProto(Window_Message.prototype, "startMessage", function (orig) {
+        return function () {
+          try {
+            if (window.$gameMessage && Array.isArray($gameMessage._texts) && $gameMessage._texts.length > 0) {
+              var joined = $gameMessage._texts.join("\n");
+              var blockRes = tr(joined);
+              if (blockRes !== joined) {
+                $gameMessage._texts = blockRes.split("\n");
+              } else {
+                for (var ti = 0; ti < $gameMessage._texts.length; ti++) {
+                  if (typeof $gameMessage._texts[ti] === "string") {
+                    $gameMessage._texts[ti] = tr($gameMessage._texts[ti]);
+                  }
+                }
+              }
+            }
+          } catch (e) {}
+          return orig.call(this);
         };
       });
     }

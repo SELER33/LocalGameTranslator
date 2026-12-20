@@ -114,6 +114,8 @@ def is_code_or_non_text(text: str) -> bool:
         return True
     if not ALPHA_ANY_RE.search(t):
         return True
+    if t.startswith("MTool_Meta_DO_NOT_REMOVE"):
+        return True
     if URL_RE.match(t) or LABEL_RE.match(t) or ACTION_TAG_RE.match(t) or DECOR_RE.search(t):
         return True
     if CODE_START_RE.match(t) or GLSL_RE.search(t) or RENPY_SHADER_RE.match(t):

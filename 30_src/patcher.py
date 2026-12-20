@@ -43,36 +43,69 @@ init -999 python:
     import re
 
     _zh_patch_map = {}
+    _zh_norm_map = {}
     _zh_patch_path = os.path.join(config.gamedir, "zh_patch.json")
+
+    def _zh_norm_key(s):
+        s = s.replace("\r\n", "\n").replace("\r", "\n")
+        s = re.sub(r"[ \t]*\n[ \t]*", "\n", s)
+        return s.strip()
+
     if os.path.isfile(_zh_patch_path):
         try:
             with io.open(_zh_patch_path, "r", encoding="utf-8") as _f:
                 _zh_patch_map = json.load(_f)
+            for _k, _v in _zh_patch_map.items():
+                if isinstance(_k, type(u"")) and isinstance(_v, type(u"")) and _v and _v != _k:
+                    _nk = _zh_norm_key(_k)
+                    if _nk and _nk not in _zh_norm_map:
+                        _zh_norm_map[_nk] = _v
         except Exception:
             _zh_patch_map = {}
+            _zh_norm_map = {}
 
     _zh_outer_tag_re = re.compile(r"^((?:\{[^{}\n]+\})+)(.*?)((?:\{/[^{}\n]+\})+)$", re.S)
+    _zh_inline_tag_re = re.compile(r"(\{[^{}\n]{1,40}\})")
 
-    def _zh_lookup_single(text):
-        if not text:
-            return text
+    def _zh_lookup_direct(text):
         hit = _zh_patch_map.get(text)
         if hit is not None:
             return hit
-        stripped = text.strip()
-        if stripped:
-            hit = _zh_patch_map.get(stripped)
+        nk = _zh_norm_key(text)
+        if nk:
+            hit = _zh_norm_map.get(nk)
             if hit is not None:
                 lead = text[:len(text) - len(text.lstrip())]
                 trail = text[len(text.rstrip()):]
                 return lead + hit + trail
+        return None
+
+    def _zh_lookup_single(text):
+        if not text:
+            return text
+        hit = _zh_lookup_direct(text)
+        if hit is not None:
+            return hit
         # 处理外层格式标签包裹（如 {i}Hello{/i}）
         m = _zh_outer_tag_re.match(text)
         if m:
             inner = m.group(2)
-            inner_hit = _zh_patch_map.get(inner) or _zh_patch_map.get(inner.strip())
+            inner_hit = _zh_lookup_direct(inner)
             if inner_hit is not None:
                 return m.group(1) + inner_hit + m.group(3)
+        # 处理句内停顿/格式标签拆分（如 Hello!{w} How are you?）
+        if "{" in text and "}" in text:
+            segs = _zh_inline_tag_re.split(text)
+            if len(segs) > 1:
+                changed = False
+                for _idx in range(0, len(segs), 2):
+                    if segs[_idx].strip():
+                        _sh = _zh_lookup_direct(segs[_idx])
+                        if _sh is not None:
+                            segs[_idx] = _sh
+                            changed = True
+                if changed:
+                    return "".join(segs)
         return None
 
     def _zh_translate_text(s):
@@ -149,20 +182,46 @@ init 999 python:
 '''
 
 # ============================================================================
-# NW.js 通用无损运行时补丁模板（覆盖 RPG Maker MV/MZ + 通用 HTML5 / Twine / Tyrano / Canvas / PixiJS）
+# NW.js 通用无损运行时补丁模板（覆盖 RPG Maker MV/MZ + YEP 等插件兼容 + 通用 HTML5 / DOM / Canvas / PixiJS）
 # ============================================================================
-NWJS_PATCH_JS = r'''/* 自动生成：NW.js 通用中文补丁（支持 RPG Maker MV/MZ 及 HTML5/DOM/Canvas/PixiJS） */
+NWJS_PATCH_JS = r'''/* 自动生成：NW.js 通用中文补丁（支持 RPG Maker MV/MZ 含插件兼容、转义符分段、多行合并匹配，及 HTML5/DOM/Canvas/PixiJS） */
 (function () {
   "use strict";
   if (window.__ZH_PATCH_LOADED__) return;
   window.__ZH_PATCH_LOADED__ = true;
 
   var zhMap = Object.create(null);
+  var zhNormMap = Object.create(null);
   var zhCount = 0;
+
+  function normKey(s) {
+    return s
+      .replace(/\r\n/g, "\n")
+      .replace(/\r/g, "\n")
+      .replace(/[ \t]*\n[ \t]*/g, "\n")
+      .trim();
+  }
+
+  function registerEntry(k, v) {
+    if (typeof k !== "string" || typeof v !== "string" || !v || v === k) return;
+    if (k.indexOf("MTool_Meta_DO_NOT_REMOVE") === 0) return;
+    zhMap[k] = v;
+    zhCount++;
+    var nk = normKey(k);
+    if (nk && zhNormMap[nk] === undefined) {
+      zhNormMap[nk] = v;
+    }
+    // 兼容 MTool 在部分转义处遗留末尾反斜杠的键（如 "Increase Strength by 1.\\"）
+    if (nk && /\\+$/.test(nk)) {
+      var noSlash = nk.replace(/\\+$/, "").trim();
+      if (noSlash && zhNormMap[noSlash] === undefined) {
+        zhNormMap[noSlash] = v;
+      }
+    }
+  }
 
   function loadDictionarySync() {
     var raw = null;
-    // 1) 优先用 NW.js 内置 Node fs 同步读取（零延迟、不受 CORS 限制）
     try {
       if (typeof require === "function") {
         var fs = require("fs");
@@ -196,7 +255,6 @@ NWJS_PATCH_JS = r'''/* 自动生成：NW.js 通用中文补丁（支持 RPG Make
       }
     } catch (e) {}
 
-    // 2) 回退：同步 XHR（适用于关闭 Node 集成的 NW.js / 浏览器环境）
     if (!raw) {
       try {
         var xhr = new XMLHttpRequest();
@@ -214,45 +272,96 @@ NWJS_PATCH_JS = r'''/* 自动生成：NW.js 通用中文补丁（支持 RPG Make
       var obj = JSON.parse(raw);
       for (var k in obj) {
         if (Object.prototype.hasOwnProperty.call(obj, k)) {
-          var v = obj[k];
-          if (typeof v === "string" && v && v !== k) {
-            zhMap[k] = v;
-            zhCount++;
-          }
+          registerEntry(k, obj[k]);
         }
       }
     } catch (e) {}
   }
 
-  function lookupSingle(s) {
+  // RPG Maker 常见转义符与 Yanfly 标签（用于分段保留控制符并精准翻译正文与名字框）
+  var RPGM_ESC_SPLIT_RE = /(\x1b(?:[A-Za-z]+\[[^\]]*\]|[A-Za-z]+<[^>]*>|.)|\\(?:n[clr]?<[^>]*>|[A-Za-z]+\[[^\]]*\]|[.$|!><^{}G])|<\/?(?:WordWrap|br|i|b|u)[^>]*>)/gi;
+  var NAME_BOX_RE = /^((?:\\|\x1b)n[clr]?<)([^>]+)(>)$/i;
+
+  function lookupDirect(s) {
     if (typeof s !== "string" || !s) return null;
-    var norm = s.indexOf("\r") >= 0 ? s.replace(/\r\n/g, "\n") : s;
-    if (zhMap[norm] !== undefined) return zhMap[norm];
-    var trimmed = norm.trim();
-    if (!trimmed) return null;
-    if (zhMap[trimmed] !== undefined) {
-      var lead = norm.slice(0, norm.length - norm.trimStart().length);
-      var trail = norm.slice(norm.trimEnd().length);
-      return lead + zhMap[trimmed] + trail;
+    if (zhMap[s] !== undefined) return zhMap[s];
+    var nk = normKey(s);
+    if (!nk) return null;
+    if (zhNormMap[nk] !== undefined) {
+      var lead = s.slice(0, s.length - s.trimStart().length);
+      var trail = s.slice(s.trimEnd().length);
+      return lead + zhNormMap[nk] + trail;
     }
     return null;
   }
 
-  function tr(s) {
-    if (typeof s !== "string" || !s || zhCount === 0) return s;
-    var hit = lookupSingle(s);
-    if (hit !== null) return hit;
-    if (s.indexOf("\n") >= 0) {
-      var parts = s.replace(/\r\n/g, "\n").split("\n");
-      var changed = false;
-      for (var i = 0; i < parts.length; i++) {
-        var ph = lookupSingle(parts[i]);
-        if (ph !== null) {
-          parts[i] = ph;
+  function translateByEscSegments(s) {
+    if (s.indexOf("\\") < 0 && s.indexOf("\x1b") < 0 && s.indexOf("<") < 0) return null;
+    var parts = s.split(RPGM_ESC_SPLIT_RE);
+    if (parts.length <= 1) return null;
+    var changed = false;
+    for (var i = 0; i < parts.length; i++) {
+      var seg = parts[i];
+      if (!seg) continue;
+      if (i % 2 === 1) {
+        // 控制符：若为 Yanfly 名字框 \n<Name>，尝试翻译其中的角色名
+        var nm = NAME_BOX_RE.exec(seg);
+        if (nm) {
+          var nHit = lookupDirect(nm[2]);
+          if (nHit !== null) {
+            parts[i] = nm[1] + nHit + nm[3];
+            changed = true;
+          }
+        }
+      } else {
+        // 正文片段：先整段查，再按行查
+        var hit = lookupDirect(seg);
+        if (hit !== null) {
+          parts[i] = hit;
           changed = true;
+        } else if (seg.indexOf("\n") >= 0) {
+          var sub = seg.replace(/\r\n/g, "\n").split("\n");
+          var subChanged = false;
+          for (var j = 0; j < sub.length; j++) {
+            var sh = lookupDirect(sub[j]);
+            if (sh !== null) {
+              sub[j] = sh;
+              subChanged = true;
+            }
+          }
+          if (subChanged) {
+            parts[i] = sub.join("\n");
+            changed = true;
+          }
         }
       }
-      if (changed) return parts.join("\n");
+    }
+    return changed ? parts.join("") : null;
+  }
+
+  function tr(s) {
+    if (typeof s !== "string" || !s || zhCount === 0) return s;
+    // 1) 整段精确或规范化空白命中（完美覆盖 MTool 合并的 401 多行块）
+    var hit = lookupDirect(s);
+    if (hit !== null) return hit;
+
+    // 2) 含 RPG Maker 转义符（\C[1]、\n<Name>、\.、\!、<WordWrap> 等）时保留控制符分段翻译
+    var escHit = translateByEscSegments(s);
+    if (escHit !== null) return escHit;
+
+    // 3) 含换行的多行文本：逐行匹配（每行也支持转义符分段）
+    if (s.indexOf("\n") >= 0) {
+      var lines = s.replace(/\r\n/g, "\n").split("\n");
+      var anyLine = false;
+      for (var i = 0; i < lines.length; i++) {
+        var lh = lookupDirect(lines[i]);
+        if (lh === null) lh = translateByEscSegments(lines[i]);
+        if (lh !== null) {
+          lines[i] = lh;
+          anyLine = true;
+        }
+      }
+      if (anyLine) return lines.join("\n");
     }
     return s;
   }
@@ -260,37 +369,11 @@ NWJS_PATCH_JS = r'''/* 自动生成：NW.js 通用中文补丁（支持 RPG Make
   loadDictionarySync();
   if (zhCount === 0) return;
 
-  // 暴露给调试或自定义插件使用
   window.__ZH_PATCH_TR__ = tr;
 
-  // ---------------- 模块 A：RPG Maker MV / MZ 专属无损挂钩 ----------------
-  var rpgmHooked = {
-    msg: false,
-    win: false,
-    data: false,
-    sys: false,
-  };
-
+  // ---------------- 模块 A：RPG Maker MV / MZ 全链路无损挂钩（抗插件覆写） ----------------
   function isRPGMaker() {
-    return !!(window.Window_Base || window.Game_Message || window.DataManager || window.RPGManager);
-  }
-
-  function translateRpgmRecord(obj) {
-    if (!obj || typeof obj !== "object") return;
-    var textFields = [
-      "name", "description", "nickname", "profile",
-      "message1", "message2", "message3", "message4",
-      "gameTitle", "currencyUnit"
-    ];
-    for (var i = 0; i < textFields.length; i++) {
-      var f = textFields[i];
-      if (typeof obj[f] === "string" && obj[f]) {
-        obj[f] = tr(obj[f]);
-      }
-    }
-    if (obj.terms && typeof obj.terms === "object") {
-      translateTermsObj(obj.terms);
-    }
+    return !!(window.Window_Base || window.Game_Message || window.DataManager || window.SceneManager);
   }
 
   function translateTermsObj(t) {
@@ -309,89 +392,270 @@ NWJS_PATCH_JS = r'''/* 自动生成：NW.js 通用中文补丁（支持 RPG Make
     }
   }
 
-  function tryHookRPGMaker() {
-    if (!rpgmHooked.msg && window.Game_Message && Game_Message.prototype) {
-      rpgmHooked.msg = true;
-      var _origAdd = Game_Message.prototype.add;
-      if (_origAdd) {
-        Game_Message.prototype.add = function (text) {
-          return _origAdd.call(this, typeof text === "string" ? tr(text) : text);
-        };
+  function translateEventCmdList(list) {
+    if (!Array.isArray(list) || list.__zhTranslated) return;
+    list.__zhTranslated = true;
+    var i = 0;
+    while (i < list.length) {
+      var cmd = list[i];
+      if (!cmd || !Array.isArray(cmd.parameters)) {
+        i++;
+        continue;
       }
-      var _origChoices = Game_Message.prototype.setChoices;
-      if (_origChoices) {
-        Game_Message.prototype.setChoices = function (choices, defaultType, cancelType) {
+      var code = cmd.code;
+      if (code === 401) {
+        // 收集连续的 401 对话行，优先按 MTool 合并块整段查表，再逐行兜底
+        var start = i;
+        var rawLines = [];
+        while (i < list.length && list[i] && list[i].code === 401 && Array.isArray(list[i].parameters)) {
+          rawLines.push(typeof list[i].parameters[0] === "string" ? list[i].parameters[0] : "");
+          i++;
+        }
+        var joined = rawLines.join("\n");
+        var blockHit = lookupDirect(joined);
+        if (blockHit === null) blockHit = translateByEscSegments(joined);
+        if (blockHit !== null && blockHit !== joined) {
+          var outLines = blockHit.replace(/\r\n/g, "\n").split("\n");
+          var nCmds = i - start;
+          if (outLines.length <= nCmds) {
+            for (var k = 0; k < nCmds; k++) {
+              list[start + k].parameters[0] = k < outLines.length ? outLines[k] : "";
+            }
+          } else {
+            // 译文行数多于原 401 指令数时，把多余行并入最后一条
+            for (var k2 = 0; k2 < nCmds - 1; k2++) {
+              list[start + k2].parameters[0] = outLines[k2];
+            }
+            list[start + nCmds - 1].parameters[0] = outLines.slice(nCmds - 1).join("\n");
+          }
+        } else {
+          for (var m = start; m < i; m++) {
+            if (typeof list[m].parameters[0] === "string") {
+              list[m].parameters[0] = tr(list[m].parameters[0]);
+            }
+          }
+        }
+        continue;
+      } else if (code === 101 && typeof cmd.parameters[4] === "string") {
+        cmd.parameters[4] = tr(cmd.parameters[4]);
+      } else if (code === 102 && Array.isArray(cmd.parameters[0])) {
+        for (var c = 0; c < cmd.parameters[0].length; c++) {
+          if (typeof cmd.parameters[0][c] === "string") {
+            cmd.parameters[0][c] = tr(cmd.parameters[0][c]);
+          }
+        }
+      } else if (code === 405 && typeof cmd.parameters[0] === "string") {
+        cmd.parameters[0] = tr(cmd.parameters[0]);
+      } else if ((code === 320 || code === 324 || code === 325) && typeof cmd.parameters[1] === "string") {
+        cmd.parameters[1] = tr(cmd.parameters[1]);
+      }
+      i++;
+    }
+  }
+
+  function translateRpgmObject(obj) {
+    if (!obj || typeof obj !== "object" || obj.__zhTranslated) return;
+    obj.__zhTranslated = true;
+
+    if (Array.isArray(obj)) {
+      for (var i = 0; i < obj.length; i++) {
+        translateRpgmObject(obj[i]);
+      }
+      return;
+    }
+
+    // 1) 安全文本字段（绝不触碰 note 插件备注）
+    var textFields = [
+      "name", "description", "nickname", "profile", "displayName",
+      "message1", "message2", "message3", "message4",
+      "gameTitle", "currencyUnit"
+    ];
+    for (var fIdx = 0; fIdx < textFields.length; fIdx++) {
+      var f = textFields[fIdx];
+      if (typeof obj[f] === "string" && obj[f]) {
+        obj[f] = tr(obj[f]);
+      }
+    }
+    if (obj.terms && typeof obj.terms === "object") {
+      translateTermsObj(obj.terms);
+    }
+    var typeArrays = ["armorTypes", "elements", "equipTypes", "skillTypes", "weaponTypes"];
+    for (var aIdx = 0; aIdx < typeArrays.length; aIdx++) {
+      var arr = obj[typeArrays[aIdx]];
+      if (Array.isArray(arr)) {
+        for (var ai = 0; ai < arr.length; ai++) {
+          if (typeof arr[ai] === "string") arr[ai] = tr(arr[ai]);
+        }
+      }
+    }
+
+    // 2) 事件指令列表（Map / CommonEvents / Troops）
+    if (Array.isArray(obj.list)) {
+      translateEventCmdList(obj.list);
+    }
+    if (Array.isArray(obj.pages)) {
+      for (var pi = 0; pi < obj.pages.length; pi++) {
+        if (obj.pages[pi] && Array.isArray(obj.pages[pi].list)) {
+          translateEventCmdList(obj.pages[pi].list);
+        }
+      }
+    }
+    if (Array.isArray(obj.events)) {
+      for (var ei = 0; ei < obj.events.length; ei++) {
+        var ev = obj.events[ei];
+        if (ev && Array.isArray(ev.pages)) {
+          for (var epi = 0; epi < ev.pages.length; epi++) {
+            if (ev.pages[epi] && Array.isArray(ev.pages[epi].list)) {
+              translateEventCmdList(ev.pages[epi].list);
+            }
+          }
+        }
+      }
+    }
+  }
+
+  function sweepExistingRpgmGlobals() {
+    var globals = [
+      "$dataActors", "$dataClasses", "$dataSkills", "$dataItems",
+      "$dataWeapons", "$dataArmors", "$dataEnemies", "$dataStates",
+      "$dataSystem", "$dataCommonEvents", "$dataTroops", "$dataMap", "$dataMapInfos"
+    ];
+    for (var i = 0; i < globals.length; i++) {
+      var g = window[globals[i]];
+      if (g) translateRpgmObject(g);
+    }
+  }
+
+  function wrapProto(owner, methodName, wrapperFactory) {
+    if (!owner || typeof owner[methodName] !== "function") return;
+    if (owner[methodName].__zhWrapped) return;
+    var orig = owner[methodName];
+    var wrapped = wrapperFactory(orig);
+    wrapped.__zhWrapped = true;
+    owner[methodName] = wrapped;
+  }
+
+  function ensureRPGMakerHooks() {
+    if (window.Game_Message && Game_Message.prototype) {
+      wrapProto(Game_Message.prototype, "add", function (orig) {
+        return function (text) {
+          return orig.call(this, typeof text === "string" ? tr(text) : text);
+        };
+      });
+      wrapProto(Game_Message.prototype, "allText", function (orig) {
+        return function () {
+          var res = orig.call(this);
+          return typeof res === "string" ? tr(res) : res;
+        };
+      });
+      wrapProto(Game_Message.prototype, "setChoices", function (orig) {
+        return function (choices, defaultType, cancelType) {
           if (Array.isArray(choices)) {
             choices = choices.map(function (c) {
               return typeof c === "string" ? tr(c) : c;
             });
           }
-          return _origChoices.call(this, choices, defaultType, cancelType);
+          return orig.call(this, choices, defaultType, cancelType);
         };
-      }
+      });
     }
 
-    if (!rpgmHooked.win && window.Window_Base && Window_Base.prototype) {
-      rpgmHooked.win = true;
-      var _origConv = Window_Base.prototype.convertEscapeCharacters;
-      if (_origConv) {
-        Window_Base.prototype.convertEscapeCharacters = function (text) {
+    if (window.Window_Base && Window_Base.prototype) {
+      wrapProto(Window_Base.prototype, "convertEscapeCharacters", function (orig) {
+        return function (text) {
           var t = typeof text === "string" ? tr(text) : text;
-          var res = _origConv.call(this, t);
+          var res = orig.call(this, t);
           return typeof res === "string" ? tr(res) : res;
         };
-      }
-      var _origDrawText = Window_Base.prototype.drawText;
-      if (_origDrawText) {
-        Window_Base.prototype.drawText = function (text, x, y, maxWidth, align) {
+      });
+      wrapProto(Window_Base.prototype, "drawTextEx", function (orig) {
+        return function (text, x, y, width) {
           var t = typeof text === "string" ? tr(text) : text;
-          return _origDrawText.call(this, t, x, y, maxWidth, align);
+          return arguments.length >= 4 ? orig.call(this, t, x, y, width) : orig.call(this, t, x, y);
         };
-      }
-      // MV 字体兜底
-      var _origFont = Window_Base.prototype.standardFontFace;
-      if (_origFont) {
-        Window_Base.prototype.standardFontFace = function () {
-          var f = _origFont.call(this) || "GameFont";
+      });
+      wrapProto(Window_Base.prototype, "drawText", function (orig) {
+        return function (text, x, y, maxWidth, align) {
+          var t = typeof text === "string" ? tr(text) : text;
+          return orig.call(this, t, x, y, maxWidth, align);
+        };
+      });
+      wrapProto(Window_Base.prototype, "standardFontFace", function (orig) {
+        return function () {
+          var f = orig.call(this) || "GameFont";
           if (f.indexOf("Microsoft YaHei") < 0) {
             return f + ', "Microsoft YaHei", "DengXian", "SimHei", sans-serif';
           }
           return f;
         };
-      }
+      });
     }
 
-    // MZ 字体兜底
-    if (!rpgmHooked.sys && window.Game_System && Game_System.prototype && Game_System.prototype.mainFontFace) {
-      rpgmHooked.sys = true;
-      var _origMzFont = Game_System.prototype.mainFontFace;
-      Game_System.prototype.mainFontFace = function () {
-        var f = _origMzFont.call(this) || "rmmz-mainfont";
-        if (f.indexOf("Microsoft YaHei") < 0) {
-          return f + ', "Microsoft YaHei", "DengXian", "SimHei", sans-serif';
-        }
-        return f;
-      };
+    if (window.Window_Command && Window_Command.prototype) {
+      wrapProto(Window_Command.prototype, "addCommand", function (orig) {
+        return function (name, symbol, enabled, ext) {
+          var n = typeof name === "string" ? tr(name) : name;
+          return orig.call(this, n, symbol, enabled, ext);
+        };
+      });
     }
 
-    if (!rpgmHooked.data && window.DataManager && DataManager.onLoad) {
-      rpgmHooked.data = true;
-      var _origOnLoad = DataManager.onLoad;
-      DataManager.onLoad = function (object) {
-        try {
-          if (Array.isArray(object)) {
-            for (var i = 0; i < object.length; i++) {
-              translateRpgmRecord(object[i]);
-            }
-          } else if (object && typeof object === "object") {
-            translateRpgmRecord(object);
+    if (window.Window_BattleLog && Window_BattleLog.prototype) {
+      wrapProto(Window_BattleLog.prototype, "addText", function (orig) {
+        return function (text) {
+          return orig.call(this, typeof text === "string" ? tr(text) : text);
+        };
+      });
+    }
+
+    if (window.Bitmap && Bitmap.prototype) {
+      wrapProto(Bitmap.prototype, "drawText", function (orig) {
+        return function (text, x, y, maxWidth, lineHeight, align) {
+          var t = typeof text === "string" ? tr(text) : text;
+          return orig.call(this, t, x, y, maxWidth, lineHeight, align);
+        };
+      });
+    }
+
+    if (window.Game_System && Game_System.prototype && Game_System.prototype.mainFontFace) {
+      wrapProto(Game_System.prototype, "mainFontFace", function (orig) {
+        return function () {
+          var f = orig.call(this) || "rmmz-mainfont";
+          if (f.indexOf("Microsoft YaHei") < 0) {
+            return f + ', "Microsoft YaHei", "DengXian", "SimHei", sans-serif';
           }
-        } catch (e) {}
-        return _origOnLoad.call(this, object);
-      };
+          return f;
+        };
+      });
     }
 
-    return rpgmHooked.msg && rpgmHooked.win && rpgmHooked.data;
+    if (window.DataManager && DataManager.onLoad) {
+      wrapProto(DataManager, "onLoad", function (orig) {
+        return function (object) {
+          try {
+            translateRpgmObject(object);
+          } catch (e) {}
+          return orig.call(this, object);
+        };
+      });
+    }
+
+    // 挂钩 SceneManager.run / goto：确保所有异步插件（YEP_MessageCore 等）加载完毕后二次补挂钩
+    if (window.SceneManager) {
+      wrapProto(SceneManager, "run", function (orig) {
+        return function (sceneClass) {
+          ensureRPGMakerHooks();
+          sweepExistingRpgmGlobals();
+          return orig.call(this, sceneClass);
+        };
+      });
+      wrapProto(SceneManager, "goto", function (orig) {
+        return function (sceneClass) {
+          ensureRPGMakerHooks();
+          return orig.call(this, sceneClass);
+        };
+      });
+    }
   }
 
   // ---------------- 模块 B：通用 HTML5 / DOM / Canvas / PixiJS 挂钩 ----------------
@@ -475,38 +739,33 @@ NWJS_PATCH_JS = r'''/* 自动生成：NW.js 通用中文补丁（支持 RPG Make
   }
 
   function installCanvasAndPixiHooks() {
-    // RPG Maker 已通过 Window_Base 挂钩，避免对 Canvas2D 重复替换
     if (isRPGMaker()) return;
     try {
       if (window.CanvasRenderingContext2D && CanvasRenderingContext2D.prototype) {
-        var _fill = CanvasRenderingContext2D.prototype.fillText;
-        if (_fill && !_fill.__zhHooked) {
-          CanvasRenderingContext2D.prototype.fillText = function (text, x, y, maxW) {
+        wrapProto(CanvasRenderingContext2D.prototype, "fillText", function (orig) {
+          return function (text, x, y, maxW) {
             var t = typeof text === "string" ? tr(text) : text;
-            return maxW !== undefined ? _fill.call(this, t, x, y, maxW) : _fill.call(this, t, x, y);
+            return maxW !== undefined ? orig.call(this, t, x, y, maxW) : orig.call(this, t, x, y);
           };
-          CanvasRenderingContext2D.prototype.fillText.__zhHooked = true;
-        }
-        var _stroke = CanvasRenderingContext2D.prototype.strokeText;
-        if (_stroke && !_stroke.__zhHooked) {
-          CanvasRenderingContext2D.prototype.strokeText = function (text, x, y, maxW) {
+        });
+        wrapProto(CanvasRenderingContext2D.prototype, "strokeText", function (orig) {
+          return function (text, x, y, maxW) {
             var t = typeof text === "string" ? tr(text) : text;
-            return maxW !== undefined ? _stroke.call(this, t, x, y, maxW) : _stroke.call(this, t, x, y);
+            return maxW !== undefined ? orig.call(this, t, x, y, maxW) : orig.call(this, t, x, y);
           };
-          CanvasRenderingContext2D.prototype.strokeText.__zhHooked = true;
-        }
+        });
       }
     } catch (e) {}
 
     try {
       if (window.PIXI && PIXI.Text && PIXI.Text.prototype) {
         var desc = Object.getOwnPropertyDescriptor(PIXI.Text.prototype, "text");
-        if (desc && desc.set && !desc.set.__zhHooked) {
+        if (desc && desc.set && !desc.set.__zhWrapped) {
           var origSet = desc.set;
           var wrappedSet = function (v) {
             return origSet.call(this, typeof v === "string" ? tr(v) : v);
           };
-          wrappedSet.__zhHooked = true;
+          wrappedSet.__zhWrapped = true;
           Object.defineProperty(PIXI.Text.prototype, "text", {
             get: desc.get,
             set: wrappedSet,
@@ -528,18 +787,20 @@ NWJS_PATCH_JS = r'''/* 自动生成：NW.js 通用中文补丁（支持 RPG Make
   }
 
   function boot() {
-    tryHookRPGMaker();
+    ensureRPGMakerHooks();
+    sweepExistingRpgmGlobals();
     injectChineseFontFallback();
     installDOMObserver();
     installCanvasAndPixiHooks();
 
-    // 针对延迟加载脚本的 RPG Maker MV/MZ / PixiJS 引擎做短周期轮询挂钩（最多 8 秒）
+    // 在异步插件（如 YEP_MessageCore 等）加载完成后自动补挂钩，持续监控前 12 秒
     var tries = 0;
     var timer = setInterval(function () {
       tries++;
-      var allRpgm = tryHookRPGMaker();
+      ensureRPGMakerHooks();
+      sweepExistingRpgmGlobals();
       installCanvasAndPixiHooks();
-      if (allRpgm || tries >= 80) {
+      if (tries >= 120) {
         clearInterval(timer);
       }
     }, 100);
@@ -550,6 +811,10 @@ NWJS_PATCH_JS = r'''/* 自动生成：NW.js 通用中文补丁（支持 RPG Make
   } else {
     boot();
   }
+  window.addEventListener("load", function () {
+    ensureRPGMakerHooks();
+    sweepExistingRpgmGlobals();
+  });
 })();
 '''
 

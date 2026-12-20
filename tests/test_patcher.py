@@ -76,6 +76,7 @@ class TestPatcherSecurityAndCorrectness(unittest.TestCase):
         self.assertEqual(fn("HELLO_TOKEN"), "你好！")
         self.assertEqual(fn("{i}Hello!{/i}"), "{i}你好！{/i}")
         self.assertEqual(fn("Line A\nLine B"), "第一行\n第二行")
+        self.assertEqual(fn("Line A{w}Line B"), "第一行{w}第二行")
 
         # Pure-Python uninstall works cleanly on non-ASCII game directory
         u_eng, _ = patcher.uninstall_patch_from_game(game_dir)
@@ -121,6 +122,105 @@ class TestPatcherSecurityAndCorrectness(unittest.TestCase):
         with open(html_path, encoding="utf-8") as f:
             self.assertEqual(f.read(), orig_html)
         self.assertFalse(os.path.exists(os.path.join(game_dir, "uninstall_zh_patch.bat")))
+
+    def test_nwjs_rpgm_runtime_escapes_multiline_and_plugin_override(self):
+        if not shutil.which("node"):
+            self.skipTest("node not installed")
+        js_dir = os.path.join(self.tmp, "mv_rt")
+        os.makedirs(js_dir)
+        with open(os.path.join(js_dir, "zh_patch.json"), "w", encoding="utf-8") as f:
+            json.dump({
+                "Judging by the size,\nthere is a horde.": "从大小来看，\n里面有一群怪。",
+                "Whew, she's gone.": "哇，她走了。",
+                "Goblin Layer": "哥布林图层",
+                "Increase Strength by 1.\\": "力量增加1。",
+                "Custom HUD Label": "自定义界面标签",
+                "Silver Forest": "银色森林",
+                "Accept": "接受",
+            }, f, ensure_ascii=False)
+        js_path = os.path.join(js_dir, "zh_patch_nwjs.js")
+        with open(js_path, "w", encoding="utf-8") as f:
+            f.write(patcher.NWJS_PATCH_JS)
+
+        harness = r'''
+const fs = require("fs");
+const path = require("path");
+const assert = require("assert");
+
+// Minimal browser/RPG Maker MV mock environment
+const listeners = {};
+global.window = global;
+global.document = {
+  readyState: "complete",
+  currentScript: { src: "file:///" + process.argv[2].replace(/\\/g, "/") },
+  head: { appendChild() {} },
+  body: null,
+  getElementById() { return null; },
+  createElement() { return { textContent: "" }; },
+  addEventListener(ev, fn) { (listeners[ev] = listeners[ev] || []).push(fn); },
+};
+global.location = { href: "file:///" + process.argv[2].replace(/\\/g, "/"), pathname: "/" + process.argv[2].replace(/\\/g, "/") };
+global.addEventListener = (ev, fn) => { (listeners[ev] = listeners[ev] || []).push(fn); };
+
+global.Game_Message = function() { this._texts = []; };
+Game_Message.prototype.add = function(t) { this._texts.push(t); };
+Game_Message.prototype.allText = function() { return this._texts.join("\n"); };
+Game_Message.prototype.setChoices = function(c) { this._choices = c; };
+
+global.Window_Base = function() {};
+Window_Base.prototype.convertEscapeCharacters = function(t) { return t.replace(/\\/g, "\x1b"); };
+Window_Base.prototype.drawText = function(t) { return t; };
+Window_Base.prototype.drawTextEx = function(t) { return this.convertEscapeCharacters(t); };
+
+global.Bitmap = function() {};
+Bitmap.prototype.drawText = function(t) { return t; };
+
+global.DataManager = { onLoad(obj) { return obj; } };
+global.SceneManager = { run() {}, goto() {} };
+
+// 1. Load zh_patch_nwjs.js
+require(process.argv[2]);
+
+// 2. Simulate YEP_MessageCore loading AFTER zh_patch_nwjs.js and overwriting convertEscapeCharacters!
+Window_Base.prototype.convertEscapeCharacters = function(t) { return t.replace(/\\/g, "\x1b"); };
+SceneManager.run(); // triggers re-hook!
+
+const wb = new Window_Base();
+// Test Yanfly name box + escape codes
+assert.strictEqual(
+  wb.convertEscapeCharacters("\\n<Goblin Layer>\\C[1]Whew, she's gone.\\C[0]"),
+  "\x1bn<哥布林图层>\x1bC[1]哇，她走了。\x1bC[0]"
+);
+// Test MTool trailing backslash artifact
+assert.strictEqual(wb.drawText("Increase Strength by 1."), "力量增加1。");
+// Test Bitmap.drawText direct plugin drawing
+assert.strictEqual(new Bitmap().drawText("Custom HUD Label"), "自定义界面标签");
+// Test Game_Message.allText matching joined multiline block with extra space before \n
+const gm = new Game_Message();
+gm.add("Judging by the size, ");
+gm.add("there is a horde.");
+assert.strictEqual(gm.allText(), "从大小来看，\n里面有一群怪。");
+// Test DataManager.onLoad translating $dataMap displayName + joined 401 block + 102 choice
+const mapObj = {
+  displayName: "Silver Forest",
+  events: [null, { pages: [{ list: [
+    { code: 401, parameters: ["Judging by the size, "] },
+    { code: 401, parameters: ["there is a horde."] },
+    { code: 102, parameters: [["Accept"], 0] },
+  ]}]}]
+};
+DataManager.onLoad(mapObj);
+assert.strictEqual(mapObj.displayName, "银色森林");
+assert.strictEqual(mapObj.events[1].pages[0].list[0].parameters[0], "从大小来看，");
+assert.strictEqual(mapObj.events[1].pages[0].list[1].parameters[0], "里面有一群怪。");
+assert.strictEqual(mapObj.events[1].pages[0].list[2].parameters[0][0], "接受");
+process.exit(0);
+'''
+        harness_path = os.path.join(js_dir, "run_test.js")
+        with open(harness_path, "w", encoding="utf-8") as f:
+            f.write(harness)
+        res = subprocess.run(["node", harness_path, js_path], capture_output=True, text=True, timeout=10)
+        self.assertEqual(res.returncode, 0, f"Node RPGM runtime test failed:\nSTDOUT:{res.stdout}\nSTDERR:{res.stderr}")
 
 
 if __name__ == "__main__":

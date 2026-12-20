@@ -130,18 +130,18 @@ class TestPatcherSecurityAndCorrectness(unittest.TestCase):
         os.makedirs(js_dir)
         with open(os.path.join(js_dir, "zh_patch.json"), "w", encoding="utf-8") as f:
             json.dump({
-                "Judging by the size,\nthere is a horde.": "从大小来看，\n里面有一群怪。",
-                "... and you'll feel the Goddess soft touch...": "…你会感受到女神的温柔触碰……",
-                "Church Girl": "教堂少女",
-                "Whew, she's gone.": "哇，她走了。",
-                "Goblin Layer": "哥布林图层",
+                "Looking at the map,\nthere is a camp.": "从地图来看，\n那里有一座营地。",
+                "... and you will see the ancient silver tower...": "…你会看到那座古老的银色高塔……",
+                "Town Guide": "城镇向导",
+                "Oh, they left.": "哦，他们走了。",
+                "Knight": "骑士",
                 "Increase Strength by 1.\\": "力量增加1。",
                 "Custom HUD Label": "自定义界面标签",
                 "Silver Forest": "银色森林",
                 "Accept": "接受",
-                "WHAT ARE YOU DOOOOIIIING?": "你到底在干什么啊？",
+                "HOLD ON A SECOND!": "等一下！",
                 "yes": "是的",
-                "Guh": "咕噜……",
+                "Whoa": "哇哦……",
             }, f, ensure_ascii=False)
         js_path = os.path.join(js_dir, "zh_patch_nwjs.js")
         with open(js_path, "w", encoding="utf-8") as f:
@@ -196,8 +196,8 @@ SceneManager.run(); // triggers re-hook!
 const wb = new Window_Base();
 // Test Yanfly name box + escape codes
 assert.strictEqual(
-  wb.convertEscapeCharacters("\\n<Goblin Layer>\\C[1]Whew, she's gone.\\C[0]"),
-  "\x1bn<哥布林图层>\x1bC[1]哇，她走了。\x1bC[0]"
+  wb.convertEscapeCharacters("\\n<Knight>\\C[1]Oh, they left.\\C[0]"),
+  "\x1bn<骑士>\x1bC[1]哦，他们走了。\x1bC[0]"
 );
 // Test MTool trailing backslash artifact
 assert.strictEqual(wb.drawText("Increase Strength by 1."), "力量增加1。");
@@ -205,49 +205,49 @@ assert.strictEqual(wb.drawText("Increase Strength by 1."), "力量增加1。");
 assert.strictEqual(new Bitmap().drawText("Custom HUD Label"), "自定义界面标签");
 // Test Game_Message.allText matching joined multiline block with extra space before \n
 const gm = new Game_Message();
-gm.add("Judging by the size, ");
-gm.add("there is a horde.");
-assert.strictEqual(gm.allText(), "从大小来看，\n里面有一群怪。");
+gm.add("Looking at the map, ");
+gm.add("there is a camp.");
+assert.strictEqual(gm.allText(), "从地图来看，\n那里有一座营地。");
 // Test inline \. pauses inside dramatic ellipsis (.\..\.. displays as "...") + Yanfly name box
 assert.strictEqual(
-  wb.convertEscapeCharacters("\\n<Church Girl>.\\..\\.. and you'll feel the Goddess soft touch.\\..\\.."),
-  "\x1bn<教堂少女>…你会感受到女神的温柔触碰……"
+  wb.convertEscapeCharacters("\\N<Town Guide>.\\..\\.. and you will see the ancient silver tower.\\..\\.."),
+  "\x1bN<城镇向导>…你会看到那座古老的银色高塔……"
 );
 // Test trailing \. after 3 dots is preserved while body still matches
 assert.strictEqual(
-  wb.convertEscapeCharacters("\\n<Church Girl>.\\..\\.. and you'll feel the Goddess soft touch.\\..\\..\\."),
-  "\x1bn<教堂少女>…你会感受到女神的温柔触碰……\x1b."
+  wb.convertEscapeCharacters("\\N<Town Guide>.\\..\\.. and you will see the ancient silver tower.\\..\\..\\."),
+  "\x1bN<城镇向导>…你会看到那座古老的银色高塔……\x1b."
 );
 // Test <WordWrap> split across two 401 lines matching single-line MTool key via flat-space index
 global.$gameMessage = new Game_Message();
-$gameMessage._texts = ["\\n<Church Girl><WordWrap>... and you'll feel the", "Goddess soft touch..."];
+$gameMessage._texts = ["\\N<Town Guide><WordWrap>... and you will see the", "ancient silver tower..."];
 const wm = new Window_Message();
-assert.strictEqual(wm.startMessage(), "\\n<教堂少女><WordWrap>…你会感受到女神的温柔触碰……");
+assert.strictEqual(wm.startMessage(), "\\N<城镇向导><WordWrap>…你会看到那座古老的银色高塔……");
 // Test mixed Show Text box: line 0 is short sentence with name box, lines 1-2 are wrapped long sentence with \. pauses
 $gameMessage._texts = [
-  "\\n<Church Girl>Whew, she's gone.",
-  ".\\..\\.. and you'll feel the",
-  "Goddess soft touch.\\..\\.."
+  "\\N<Town Guide>Oh, they left.",
+  ".\\..\\.. and you will see the",
+  "ancient silver tower.\\..\\.."
 ];
-assert.strictEqual(wm.startMessage(), "\\n<教堂少女>哇，她走了。\n…你会感受到女神的温柔触碰……");
+assert.strictEqual(wm.startMessage(), "\\N<城镇向导>哦，他们走了。\n…你会看到那座古老的银色高塔……");
 // Test word-style plugin tag (\Shake), outer quotes/parens, and trailing <3
-assert.strictEqual(wb.convertEscapeCharacters("\\Shake WHAT ARE YOU DOOOOIIIING?"), "\x1bShake 你到底在干什么啊？");
+assert.strictEqual(wb.convertEscapeCharacters("\\Shake HOLD ON A SECOND!"), "\x1bShake 等一下！");
 assert.strictEqual(wb.drawText("(yes)"), "(是的)");
 assert.strictEqual(wb.drawText("\"yes\""), "\"是的\"");
-assert.strictEqual(wb.drawText("Guh <3"), "咕噜…… <3");
+assert.strictEqual(wb.drawText("Whoa <3"), "哇哦…… <3");
 // Test DataManager.onLoad translating $dataMap displayName + joined 401 block + 102 choice
 const mapObj = {
   displayName: "Silver Forest",
   events: [null, { pages: [{ list: [
-    { code: 401, parameters: ["Judging by the size, "] },
-    { code: 401, parameters: ["there is a horde."] },
+    { code: 401, parameters: ["Looking at the map, "] },
+    { code: 401, parameters: ["there is a camp."] },
     { code: 102, parameters: [["Accept"], 0] },
   ]}]}]
 };
 DataManager.onLoad(mapObj);
 assert.strictEqual(mapObj.displayName, "银色森林");
-assert.strictEqual(mapObj.events[1].pages[0].list[0].parameters[0], "从大小来看，");
-assert.strictEqual(mapObj.events[1].pages[0].list[1].parameters[0], "里面有一群怪。");
+assert.strictEqual(mapObj.events[1].pages[0].list[0].parameters[0], "从地图来看，");
+assert.strictEqual(mapObj.events[1].pages[0].list[1].parameters[0], "那里有一座营地。");
 assert.strictEqual(mapObj.events[1].pages[0].list[2].parameters[0][0], "接受");
 process.exit(0);
 '''

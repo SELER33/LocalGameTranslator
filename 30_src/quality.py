@@ -12,18 +12,64 @@ KANA_RE = re.compile(r"[\u3040-\u30ff]")
 THINK_TAG_RE = re.compile(r"<think>.*?</think>", re.S)
 
 # 游戏引擎常见占位符与格式标签（RPG Maker / Ren'Py / printf / Python format / HTML-like）
-# 注意：排除 "100%% right" / "50% faster" 中的字面百分号与空格，避免误判为 printf 占位符
+# 1) 避开字面双写转义 %% / {{ / [[ 与英文空格百分号（"100%% right" / "50% faster"）
+# 2) 支持长达 96 字符的 Ren'Py 标签（如 {font=gui/fonts/NotoSansSC-VariableFont_wght.ttf}）
+# 3) 支持 Ren'Py 嵌套下标与格式化插值（如 [dict['key']] / [name!t] / [score:.1f]）
+# 4) 尖括号限定为真实标签 </?[A-Za-z]...>，避免误伤数学比较 "x < 10 and y > 5"
 PLACEHOLDER_RE = re.compile(
     r"(?:"
     r"\\[A-Za-z]+(?:\[\d+\])?"
     r"|(?<!%)%\([A-Za-z0-9_]+\)[#0\-+.\d]*[A-Za-z]"
     r"|(?<!%)%\d+\$[sdfr]"
     r"|(?<!%)%(?!%)[#0\-+.\d]*[sdfr](?![A-Za-z])"
-    r"|\{[^{}\n]{0,32}\}"
-    r"|\[[A-Za-z_][A-Za-z0-9_.]*\]"
-    r"|<[^<>\n]{1,40}>"
+    r"|(?<!\{)\{(?!\{)[^{}\n]{0,96}\}(?!\})"
+    r"|(?<!\[)\[(?!\[)[A-Za-z_][A-Za-z0-9_.\[\]'\"!:+\-]{0,80}\](?!\])"
+    r"|</?[A-Za-z][^<>\n]{0,60}>"
     r")"
 )
+
+# 允许译文成对省略的纯装饰性行内样式标签（只要开闭成对平衡即可，不破坏引擎渲染）
+_COSMETIC_INLINE_TAGS = frozenset({"i", "b", "u", "s"})
+_COSMETIC_TAG_TOKEN_RE = re.compile(r"^\{(/?)(i|b|u|s)\}$", re.I)
+
+# 外层成对 Ren'Py 样式标签剥离（如 {size=-8}...{/size}、{font=...}...{/font}）
+_OUTER_OPEN_TAG_RE = re.compile(r"^(\{([A-Za-z]+)(?:=[^{}\n]{1,96})?\})(.*)$", re.S)
+
+
+def strip_outer_style_tags(text: str) -> Tuple[str, str, str]:
+    """安全剥离包裹整句的平衡外层 Ren'Py 样式标签，返回 (prefix, inner, suffix)。
+    若同类闭合标签出现在句中（如 {i}A{/i} and {i}B{/i}），则绝不错误剥离。
+    """
+    if not isinstance(text, str) or not text:
+        return ("", text, "")
+    lead_ws = text[: len(text) - len(text.lstrip(" \t"))]
+    trail_ws = text[len(text.rstrip(" \t")) :]
+    core = text.strip(" \t")
+    prefixes: List[str] = []
+    suffixes: List[str] = []
+
+    while core.startswith("{") and core.endswith("}") and not core.startswith("{{"):
+        m = _OUTER_OPEN_TAG_RE.match(core)
+        if not m:
+            break
+        open_tag = m.group(1)
+        tag_name = m.group(2)
+        close_tag = "{/" + tag_name + "}"
+        if not core.lower().endswith(close_tag.lower()):
+            break
+        actual_close = core[-len(close_tag) :]
+        inner = core[len(open_tag) : -len(close_tag)]
+        # 确认该标签在 inner 中未再次开闭（避免拆分 {i}A{/i} and {i}B{/i}）
+        low_inner = inner.lower()
+        if close_tag.lower() in low_inner or ("{" + tag_name.lower() + "}") in low_inner or ("{" + tag_name.lower() + "=") in low_inner:
+            break
+        prefixes.append(open_tag)
+        suffixes.insert(0, actual_close)
+        core = inner
+
+    if not prefixes:
+        return ("", text, "")
+    return (lead_ws + "".join(prefixes), core, "".join(suffixes) + trail_ws)
 
 # 模型拒答特征
 REFUSAL_RE = re.compile(
@@ -76,16 +122,29 @@ def validate_translation(src: str, tgt: str, primary_lang: str = "en") -> Tuple[
     if REFUSAL_RE.search(t):
         return (False, "refusal")
 
+    # 复读机循环检测：若原文自身已含重复片段（如 "Sleeping ........" / "BLEEEEECH"），
+    # 仅在译文异常膨胀时才判为复读循环，避免误杀忠实保留原效果的译文
     if REPEAT_LOOP_RE.search(t):
-        return (False, "repeat_loop")
+        if not REPEAT_LOOP_RE.search(s) or len(t) > max(len(s) * 2 + 40, 120):
+            return (False, "repeat_loop")
 
-    # 占位符完整性校验
+    # 占位符完整性校验（纯装饰行内标签 {i}/{b}/{u}/{s} 允许成对省略，但禁止半截不平衡）
     src_phs = extract_placeholders(s)
     if src_phs:
         tgt_phs = extract_placeholders(t)
+        cosmetic_seen: set[str] = set()
         for ph, cnt in src_phs.items():
+            cm = _COSMETIC_TAG_TOKEN_RE.match(ph)
+            if cm:
+                cosmetic_seen.add(cm.group(2).lower())
+                continue
             if tgt_phs.get(ph, 0) < cnt:
                 return (False, f"missing_placeholder:{ph}")
+        for tag in cosmetic_seen:
+            open_cnt = sum(c for k, c in tgt_phs.items() if k.lower() == f"{{{tag}}}")
+            close_cnt = sum(c for k, c in tgt_phs.items() if k.lower() == f"{{/{tag}}}")
+            if open_cnt != close_cnt:
+                return (False, f"missing_placeholder:{{{tag}}}")
 
     # 异常过长（失控胡言乱语）
     if len(t) > max(len(s) * 4 + 80, 120):

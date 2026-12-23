@@ -361,6 +361,8 @@ class _SafeRenpyUnpickler(pickle.Unpickler):
             return collections.OrderedDict
         if module == "collections" and name == "defaultdict":
             return collections.defaultdict
+        if module == "collections" and name == "deque":
+            return collections.deque
         if module == "renpy.revertable":
             if name == "RevertableDict":
                 return _StubDict
@@ -368,6 +370,8 @@ class _SafeRenpyUnpickler(pickle.Unpickler):
                 return _StubList
             if name == "RevertableSet":
                 return _StubSet
+            if name == "RevertableObject":
+                return _StubObj
         if name == "PyExpr":
             return _StubStr
         if module == "_codecs" and name == "encode":
@@ -520,7 +524,7 @@ def _extract_rpyc_ast(blob: bytes, col: _OrderedTextCollector):
             if not isinstance(d, dict):
                 continue
 
-            if cls_name == "Say":
+            if cls_name in ("Say", "TranslateSay"):
                 who = d.get("who")
                 spk_name = None
                 if isinstance(who, str):
@@ -577,16 +581,33 @@ def _extract_rpyc_ast(blob: bytes, col: _OrderedTextCollector):
 
 
 _RPY_SAY_RE = re.compile(
-    r'^\s*(?:(?:[A-Za-z_]\w*(?:\s+[A-Za-z0-9_@\-]+){0,8}|"(?:\\.|[^"\\])*")\s+)?'
-    r'(?P<q>")(?P<body>(?:\\.|[^"\\])+)"'
+    r'^\s*(?:(?:[A-Za-z_]\w*(?:\s+[A-Za-z0-9_@\-]+){0,8}|"(?:\\.|[^"\\])*"|\'(?:\\.|[^\'\\])*\')\s+)?'
+    r'(?P<q>"|\')(?P<body>(?:\\.|(?!(?P=q))[^\\])+)(?P=q)'
     r'(?:\s+(?:with\s+[A-Za-z_][\w.()]*|nointeract|id\s+[A-Za-z_]\w*|\([^)]*\)))*(?:\s+#.*)?$'
 )
-_RPY_MENU_CHOICE_RE = re.compile(r'^\s*"(?P<body>(?:\\.|[^"\\])+)"\s*(?:if\s+[^:]+)?:\s*(?:#.*)?$')
-_RPY_UI_TEXT_RE = re.compile(r'^\s*(?:text|textbutton|label|tooltip)\s+"(?P<body>(?:\\.|[^"\\])+)"')
+_RPY_TRIPLE_SAY_RE = re.compile(
+    r'^\s*(?:(?:[A-Za-z_]\w*(?:\s+[A-Za-z0-9_@\-]+){0,8}|"(?:\\.|[^"\\])*")\s+)?'
+    r'(?P<q>"""|\'\'\')(?P<body>.*?)(?P=q)'
+    r'(?:\s+(?:with\s+[A-Za-z_][\w.()]*|nointeract|id\s+[A-Za-z_]\w*|\([^)]*\)))*(?:\s+#.*)?$',
+    re.M | re.S,
+)
+_RPY_MENU_CHOICE_RE = re.compile(r'^\s*(?P<q>"|\')(?P<body>(?:\\.|(?!(?P=q))[^\\])+)(?P=q)\s*(?:if\s+[^:]+)?:\s*(?:#.*)?$')
+_RPY_UI_TEXT_RE = re.compile(r'^\s*(?:text|textbutton|label|tooltip)\s+(?P<q>"|\')(?P<body>(?:\\.|(?!(?P=q))[^\\])+)(?P=q)')
 
 
 def _extract_rpy_source(text: str, col: _OrderedTextCollector):
-    """扫描明文 .rpy 脚本中的对白、菜单选项、Character 名称与界面文案。"""
+    """扫描明文 .rpy 脚本中的对白（含双引号/单引号/三引号多行）、菜单选项、Character 名称与界面文案。"""
+    # 先抽取三引号多行对白，并从后续逐行扫描中剔除避免首尾行重复拆碎
+    def _collect_triple(m: re.Match[str]) -> str:
+        line_head = m.group(0).lstrip().split()[0] if m.group(0).strip() else ""
+        if line_head in ("#", "define", "default", "init", "python", "def", "class", "return"):
+            return m.group(0)
+        body = _unescape_py_str(m.group("body")).strip("\r\n")
+        if body.strip():
+            col.add(body)
+        return ""
+
+    text = _RPY_TRIPLE_SAY_RE.sub(_collect_triple, text)
     in_menu = False
     menu_indent = -1
     for raw_line in text.splitlines():

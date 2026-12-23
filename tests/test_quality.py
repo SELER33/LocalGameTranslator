@@ -27,6 +27,37 @@ class TestQualityAndGlossary(unittest.TestCase):
         ok_pct2, _ = qual.validate_translation("It runs 50% faster now.", "现在运行速度快了 50%。", "en")
         self.assertTrue(ok_pct2)
 
+        # Math comparisons ("x < 10 and y > 5") must NOT be treated as XML/HTML tags
+        ok_math, _ = qual.validate_translation("When x < 10 and y > 5, you win.", "当 x < 10 且 y > 5 时你获胜。", "en")
+        self.assertTrue(ok_math)
+
+        # Ren'Py double-escaped literal {{word}} / [[word]] must NOT lock plain text as placeholder
+        ok_esc, _ = qual.validate_translation("Type {{help}} or [[menu]] to open.", "输入 {{帮助}} 或 [[菜单]] 打开。", "en")
+        self.assertTrue(ok_esc)
+
+        # Cosmetic inline {i}/{b} dropped as a balanced pair passes; unbalanced orphan fails
+        ok_cos, _ = qual.validate_translation("I {i}will{/i} find {b}something{/b}.", "我一定会找到些什么。", "en")
+        self.assertTrue(ok_cos)
+        ok_unbal, _ = qual.validate_translation("I {i}will{/i} find it.", "我{i}一定会找到它。", "en")
+        self.assertFalse(ok_unbal)
+
+        # Source-inherent repetition (e.g. "Sleeping ........") must NOT false-trigger repeat_loop
+        ok_src_rep, _ = qual.validate_translation("Sleeping .............................", "正在睡觉.............................", "en")
+        self.assertTrue(ok_src_rep)
+
+        # Long font tag (>40 chars) & nested [dict['key']] placeholder protection
+        long_src = "{font=gui/fonts/NotoSansSC-VariableFont_wght.ttf}Score: [stats['points']]{/font}"
+        ok_long, _ = qual.validate_translation(long_src, "{font=gui/fonts/NotoSansSC-VariableFont_wght.ttf}得分：[stats['points']]{/font}", "en")
+        self.assertTrue(ok_long)
+        ok_long_miss, _ = qual.validate_translation(long_src, "{font=gui/fonts/NotoSansSC-VariableFont_wght.ttf}得分：无{/font}", "en")
+        self.assertFalse(ok_long_miss)
+
+        # Outer style tag stripping helper
+        pre, inner, suf = qual.strip_outer_style_tags("{size=-8}{color=#ff0}Whispered line.{/color}{/size}")
+        self.assertEqual((pre, inner, suf), ("{size=-8}{color=#ff0}", "Whispered line.", "{/color}{/size}"))
+        # Must NOT strip non-wrapping sibling tags
+        self.assertEqual(qual.strip_outer_style_tags("{i}One{/i} and {i}Two{/i}"), ("", "{i}One{/i} and {i}Two{/i}", ""))
+
         ok_ref, reason = qual.validate_translation("Some adult line", "抱歉，我无法翻译此类内容。", "en")
         self.assertFalse(ok_ref)
         self.assertEqual(reason, "refusal")

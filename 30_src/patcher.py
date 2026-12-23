@@ -65,7 +65,7 @@ init -999 python:
             _zh_norm_map = {}
 
     _zh_outer_tag_re = re.compile(r"^((?:\{[^{}\n]+\})+)(.*?)((?:\{/[^{}\n]+\})+)$", re.S)
-    _zh_inline_tag_re = re.compile(r"(\{[^{}\n]{1,40}\})")
+    _zh_inline_tag_re = re.compile(r"(\{[^{}\n]{1,96}\})")
 
     def _zh_lookup_direct(text):
         hit = _zh_patch_map.get(text)

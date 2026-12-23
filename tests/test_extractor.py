@@ -63,8 +63,10 @@ class TestExtractor(unittest.TestCase):
                 'define e = Character("Eileen")\n'
                 'label start:\n'
                 '    e "Hello loose rpy!"\n'
+                "    e 'Single quoted dialogue!'\n"
                 '    e happy "Line ending with transition!" with dissolve\n'
                 '    e @ blush -smile "Temporary attributes line!" nointeract\n'
+                '    e """Triple quoted\nmultiline dialogue!"""\n'
                 '    menu:\n'
                 '        "Go left":\n'
                 '            pass\n'
@@ -135,8 +137,10 @@ class TestExtractor(unittest.TestCase):
         for s in (
             "Eileen",
             "Hello loose rpy!",
+            "Single quoted dialogue!",
             "Line ending with transition!",
             "Temporary attributes line!",
+            "Triple quoted\nmultiline dialogue!",
             "Go left",
             "Hello from compiled rpyc!",
             "Open door",

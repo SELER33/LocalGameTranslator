@@ -22,6 +22,10 @@ class TestDetector(unittest.TestCase):
             "https://example.com/page",
             "EV001",
             "%s %d",
+            "gui/slider/vertical_[prefix_]thumb.png",
+            "gui/fonts/NotoSansThai-VariableFont_wdth,wght.ttf",
+            "[player_info['hp_value']]",
+            "{font=gui/fonts/NotoSansSC-VariableFont_wght.ttf}...{/font}",
         ]
         for s in non_text:
             self.assertTrue(det.is_code_or_non_text(s), f"Should filter as code/asset: {s!r}")
@@ -30,6 +34,7 @@ class TestDetector(unittest.TestCase):
             "Good morning, everyone!",
             "You received %s x%d from [player_name].",
             "Wait... what happened?",
+            "{size=-8}----go tell him----come back soon----{/size}",
             "おはよう、元気？",
             "攻撃",
         ]

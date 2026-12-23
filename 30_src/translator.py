@@ -33,6 +33,7 @@ from .quality import (
     PLACEHOLDER_RE,
     clean_output,
     estimate_max_tokens,
+    strip_outer_style_tags,
     validate_translation,
 )
 from .server import LlamaServer, query_gpu_vram_mb
@@ -298,7 +299,17 @@ async def translate_one(
     api_key: str = "",
     model_name: str = "local",
 ) -> Tuple[str, bool, str, int]:
-    """单条翻译 + 针对性脱困重试（支持上下文增强与外部 OpenAI 兼容 API）。"""
+    """单条翻译 + 针对性脱困重试（支持外层样式标签自动剥离复原、上下文增强与外部 OpenAI 兼容 API）。"""
+    # 外层平衡样式标签（如 {size=-8}...{/size} / {font=...}...{/font}）先剥离送翻再包回，大幅降低标签丢失率
+    outer_pre, outer_inner, outer_suf = strip_outer_style_tags(src)
+    if (outer_pre or outer_suf) and outer_inner.strip():
+        inner_zh, ok, reason, toks = await translate_one(
+            client, api_url, outer_inner, primary_lang, glossary, cfg,
+            context_lines=context_lines, speaker=speaker,
+            is_external=is_external, api_key=api_key, model_name=model_name,
+        )
+        return (outer_pre + inner_zh + outer_suf if ok else src), ok, reason, toks
+
     total_toks = 0
     prompt = glossary.build_prompt(
         src,
@@ -507,7 +518,7 @@ def build_work_units(
             bsize >= 2
             and "\n" not in src
             and len(src) <= max_chars
-            and not src.lstrip().startswith("[")
+            and not src.lstrip().startswith(("[", "{"))
             and not glossary.match_terms(src)
         )
         if eligible:

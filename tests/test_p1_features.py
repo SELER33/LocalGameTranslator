@@ -229,8 +229,11 @@ class TestP1Features(unittest.TestCase):
             self.assertNotIn("top_k", last_pay)
             self.assertNotIn("repeat_penalty", last_pay)
 
-            # External-only batch run
-            todo = [(translator.text_hash("Open the ancient door."), "Open the ancient door.")]
+            # External-only batch run (also exercises outer style tag strip/re-wrap!)
+            todo = [
+                (translator.text_hash("Open the ancient door."), "Open the ancient door."),
+                (translator.text_hash("{size=-8}Open the ancient door.{/size}"), "{size=-8}Open the ancient door.{/size}"),
+            ]
             res_map, fails, _st = asyncio.run(
                 translator.run_batch_async(
                     base, todo, "en", g, cfg, None, 1,
@@ -239,6 +242,7 @@ class TestP1Features(unittest.TestCase):
             )
             self.assertEqual(fails, [])
             self.assertEqual(res_map[todo[0][0]], "打开古老的大门。")
+            self.assertEqual(res_map[todo[1][0]], "{size=-8}打开古老的大门。{/size}")
         finally:
             httpd.shutdown()
             httpd.server_close()

@@ -56,7 +56,7 @@ python -m unittest discover -s tests -v
 
 :: 从源码重现单文件 GameTranslator.exe（Nuitka 原生编译，无 UPX）
 pip install nuitka zstandard ordered-set
-python build_exe.py --version 1.2.0.0
+python build_exe.py --version 1.2.1.0
 ```
 
 ## 开源协议

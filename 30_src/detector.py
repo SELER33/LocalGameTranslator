@@ -59,10 +59,10 @@ GLSL_RE = re.compile(
 )
 # Ren'Py 着色器 / 模块引用序列（如 renpy.alpha renpy.texture、akumo.crt）
 RENPY_SHADER_RE = re.compile(r"^(?:-?(?:renpy|akumo|shader|mesh)\.[A-Za-z0-9_.\-]+(?:\s+|$))+$")
-# 资源文件路径（如 gui/status/xxx.webm, images/bg/room.png）
+# 资源文件路径（如 gui/status/xxx.webm, gui/slider/vertical_[prefix_]thumb.png, NotoSansThai-VariableFont_wdth,wght.ttf）
 ASSET_PATH_RE = re.compile(
-    r"^(?:[\w.\-]+/)+[\w.\-\s]+\.[A-Za-z0-9]{2,5}$"
-    r"|^[A-Za-z0-9_\- ]+\.(?:png|jpg|jpeg|webp|gif|bmp|webm|mp4|ogv|ogg|mp3|wav|flac|rpy|rpyc|rpa|json|ttf|otf|woff2?|glsl|vert|frag|js|css|html|xml|txt|csv|ini|cfg)$",
+    r"^(?:[\w.\-\[\],]+/)+[\w.\-\s\[\],]+\.[A-Za-z0-9]{2,5}$"
+    r"|^[A-Za-z0-9_\-\[\], ]+\.(?:png|jpg|jpeg|webp|gif|bmp|webm|mp4|ogv|ogg|mp3|wav|flac|rpy|rpyc|rpa|json|ttf|otf|woff2?|glsl|vert|frag|js|css|html|xml|txt|csv|ini|cfg)$",
     re.I,
 )
 # 代码表达式（含 == / != / >= / <= / += / -> 或分号+括号/等号）
@@ -89,11 +89,17 @@ RPG_ASSET_RE = re.compile(
 # 事件标签 / 动作标签 / 装饰线 / URL / 邮箱
 LABEL_RE = re.compile(r"^(?:EV\d+|CG\d+[A-Za-z]?|SC\d+|BG\d+)$", re.I)
 ACTION_TAG_RE = re.compile(r"^!!.*!!$", re.S)
-DECOR_RE = re.compile(r"^[\-\=_~*#+\s]{3,}$|-{4,}")
+DECOR_RE = re.compile(r"^[\-\=_~*#+\s]{3,}$")
 URL_RE = re.compile(r"^(?:https?://|ftp://|www\.)\S+$", re.I)
-# 纯格式占位串（如 %s, %1$s, {0}, \V[1] 等不含实词）
+# 纯格式占位串（如 %s, %1$s, {font=...}, [dict['key']], \V[1] 等不含实词；避开 {{ / [[ / %% 双写转义）
 PLACEHOLDER_STRIP_RE = re.compile(
-    r"\\[A-Za-z]+(?:\[\d+\])?|%\([A-Za-z0-9_]+\)[#0\- +.\d]*[A-Za-z]|%\d+\$[sdfr]|%[#0\- +.\d]*[sdfrx%]|\{[^{}\n]{0,32}\}|\[[A-Za-z_][A-Za-z0-9_.]*\]|<[^<>\n]{1,40}>"
+    r"\\[A-Za-z]+(?:\[\d+\])?"
+    r"|(?<!%)%\([A-Za-z0-9_]+\)[#0\-+.\d]*[A-Za-z]"
+    r"|(?<!%)%\d+\$[sdfr]"
+    r"|(?<!%)%(?!%)[#0\-+.\d]*[sdfrx](?![A-Za-z])"
+    r"|(?<!\{)\{(?!\{)[^{}\n]{0,96}\}(?!\})"
+    r"|(?<!\[)\[(?!\[)[A-Za-z_][A-Za-z0-9_.\[\]'\"!:+\-]{0,80}\](?!\])"
+    r"|</?[A-Za-z][^<>\n]{0,60}>"
 )
 # 常见开源许可证/字体声明行（全大写法律免责条款）
 LICENSE_ALLCAPS_RE = re.compile(

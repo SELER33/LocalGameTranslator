@@ -1,62 +1,118 @@
-# LocalGameTranslator — 本地高速游戏翻译与补丁工具
+# LocalGameTranslator — 单文件就地展开的本地无审查游戏翻译工具
 
 [![CI Tests](https://github.com/SELER33/LocalGameTranslator/actions/workflows/ci.yml/badge.svg)](https://github.com/SELER33/LocalGameTranslator/actions/workflows/ci.yml)
+[![Latest Release](https://img.shields.io/github/v/release/SELER33/LocalGameTranslator)](https://github.com/SELER33/LocalGameTranslator/releases)
 
-参照 MTool 的游戏本地化流程思路开发，集 **多显卡自动部署 + 原生原文提取 + HY-MT1.5 本地高速翻译 + Ren'Py / NW.js 无损补丁** 于一体的单文件绿色工具，同时**完整兼容 MTool 导出的 `ManualTransFile.json`（`{原文: 译文}`）格式**。所有文件严格落在程序所在目录内，不污染系统。
+> **一个 23 MB 的独立 EXE，放进任意空文件夹双击即可“像基地车一样就地展开”整套本地翻译工作站。**
+> 无需配置 Python / CUDA 环境，不往 C 盘或注册表写垃圾文件；全部翻译均在你的电脑本地离线完成，**无内容审查、无拒答、无字数收费、不上传任何文本**。
 
-## 快速上手（前往 [Releases](https://github.com/SELER33/LocalGameTranslator/releases) 下载 `GameTranslator.exe`）
+---
 
-1. **首次展开**：把 **`GameTranslator.exe`** 放进任意空文件夹双击 → 点击 **「一键展开部署」**，自动识别显卡（NVIDIA CUDA / AMD & Intel Vulkan / CPU），从最快源分片断点下载推理引擎与 `HY-MT1.5-1.8B` 模型，并强制通过官方 **SHA-256 哈希校验** 与 **防 Zip Slip 安全解压**。
-2. **方式 A：一键一条龙汉化（适用 Ren'Py / RPG Maker MV&MZ&XP-VX-Ace / Kirikiri / Tyrano / Twine / Wolf RPG / Unity）**
-   - 在第 3 栏选中 **游戏根目录** → 点击 **「一条龙汉化（提取→翻译→打补丁）」**；
-   - 自动提取纯净原文（跳过 Ren'Py `tl/` 多语包、RPGM `@note`/插件代码，并生成侧车说话人元数据）→ 自动识别游戏第一源语言高速翻译 → 自动注入无损中文补丁；
-   - 随时可在界面点击 **「卸载补丁」**（纯 Python 安全还原，不执行游戏目录外部脚本）或双击游戏目录内的 `uninstall_zh_patch.bat` 一键还原。
-3. **方式 B：兼容 MTool 翻译文件（适用所有引擎与加密包）**
-   - 直接将 MTool 导出的 `ManualTransFile.json` 放入 `00_input\`（或在第 2 栏选择）即可高速翻译；
-   - 译文输出至 `50_output\<文件名>.zh.json`，既可一键安装为本地无损补丁（含 Unity BepInEx + XUnity.AutoTranslator 词典格式），也可按原格式直接导回 MTool 使用。
-4. **进阶工作流（P1 已内置）**
-   - **译文校对与一键热更新**：点击「译文校对与热更新」，按占位符警告 / 重试失败 / 译文长度异常 / 疑似未翻 / 关键字快速精修，保存后秒级热更新到已打补丁的游戏目录；
-   - **增量翻译与版本升级迁移**：在第 2 栏选入旧版 `.zh.json`（或 CLI `--reuse-from`），仅翻译新增与改动句，快速完成游戏大版本更新汉化；
-   - **说话人与滑窗上下文增强**：勾选「上下文增强模式」（或 CLI `--context-mode`），自动携带说话人与前文 2 句上下文，提升人物口吻与人称连贯性；
-   - **外部 OpenAI 兼容 API 混合模式**：支持本地 Ollama / LM Studio / vLLM / 云端 OpenAI 兼容接口，可设为 `hybrid`（仅对本地质检失败的疑难长句二段精修）或 `external`（全程外接）。
-5. **内置说明**：主界面右上角随时点击 **「使用说明书」** 与 **「游戏类型与补丁说明」** 查阅详细操作、术语表写法与还原方式。
+## 为什么选择它？
 
-## 安全与透明度设计
-- **供应链强校验**：`30_src/deployer.py` 内置官方 `llama.cpp` 与 `HY-MT1.5-1.8B` SHA-256 白名单，任何镜像或代理下载的文件均先验哈希、校验不通过立即删除拒绝执行，解压全程防 Zip Slip / 符号链接穿越。
-- **本机路径安全**：解析 NW.js `package.json` 的 `main` 字段时严格校验路径不可逃逸游戏目录；GUI 卸载全程采用纯 Python 实现，不静默执行目标目录中的 `.bat`；支持任意中文/日文等非 ASCII 游戏路径。
-- **公开可重现构建**：提供 `app_entry.py`、`build_exe.py` 与 `.github/workflows/release.yml`，可由公开源码一键重现 `GameTranslator.exe`。
+- **单文件就地展开（基地车模式）**
+  下载单个 `GameTranslator.exe` 放入任意空文件夹并运行，点击「一键展开部署」，程序会自动检测你的显卡（NVIDIA / AMD / Intel 或纯 CPU）与当前分区可用磁盘空间，从最快节点拉取对应加速组件与本地翻译模型，并全部安放在当前文件夹内。界面内置**防误触三连击进入的「迁移 / 卸载」管理面板**，支持一键转移硬盘、极速打包便携转移包或安全卸载，零系统残留。
+- **纯本地离线 · 无审查、无拒答、零隐私外泄**
+  默认内置专用翻译模型 `HY-MT1.5-1.8B`，100% 运行在本机硬件上：
+  - **无云端内容审查**：对口语对白、激烈冲突、成人向剧情均正常直译，不会出现在线大模型常见的“抱歉，我无法翻译此类内容”拒答或篡改语义；
+  - **完全离线隐私**：文本不出本机，不依赖联网账号，也没有 Token 费用与调用频率限制；
+  - **高速吃满显存**：自动按本机空闲显存分配并发与短句微打包（主流笔记本显卡约 2,000~3,500 句/分钟，几万字作品几分钟翻完）。
+- **省心的自动识别与保护机制**
+  自动识别作品第一源语言（英 / 日 / 韩 / 俄等），跳过自带的多语副包与程序代码，严格保护变量与排版标签不被译坏；内置断点续传，随时暂停不丢进度。
+- **参照 MTool 工作流开发，完整兼容其翻译文件**
+  既支持对常见作品直接一键「提取原文 → 本地翻译 → 写入无损中文补丁」，也完整兼容 MTool 导出的 `ManualTransFile.json`（`{原文: 译文}`）格式，可无缝衔接外部导出与回填流程。
 
-## 源码运行 / 命令行与批处理
+---
 
-```bat
-:: 安装依赖
-pip install -r requirements.txt
+## 推荐硬件与预留空间
 
-:: 启动图形界面（与直接双击 GameTranslator.exe 等效）
-python app_entry.py
+| 使用档位 | 适用配置 | 展开后实际占用 | 推荐预留磁盘空间 |
+| :--- | :--- | :--- | :--- |
+| **标准高精度（推荐）** | NVIDIA 显卡（CUDA，≥ 6 GB 显存）+ `Q8_0` 模型 | 约 3.5 GB（首次解压峰值 ~4.1 GB） | **至少 5 GB** |
+| **轻量 / 核显 / CPU** | AMD / Intel 显卡（Vulkan）或纯 CPU + `Q4_K_M` 模型 | 约 1.6 GB（首次解压峰值 ~1.9 GB） | **至少 3 GB** |
 
-:: 命令行模式（源码与打包版 exe 参数完全一致）
-python app_entry.py --cli --scan-only
-python app_entry.py --cli --extract-from "<游戏根目录>"
-python app_entry.py --cli --reuse-from "50_output\old_v1.zh.json" --context-mode
-python app_entry.py --cli --api-mode hybrid --api-url "http://127.0.0.1:11434/v1" --api-model "qwen2.5:7b"
-GameTranslator.exe --cli --extract-from "<游戏根目录>"
+> 提示：所有模型、推理引擎、断点缓存与译文输出均严格存放在 `GameTranslator.exe` 所在文件夹内，请将该文件夹放在预留空间充足的磁盘分区（无需放 C 盘）。首次部署前程序会自动检测当前分区可用空间，空间不足时会提前中文提示。
 
-:: 批处理入口（支持拖放 JSON 或直接传命令行参数）
-一键翻译.bat
-一键翻译.bat --scan-only
-安装游戏补丁.bat "<游戏根目录>"
+---
+
+## 三步快速上手
+
+前往 [Releases 页面](https://github.com/SELER33/LocalGameTranslator/releases) 下载最新版 **`GameTranslator.exe`**（仅此一个文件）：
+
+1. **就地展开环境（仅首次）**
+   将 `GameTranslator.exe` 放进一个预留空间充足的空白文件夹双击打开 → 点击 **「一键展开部署」**，等待自动匹配显卡、检测磁盘空间并完成组件与模型展开。
+2. **开始翻译（两种方式任选）**
+   - **一键全自动**：在第 3 栏选择目标作品文件夹 → 点击 **「一条龙汉化（提取→翻译→打补丁）」**，完成后直接启动即可游玩。
+   - **导入 JSON 翻译**：将已导出的 `ManualTransFile.json`（或其他 `{原文: 原文}` JSON）放入 `00_input\` 或直接浏览选中 → 点击 **「开始翻译」**，译文输出在 `50_output\*.zh.json`，可一键安装无损补丁或按原格式导回 MTool。
+3. **随时无损还原**
+   补丁默认不破坏原文件并自动备份，随时可在软件内点击 **「卸载补丁」** 或运行目标目录下的 `uninstall_zh_patch.bat` 一键恢复原版。
+
+### 展开后的目录一览（严格自包含在程序目录内）
+```text
+你的文件夹/
+├── GameTranslator.exe   # 主程序（基地车核心）
+├── 00_input/            # 待翻译原文 JSON
+├── 10_model/            # 本地翻译模型权重（HY-MT1.5）
+├── 20_env/              # 自动匹配的本地显卡加速引擎与运行缓存
+├── 40_work/             # 按文件隔离的翻译断点缓存
+├── 50_output/           # 译文 .zh.json 与便携补丁包
+├── 60_logs/             # 翻译报告、抽样对照与异常复核清单
+├── config.json          # 运行配置
+└── glossary.json        # 自定义人名/专有名词术语表
 ```
 
-## 运行测试与从源码构建 EXE
+---
+
+## 内置实用功能
+
+- **硬盘迁移 / 便携打包 / 一键卸载（三连击防误触）**：在主界面第 1 栏右侧**连续点击 3 次「迁移 / 卸载...」**进入管理窗口：
+  - **一键跨盘迁移**：跳过临时缓存，将程序、模型、加速引擎与译文直接无损复制到新硬盘/新文件夹，免去重新下载；
+  - **极速打包转移包（`.zip`）**：以 0 压缩率 + ZIP64 在 5~10 秒内打成单个便携包，拷进 U 盘或换电脑解压即用；
+  - **白名单安全卸载**：严格按白名单清理本工具文件，绝不误删桌面/下载区其他个人文件；默认保留 `50_output\` 译文与 `glossary.json` 术语表，也支持彻底清除。
+- **译文校对与一键热更新**：内置轻量校对窗口，支持按「异常警告 / 占位符问题 / 疑似未翻 / 关键字」快速筛查修改，改完一键热更新到目标目录，无需重新翻译。
+- **版本升级增量翻译**：作品发布新版本时，在第 2 栏选入旧版 `.zh.json`，自动复用全部旧译文，仅翻译新增和改动句子，几秒完成升级。
+- **上下文增强模式**：可选开启「说话人 + 前文滑窗」模式，提升人物口吻、称谓与长剧情连贯性。
+- **自定义术语表**：在 `glossary.json` 中固定人名、地名与固定短语，保持全文称呼统一。
+- **可选外接 API 混合模式**：默认 100% 本地离线；有进阶需求的用户也可选配本地 Ollama / LM Studio 或其他 OpenAI 兼容接口，仅对极少数本地校验失败的疑难句做二段精修（`hybrid`）或全程外接（`external`）。
+- **内置使用说明**：软件右上角随时可打开「使用说明书」与「支持类型说明」。
+
+---
+
+## 支持的作品格式与兼容范围
+
+- **开箱即用一条龙（提取 + 本地翻译 + 无损补丁）**：Ren'Py、RPG Maker MV / MZ、TyranoBuilder、Twine / SugarCube、Kirikiri / KAG（未加密剧本）、Wolf RPG（已解包数据）。
+- **提取与专用格式导出**：RPG Maker XP / VX / VX Ace（无损读取并导出外挂脚本与词典）、Unity（支持导出标准 `BepInEx + XUnity.AutoTranslator` 词典格式）。
+- **通用文件兼容**：所有其他引擎或加密封包，只要通过 MTool 等工具导出为标准 `{原文: 原文}` JSON，均可导入本工具高速离线翻译。
+
+---
+
+## 安全与开源透明
+
+- **下载文件强校验**：展开部署时内置官方 `llama.cpp` 与 `HY-MT1.5` 的 SHA-256 校验白名单，任何文件校验不通过立即删除拒绝运行，解压全程防路径穿越。
+- **本机操作安全**：所有读写均限制在目标目录范围内；卸载补丁与卸载工作区均严格按白名单执行，完整支持中文/日文等非英文路径。
+- **云端公开可重现构建**：每次发布均由 GitHub Actions 从公开源码直接编译生成 `GameTranslator.exe` 并附带 `SHA256SUMS.txt` 与构建流水线溯源链接（无 UPX 加壳，显著减少杀毒软件误报）。
+
+---
+
+## 开发者：源码运行、命令行与自行编译
 
 ```bat
+:: 安装依赖并启动图形界面（亦可直接双击根目录 Launch.bat）
+pip install -r requirements.txt
+python app_entry.py
+
+:: 命令行常用示例（源码与打包版 EXE 参数一致）
+python app_entry.py --cli --scan-only
+python app_entry.py --cli --extract-from "<目标目录>"
+python app_entry.py --cli --reuse-from "50_output\old.zh.json" --context-mode
+GameTranslator.exe --cli --extract-from "<目标目录>"
+
 :: 运行全部单元测试
 python -m unittest discover -s tests -v
 
-:: 从源码重现单文件 GameTranslator.exe（Nuitka 原生编译，无 UPX）
+:: 从源码重现单文件 EXE（Nuitka 原生编译，无 UPX）
 pip install nuitka zstandard ordered-set
-python build_exe.py --version 1.2.1.0
+python build_exe.py --version 1.3.0.0
 ```
 
 ## 开源协议

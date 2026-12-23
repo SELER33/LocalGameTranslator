@@ -2,13 +2,16 @@
 """基地车（MCV）自动展开模块：硬件检测（CUDA/Vulkan/CPU）+ 多源测速 + 真断点分片下载 + SHA-256 强校验 + 防 Zip Slip 安全解压。"""
 from __future__ import annotations
 
+import base64
 import concurrent.futures
 import hashlib
 import json
 import os
 import re
+import shutil
 import stat
 import subprocess
+import tempfile
 import threading
 import time
 import zipfile
@@ -69,6 +72,74 @@ LLAMA_ASSETS = {
         f"llama-{LLAMA_TAG}-bin-win-cpu-x64.zip",
     ],
 }
+
+# 各后端首次下载 + 解压峰值所需磁盘空间估算（MB）
+BACKEND_PEAK_MB = {
+    "cuda": 1950,
+    "vulkan": 360,
+    "cpu": 260,
+}
+
+# 可迁移/打包的核心资产白名单（自动排除 20_env/tmp、20_env/app_cache、20_env/venv 等临时/本机缓存）
+PORTABLE_TOP_FILES = ("GameTranslator.exe", "config.json", "glossary.json", "Launch.bat")
+PORTABLE_DIRS = ("00_input", "10_model", "40_work", "50_output", "60_logs", os.path.join("20_env", "llama"))
+
+# 安全卸载白名单（绝不触碰同级目录内的用户其他文件）
+WHITELIST_CLEAN_ENV_DIRS = (
+    "10_model",
+    os.path.join("20_env", "llama"),
+    os.path.join("20_env", "tmp"),
+    os.path.join("20_env", "app_cache"),
+    "40_work",
+    "60_logs",
+)
+WHITELIST_CLEAN_ENV_FILES = ("config.json",)
+WHITELIST_USER_DIRS = ("00_input", "50_output", "20_env")
+WHITELIST_USER_FILES = ("glossary.json", "GameTranslator.exe")
+
+
+def estimate_deploy_required_mb(
+    backend: str,
+    quant: str,
+    root_dir: str | None = None,
+    buffer_mb: int = 512,
+) -> Tuple[int, int]:
+    """按当前缺失的组件估算展开部署所需峰值空间 (required_mb, free_mb)。"""
+    base = os.path.abspath(root_dir or ROOT)
+    probe = base if os.path.exists(base) else os.path.dirname(base) or base
+    free_mb = int(shutil.disk_usage(probe).free // (1024 * 1024))
+
+    req_mb = 0
+    server_exe = os.path.join(base, "20_env", "llama", "llama-server.exe")
+    if not os.path.isfile(server_exe):
+        req_mb += BACKEND_PEAK_MB.get(backend, 500)
+
+    info = MODEL_CATALOG.get(quant, MODEL_CATALOG["Q8_0"])
+    model_dest = os.path.join(base, "10_model", info["filename"])
+    if not os.path.isfile(model_dest):
+        req_mb += int(info["size_mb"])
+
+    if req_mb > 0:
+        req_mb += max(128, int(buffer_mb))
+    return req_mb, free_mb
+
+
+def check_disk_space_for_deploy(
+    backend: str,
+    quant: str,
+    root_dir: str | None = None,
+    buffer_mb: int = 512,
+) -> Tuple[int, int]:
+    """部署前预检测可用磁盘空间，不足时直接抛出明确中文错误，防止下载或解压中途崩溃。"""
+    req_mb, free_mb = estimate_deploy_required_mb(backend, quant, root_dir=root_dir, buffer_mb=buffer_mb)
+    if req_mb > 0 and free_mb < req_mb:
+        drive = os.path.splitdrive(os.path.abspath(root_dir or ROOT))[0] or "当前分区"
+        raise RuntimeError(
+            f"磁盘可用空间不足（{drive}）：本次展开 {backend.upper()} + {quant} "
+            f"至少需要约 {req_mb / 1024:.2f} GB（含解压缓冲），当前仅剩 {free_mb / 1024:.2f} GB。\n"
+            "请清理磁盘空间，或将 GameTranslator.exe 移动到剩余空间 ≥ 5 GB 的分区后再展开。"
+        )
+    return req_mb, free_mb
 
 
 @dataclass
@@ -554,6 +625,11 @@ def deploy_base(
             log_cb(msg)
 
     ensure_base_structure()
+    req_mb, free_mb = check_disk_space_for_deploy(backend, quant)
+    if req_mb > 0:
+        emit(
+            f"[磁盘检查] 当前分区剩余 {free_mb / 1024:.2f} GB（本次展开峰值需约 {req_mb / 1024:.2f} GB），空间充足。"
+        )
     tmp_dir = os.path.join(ROOT, "20_env", "tmp")
     os.makedirs(tmp_dir, exist_ok=True)
 
@@ -619,3 +695,256 @@ def deploy_base(
     if progress_cb:
         progress_cb(1.0, "基地车展开完成，全部就绪！")
     emit("[完成] 基地车展开完毕，所有文件均通过 SHA-256 校验，现在可以直接开始翻译与打补丁！")
+
+
+# ============================================================================
+# 基地车迁移 / 零压缩便携打包 / 白名单安全卸载（防误删桌面/下载区等非工具文件）
+# ============================================================================
+def iter_portable_files(root_dir: str | None = None) -> List[Tuple[str, str, int]]:
+    """枚举当前工作区内需要随基地车迁移/打包的有效文件，返回 [(abs_path, rel_posix, size_bytes), ...]。
+    故意跳过 20_env/tmp、20_env/app_cache、20_env/venv、__pycache__ 与 *.part 临时文件。
+    """
+    base = os.path.abspath(root_dir or ROOT)
+    items: List[Tuple[str, str, int]] = []
+
+    for fn in PORTABLE_TOP_FILES:
+        p = os.path.join(base, fn)
+        if os.path.isfile(p):
+            items.append((p, fn, os.path.getsize(p)))
+
+    for rel_dir in PORTABLE_DIRS:
+        d = os.path.join(base, rel_dir)
+        if not os.path.isdir(d):
+            continue
+        for r, dirs, files in os.walk(d):
+            dirs[:] = [dn for dn in dirs if dn not in ("__pycache__", "tmp", "app_cache")]
+            for fn in sorted(files):
+                if fn.endswith((".part", ".part.meta", ".tmp")):
+                    continue
+                fp = os.path.join(r, fn)
+                if os.path.isfile(fp):
+                    rel = os.path.relpath(fp, base).replace("\\", "/")
+                    items.append((fp, rel, os.path.getsize(fp)))
+    return items
+
+
+def estimate_portable_bytes(root_dir: str | None = None) -> int:
+    return sum(sz for _, _, sz in iter_portable_files(root_dir))
+
+
+def migrate_workspace(
+    dest_dir: str,
+    root_dir: str | None = None,
+    progress_cb: Callable[[float, str], None] | None = None,
+    log_cb: Callable[[str], None] | None = None,
+    cancel_event: threading.Event | None = None,
+) -> Tuple[int, int]:
+    """将整个展开工作区跨盘无损迁移到 dest_dir（跳过可再生缓存，迁移前先验目标磁盘空间）。"""
+    src_base = os.path.realpath(root_dir or ROOT)
+    dst_base = os.path.realpath(dest_dir)
+    if src_base.lower() == dst_base.lower():
+        raise ValueError("目标目录不能与当前工作目录相同。")
+    try:
+        if os.path.commonpath([src_base, dst_base]) == src_base:
+            raise ValueError("目标目录不能位于当前工作目录内部，请另选一个目标文件夹或硬盘。")
+    except ValueError as e:
+        if "内部" in str(e):
+            raise
+
+    files = iter_portable_files(src_base)
+    if not files:
+        raise RuntimeError("当前目录内没有可迁移的有效文件。")
+
+    total_bytes = sum(sz for _, _, sz in files)
+    os.makedirs(dst_base, exist_ok=True)
+    free_bytes = shutil.disk_usage(dst_base).free
+    need_bytes = total_bytes + 256 * 1024 * 1024
+    if free_bytes < need_bytes:
+        raise RuntimeError(
+            f"目标磁盘空间不足：迁移需要约 {need_bytes / (1024**3):.2f} GB，目标盘仅剩 {free_bytes / (1024**3):.2f} GB。"
+        )
+
+    if log_cb:
+        log_cb(f"[迁移] 准备复制 {len(files)} 个文件（共 {total_bytes / (1024**2):.1f} MB）到 {dst_base} ...")
+
+    copied_bytes = 0
+    copied_files = 0
+    for src_p, rel, sz in files:
+        if cancel_event and cancel_event.is_set():
+            raise RuntimeError("用户取消迁移")
+        dst_p = os.path.join(dst_base, rel.replace("/", os.sep))
+        os.makedirs(os.path.dirname(dst_p), exist_ok=True)
+        shutil.copy2(src_p, dst_p)
+        copied_files += 1
+        copied_bytes += sz
+        if progress_cb:
+            frac = copied_bytes / max(total_bytes, 1)
+            progress_cb(frac, f"正在迁移 ({copied_files}/{len(files)}): {os.path.basename(rel)}")
+
+    if progress_cb:
+        progress_cb(1.0, f"迁移完成：{copied_files} 个文件 ({copied_bytes / (1024**2):.1f} MB)")
+    if log_cb:
+        log_cb(f"[迁移完成] 已无损复制 {copied_files} 个文件到 {dst_base}。")
+    return copied_files, copied_bytes
+
+
+def pack_workspace_zip(
+    zip_path: str,
+    root_dir: str | None = None,
+    progress_cb: Callable[[float, str], None] | None = None,
+    log_cb: Callable[[str], None] | None = None,
+    cancel_event: threading.Event | None = None,
+) -> Tuple[int, int]:
+    """将展开后的全部有效文件以 ZIP_STORED（0 压缩极速 + ZIP64）打包为单个便携转移包。"""
+    src_base = os.path.realpath(root_dir or ROOT)
+    dst_zip = os.path.abspath(zip_path)
+    dst_parent = os.path.dirname(dst_zip) or src_base
+    os.makedirs(dst_parent, exist_ok=True)
+
+    files = iter_portable_files(src_base)
+    if not files:
+        raise RuntimeError("当前目录内没有可打包的有效文件。")
+
+    total_bytes = sum(sz for _, _, sz in files)
+    free_bytes = shutil.disk_usage(dst_parent).free
+    need_bytes = total_bytes + 128 * 1024 * 1024
+    if free_bytes < need_bytes:
+        raise RuntimeError(
+            f"目标分区空间不足：打包需要约 {need_bytes / (1024**3):.2f} GB，当前仅剩 {free_bytes / (1024**3):.2f} GB。"
+        )
+
+    if log_cb:
+        log_cb(f"[打包] 正在零压缩极速打包 {len(files)} 个文件（共 {total_bytes / (1024**2):.1f} MB）-> {dst_zip} ...")
+
+    tmp_zip = dst_zip + ".tmp"
+    packed_bytes = 0
+    packed_files = 0
+    try:
+        with zipfile.ZipFile(tmp_zip, "w", compression=zipfile.ZIP_STORED, allowZip64=True) as zf:
+            for src_p, rel, sz in files:
+                if cancel_event and cancel_event.is_set():
+                    raise RuntimeError("用户取消打包")
+                zf.write(src_p, arcname=rel)
+                packed_files += 1
+                packed_bytes += sz
+                if progress_cb:
+                    frac = packed_bytes / max(total_bytes, 1)
+                    progress_cb(frac, f"正在打包 ({packed_files}/{len(files)}): {os.path.basename(rel)}")
+        os.replace(tmp_zip, dst_zip)
+    except Exception:
+        if os.path.isfile(tmp_zip):
+            try:
+                os.remove(tmp_zip)
+            except OSError:
+                pass
+        raise
+
+    out_size = os.path.getsize(dst_zip)
+    if progress_cb:
+        progress_cb(1.0, f"打包完成：{os.path.basename(dst_zip)} ({out_size / (1024**2):.1f} MB)")
+    if log_cb:
+        log_cb(f"[打包完成] 便携转移包已生成: {dst_zip}（{out_size / (1024**2):.1f} MB）")
+    return packed_files, out_size
+
+
+def cleanup_workspace_files(
+    root_dir: str,
+    keep_user_outputs: bool = True,
+    delete_self_exe: bool = False,
+) -> Tuple[List[str], List[str]]:
+    """严格按白名单安全清理本工具生成的目录与文件，绝不误删同级目录下的用户其他文件。
+    返回 (已删除列表, 因运行占用延后删除列表)。
+    """
+    base = os.path.abspath(root_dir)
+    target_dirs = list(WHITELIST_CLEAN_ENV_DIRS)
+    target_files = list(WHITELIST_CLEAN_ENV_FILES)
+    if not keep_user_outputs:
+        target_dirs.extend(WHITELIST_USER_DIRS)
+        target_files.extend(f for f in WHITELIST_USER_FILES if f != "GameTranslator.exe")
+    if delete_self_exe:
+        target_files.append("GameTranslator.exe")
+
+    removed: List[str] = []
+    deferred: List[str] = []
+
+    for dname in target_dirs:
+        p = os.path.join(base, dname)
+        if not os.path.isdir(p):
+            continue
+        try:
+            shutil.rmtree(p)
+            removed.append(dname + "/")
+        except OSError:
+            deferred.append(dname + "/")
+
+    for fname in target_files:
+        p = os.path.join(base, fname)
+        if not os.path.isfile(p):
+            continue
+        try:
+            os.remove(p)
+            removed.append(fname)
+        except OSError:
+            deferred.append(fname)
+
+    return removed, deferred
+
+
+def launch_self_uninstall_script(
+    root_dir: str,
+    keep_user_outputs: bool = True,
+    pid: int | None = None,
+) -> str:
+    """在系统临时目录启动一次性延迟清理脚本：等待当前进程退出后按严格白名单删除剩余锁定项与 exe 自身。
+    采用 PowerShell UTF-16LE Base64 封装，完整兼容中文/空格路径，绝不整目录删除用户其他文件。
+    """
+    base = os.path.abspath(root_dir)
+    wait_pid = int(pid or os.getpid())
+    dirs_to_rm = list(WHITELIST_CLEAN_ENV_DIRS) + ([] if keep_user_outputs else list(WHITELIST_USER_DIRS))
+    files_to_rm = list(WHITELIST_CLEAN_ENV_FILES) + (
+        [] if keep_user_outputs else list(WHITELIST_USER_FILES)
+    )
+
+    def _ps_quote(s: str) -> str:
+        return "'" + s.replace("'", "''") + "'"
+
+    ps_lines = [
+        "$ErrorActionPreference = 'SilentlyContinue'",
+        f"for ($i = 0; $i -lt 40; $i++) {{ if (-not (Get-Process -Id {wait_pid} -ErrorAction SilentlyContinue)) {{ break }}; Start-Sleep -Milliseconds 250 }}",
+        "Start-Sleep -Milliseconds 400",
+        "Get-Process -Name 'llama-server' -ErrorAction SilentlyContinue | Stop-Process -Force",
+        f"$base = {_ps_quote(base)}",
+    ]
+    for d in dirs_to_rm:
+        ps_lines.append(f"$p = Join-Path $base {_ps_quote(d)}; if (Test-Path $p) {{ Remove-Item -LiteralPath $p -Recurse -Force }}")
+    for f in files_to_rm:
+        ps_lines.append(f"$p = Join-Path $base {_ps_quote(f)}; if (Test-Path $p) {{ Remove-Item -LiteralPath $p -Force }}")
+
+    # 仅在彻底卸载且目录已完全为空、且不是盘符根/桌面/下载区时才移除空文件夹
+    if not keep_user_outputs:
+        ps_lines.append(
+            "$leaf = (Split-Path $base -Leaf).ToLower(); "
+            "if ($leaf -and $leaf -notin @('desktop','downloads','documents') -and (Split-Path $base -Parent)) { "
+            "if ((Get-ChildItem -LiteralPath $base -Force | Measure-Object).Count -eq 0) { Remove-Item -LiteralPath $base -Force } }"
+        )
+
+    ps_script = "\n".join(ps_lines)
+    encoded = base64.b64encode(ps_script.encode("utf-16-le")).decode("ascii")
+
+    bat_path = os.path.join(tempfile.gettempdir(), f"lgt_cleanup_{wait_pid}.bat")
+    bat_lines = [
+        "@echo off",
+        f"powershell -NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -EncodedCommand {encoded}",
+        'del /f /q "%~f0" >nul 2>nul',
+    ]
+    with open(bat_path, "wb") as f:
+        f.write(("\r\n".join(bat_lines) + "\r\n").encode("ascii"))
+
+    creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0) | getattr(subprocess, "DETACHED_PROCESS", 0)
+    subprocess.Popen(
+        ["cmd.exe", "/c", bat_path],
+        cwd=tempfile.gettempdir(),
+        creationflags=creationflags,
+        close_fds=True,
+    )
+    return bat_path

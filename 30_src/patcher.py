@@ -1651,7 +1651,7 @@ def build_renpy_patch_package(changed_map: Dict[str, str], out_dir: str, include
             f"内置中文字体: {font_copied or '未找到系统字体，请自行放 fonts/zh_font.ttf'}\n\n"
             "【安装方法】\n"
             "把本目录内的 game 文件夹直接复制到游戏根目录（与原 game 文件夹合并），\n"
-            "或者直接把游戏根目录拖到程序目录的「安装游戏补丁.bat」上自动安装。\n\n"
+            "或在主程序 GameTranslator.exe 第 3 栏选中游戏目录点击「安装中文补丁」自动安装。\n\n"
             "【还原方法】\n"
             "删除游戏 game 目录下的 z_zh_patch.rpy、z_zh_patch.rpyc、zh_patch.json 与 fonts\\zh_font.ttf 即可。\n"
         )
@@ -1673,7 +1673,7 @@ def build_nwjs_patch_package(changed_map: Dict[str, str], out_dir: str) -> str:
             "=== NW.js / RPG Maker MV & MZ 无损中文补丁包 ===\n"
             f"有效译文条数: {len(changed_map):,}\n\n"
             "【推荐安装方法（全自动无损）】\n"
-            "直接把游戏根目录拖到程序目录的「安装游戏补丁.bat」上即可自动注入并生成卸载脚本。\n\n"
+            "在主程序 GameTranslator.exe 第 3 栏选择游戏根目录并点击「安装中文补丁」即可自动注入并生成卸载脚本。\n\n"
             "【手动安装方法】\n"
             "1. 把 zh_patch.json 和 zh_patch_nwjs.js 复制到游戏 index.html 同级目录（RPG Maker MV 通常在 www\\ 下，MZ 和普通 NW.js 在根目录）；\n"
             "2. 用记事本打开 index.html，在 </body> 前加一行：\n"
@@ -2048,7 +2048,7 @@ def pick_latest_translated_json() -> str:
         if fn.lower().endswith(".json") and os.path.isfile(os.path.join(OUTPUT_DIR, fn))
     ]
     if not cands:
-        raise FileNotFoundError(f"{OUTPUT_DIR} 中还没有已翻译的 .json 文件，请先运行「一键翻译.bat」。")
+        raise FileNotFoundError(f"{OUTPUT_DIR} 中还没有已翻译的 .json 文件，请先运行主程序完成翻译。")
     cands.sort(key=lambda p: os.path.getmtime(p), reverse=True)
     return cands[0]
 

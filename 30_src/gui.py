@@ -13,6 +13,7 @@ import json
 import os
 import random
 import re
+import shutil
 import subprocess
 import sys
 import threading
@@ -33,9 +34,14 @@ from .deployer import (
     MODEL_CATALOG,
     HardwareInfo,
     check_ready,
+    cleanup_workspace_files,
     deploy_base,
     detect_hardware,
     ensure_base_structure,
+    estimate_portable_bytes,
+    launch_self_uninstall_script,
+    migrate_workspace,
+    pack_workspace_zip,
 )
 from .detector import scan_entries
 from .extractor import detect_extractable_engine, extract_from_game_dir
@@ -93,7 +99,8 @@ USER_MANUAL_TEXT = """【一、什么是“基地车模式”？】
     • 游戏版本升级迁移：在第 2 栏「旧版译文复用」中选入旧版 .zh.json，只翻新增与改动句，几秒完成新版汉化；
     • 上下文增强模式：勾选「上下文增强（说话人+前文）」后自动携带说话人与前 2 句上下文，显著改善口吻与人称连贯性；
     • 外部 API 混合模式：点击「外部 API / 混合模式...」可配置 Ollama / 局域网 / 云端 OpenAI 兼容接口，支持仅对本地质检失败的疑难长句做二段精修（hybrid）或全程外接（external）；
-    • 译文校对与热更新：点击第 3 栏「译文校对与热更新」，按占位符/失败复核/长度异常/关键字快速修改译文，并一键热更新到游戏目录无需重翻。
+    • 译文校对与热更新：点击第 3 栏「译文校对与热更新」，按占位符/失败复核/长度异常/关键字快速修改译文，并一键热更新到游戏目录无需重翻；
+    • 迁移硬盘 / 打包回收 / 一键卸载：在第 1 栏右侧「连续点击 3 次」【迁移 / 卸载...】按钮可打开管理窗口（防误触），支持一键跨盘迁移、零压缩打包便携 ZIP 转移包，以及严格白名单安全卸载（默认保留译文与术语表）。
 
 【三、术语表（glossary.json）怎么用？】
 点击界面下方「编辑术语表」即可修改根目录下的 glossary.json：
@@ -187,6 +194,8 @@ class TranslatorApp:
         self.worker_thread: threading.Thread | None = None
         self.cancel_event = threading.Event()
         self.is_busy = False
+        self._manage_click_count = 0
+        self._manage_reset_job = None
 
         # 确保基础目录与配置文件先展开到位
         ensure_base_structure()
@@ -314,6 +323,8 @@ class TranslatorApp:
         self.btn_deploy.pack(side=tk.LEFT, padx=(0, 6))
         self.btn_cancel_deploy = ttk.Button(row2, text="取消", command=self._request_cancel, state=tk.DISABLED)
         self.btn_cancel_deploy.pack(side=tk.LEFT)
+        self.btn_manage_base = ttk.Button(row2, text="迁移 / 卸载...", command=self._on_manage_base_click)
+        self.btn_manage_base.pack(side=tk.RIGHT)
 
         # ==================== 卡片 2：一键高速翻译 ====================
         c2 = ttk.LabelFrame(main, text=" 2. 一键翻译 JSON（兼容 MTool 格式） ", padding=10)
@@ -462,6 +473,7 @@ class TranslatorApp:
             self.btn_extract.configure(state=st)
             self.btn_install_patch.configure(state=st)
             self.btn_api_cfg.configure(state=st)
+            self.btn_manage_base.configure(state=st)
             self.btn_cancel_deploy.configure(state=tk.NORMAL if (busy and mode == "deploy") else tk.DISABLED)
             self.btn_stop.configure(state=tk.NORMAL if (busy and mode == "translate") else tk.DISABLED)
 
@@ -654,6 +666,243 @@ class TranslatorApp:
         ttk.Button(btns, text="测试连通性", command=_test_conn).pack(side=tk.LEFT)
         ttk.Button(btns, text="保存设置", style="Primary.TButton", command=_save_api).pack(side=tk.RIGHT)
         ttk.Button(btns, text="取消", command=win.destroy).pack(side=tk.RIGHT, padx=(0, 6))
+
+    def _reset_manage_clicks(self):
+        self._manage_click_count = 0
+        self._manage_reset_job = None
+        try:
+            self.btn_manage_base.configure(text="迁移 / 卸载...")
+        except Exception:
+            pass
+
+    def _on_manage_base_click(self):
+        """防误触三连击保护：需在 5 秒内连续点击 3 次方可进入迁移/打包/卸载管理窗口。"""
+        if self.is_busy:
+            return
+        if self._manage_reset_job is not None:
+            try:
+                self.root.after_cancel(self._manage_reset_job)
+            except Exception:
+                pass
+            self._manage_reset_job = None
+
+        self._manage_click_count += 1
+        if self._manage_click_count < 3:
+            remain = 3 - self._manage_click_count
+            self.btn_manage_base.configure(text=f"迁移/卸载 (再点{remain}次)")
+            self._log(f"[防误触] 请在 5 秒内再连续点击 {remain} 次「迁移 / 卸载」按钮进入管理界面。")
+            self._manage_reset_job = self.root.after(5000, self._reset_manage_clicks)
+            return
+
+        self._reset_manage_clicks()
+        self._open_manage_base_dialog()
+
+    def _open_manage_base_dialog(self):
+        win = tk.Toplevel(self.root)
+        win.title("基地车迁移 / 打包回收 / 一键卸载")
+        win.geometry("620x460")
+        win.resizable(False, False)
+        win.transient(self.root)
+        win.grab_set()
+
+        frm = ttk.Frame(win, padding=14)
+        frm.pack(fill=tk.BOTH, expand=True)
+
+        portable_mb = estimate_portable_bytes(ROOT) / (1024 * 1024)
+        try:
+            free_gb = shutil.disk_usage(ROOT).free / (1024**3)
+        except OSError:
+            free_gb = 0.0
+
+        ttk.Label(frm, text=f"当前工作目录：{ROOT}", style="Sub.TLabel").pack(anchor=tk.W)
+        ttk.Label(
+            frm,
+            text=f"可迁移核心资产约 {portable_mb / 1024:.2f} GB（已自动排除临时运行缓存）  |  当前分区剩余 {free_gb:.2f} GB",
+            style="Sub.TLabel",
+        ).pack(anchor=tk.W, pady=(2, 10))
+
+        # 卡片 A：迁移与打包回收
+        box_m = ttk.LabelFrame(frm, text=" 1. 转移硬盘 / 打包回收（免重新下载模型与加速引擎） ", padding=10)
+        box_m.pack(fill=tk.X, pady=(0, 10))
+        ttk.Label(
+            box_m,
+            text="• 跨盘迁移：直接将程序、模型、加速引擎、断点与译文复制到新硬盘/新文件夹；\n"
+                 "• 便携打包：以 0 压缩率极速打包为单个 ZIP64 压缩包（约 5~10 秒），适合拷进 U 盘或换电脑解压即用。",
+            style="Sub.TLabel",
+            justify=tk.LEFT,
+        ).pack(anchor=tk.W, pady=(0, 8))
+
+        prog_var = tk.StringVar(value="就绪")
+        pbar = ttk.Progressbar(box_m, mode="determinate", maximum=100.0)
+        pbar.pack(fill=tk.X)
+        ttk.Label(box_m, textvariable=prog_var, style="Sub.TLabel").pack(anchor=tk.W, pady=(3, 8))
+
+        op_busy = [False]
+        op_cancel = threading.Event()
+
+        def _set_dlg_busy(flag: bool):
+            op_busy[0] = flag
+            st = tk.DISABLED if flag else tk.NORMAL
+            btn_mig.configure(state=st)
+            btn_zip.configure(state=st)
+            btn_uninst.configure(state=st)
+
+        def _run_migrate():
+            if op_busy[0]:
+                return
+            dest = filedialog.askdirectory(parent=win, title="选择要迁移到的目标硬盘/文件夹")
+            if not dest:
+                return
+            op_cancel.clear()
+            _set_dlg_busy(True)
+
+            def _w():
+                try:
+                    n, b = migrate_workspace(
+                        dest,
+                        root_dir=ROOT,
+                        progress_cb=lambda f, txt: win.after(0, lambda: (pbar.configure(value=f * 100.0), prog_var.set(txt))),
+                        log_cb=self._log,
+                        cancel_event=op_cancel,
+                    )
+                    win.after(
+                        0,
+                        lambda: (
+                            messagebox.showinfo(
+                                "迁移完成",
+                                f"已无损迁移 {n} 个文件（{b / (1024**2):.1f} MB）到：\n{dest}\n\n"
+                                "确认新目录可正常启动后，可在本界面下方执行一键卸载清理旧目录。",
+                                parent=win,
+                            ),
+                            _open_path(dest),
+                        ),
+                    )
+                except Exception as e:
+                    win.after(0, lambda err=str(e): (prog_var.set(f"失败: {err}"), messagebox.showerror("迁移失败", err, parent=win)))
+                finally:
+                    win.after(0, lambda: _set_dlg_busy(False))
+
+            threading.Thread(target=_w, daemon=True).start()
+
+        def _run_pack_zip():
+            if op_busy[0]:
+                return
+            zpath = filedialog.asksaveasfilename(
+                parent=win,
+                title="保存便携转移包 (.zip) — 建议直接保存到目标硬盘或 U 盘",
+                defaultextension=".zip",
+                initialfile="LocalGameTranslator_Portable.zip",
+                filetypes=[("ZIP 便携包", "*.zip")],
+            )
+            if not zpath:
+                return
+            op_cancel.clear()
+            _set_dlg_busy(True)
+
+            def _w():
+                try:
+                    n, sz = pack_workspace_zip(
+                        zpath,
+                        root_dir=ROOT,
+                        progress_cb=lambda f, txt: win.after(0, lambda: (pbar.configure(value=f * 100.0), prog_var.set(txt))),
+                        log_cb=self._log,
+                        cancel_event=op_cancel,
+                    )
+                    win.after(
+                        0,
+                        lambda: messagebox.showinfo(
+                            "打包完成",
+                            f"已极速打包 {n} 个文件为便携转移包：\n{zpath}\n大小：{sz / (1024**2):.1f} MB\n\n"
+                            "复制到任意硬盘/电脑解压后双击 GameTranslator.exe 即可直接使用！",
+                            parent=win,
+                        ),
+                    )
+                except Exception as e:
+                    win.after(0, lambda err=str(e): (prog_var.set(f"失败: {err}"), messagebox.showerror("打包失败", err, parent=win)))
+                finally:
+                    win.after(0, lambda: _set_dlg_busy(False))
+
+            threading.Thread(target=_w, daemon=True).start()
+
+        m_btns = ttk.Frame(box_m)
+        m_btns.pack(fill=tk.X)
+        btn_mig = ttk.Button(m_btns, text="一键迁移到新硬盘/文件夹...", style="Primary.TButton", command=_run_migrate)
+        btn_mig.pack(side=tk.LEFT, padx=(0, 8))
+        btn_zip = ttk.Button(m_btns, text="打包为便携转移包 (.zip)...", command=_run_pack_zip)
+        btn_zip.pack(side=tk.LEFT)
+
+        # 卡片 B：一键出售 / 卸载清理
+        box_u = ttk.LabelFrame(frm, text=" 2. 一键卸载 / 清理空间（严格白名单，防误删同级其他文件） ", padding=10)
+        box_u.pack(fill=tk.X)
+
+        uninst_mode = tk.StringVar(value="keep")
+        ttk.Radiobutton(
+            box_u,
+            text="仅卸载模型与加速引擎（释放空间，保留 50_output 译文与 glossary.json 术语表）",
+            variable=uninst_mode,
+            value="keep",
+        ).pack(anchor=tk.W, pady=(0, 4))
+        ttk.Radiobutton(
+            box_u,
+            text="彻底卸载回收（连同译文、术语表与 GameTranslator.exe 自身全部清除）",
+            variable=uninst_mode,
+            value="full",
+        ).pack(anchor=tk.W, pady=(0, 6))
+        ttk.Label(
+            box_u,
+            text="安全保障：仅删除本工具白名单文件，绝不误删桌面/下载区其他个人文件；也不会影响其他目录已打补丁的游戏。",
+            style="Sub.TLabel",
+        ).pack(anchor=tk.W, pady=(0, 8))
+
+        def _run_uninstall():
+            if op_busy[0]:
+                return
+            keep = uninst_mode.get() == "keep"
+            desc = (
+                "即将删除本目录下的模型权重、推理引擎、断点缓存与日志，保留 50_output\\ 译文与 glossary.json。\n\n确定继续吗？"
+                if keep
+                else "即将彻底清除本工具的全部展开文件、译文、术语表及 GameTranslator.exe 自身（不可撤销）。\n\n确定彻底卸载吗？"
+            )
+            if not messagebox.askyesno("最终确认卸载", desc, parent=win):
+                return
+
+            is_frozen = bool(
+                getattr(sys, "frozen", False)
+                or "__compiled__" in globals()
+                or os.environ.get("NUITKA_ONEFILE_BINARY")
+            )
+            if not keep or is_frozen:
+                try:
+                    launch_self_uninstall_script(ROOT, keep_user_outputs=keep)
+                    messagebox.showinfo(
+                        "正在卸载",
+                        "程序即将退出并在 2 秒内自动完成清理（仅清理本工具白名单文件）。",
+                        parent=win,
+                    )
+                    win.destroy()
+                    self.root.destroy()
+                except Exception as e:
+                    messagebox.showerror("卸载失败", str(e), parent=win)
+                return
+
+            # 源码运行且选择保留译文：直接原地清理并刷新就绪状态
+            removed, deferred = cleanup_workspace_files(ROOT, keep_user_outputs=True, delete_self_exe=False)
+            self._log(f"[清理完成] 已清理: {', '.join(removed) if removed else '无'}")
+            llama_ok, model_ok, model_rel = check_ready()
+            self._refresh_ready_badge(llama_ok, model_ok, model_rel)
+            messagebox.showinfo(
+                "清理完成",
+                f"已清理 {len(removed)} 项环境与模型文件，译文与术语表已保留。"
+                + (f"\n（有 {len(deferred)} 项正被占用，关闭程序后可手动删除）" if deferred else ""),
+                parent=win,
+            )
+            win.destroy()
+
+        u_btns = ttk.Frame(box_u)
+        u_btns.pack(fill=tk.X)
+        btn_uninst = ttk.Button(u_btns, text="执行卸载 / 清理", command=_run_uninstall)
+        btn_uninst.pack(side=tk.LEFT)
+        ttk.Button(u_btns, text="关闭", command=win.destroy).pack(side=tk.RIGHT)
 
     def _browse_game_dir(self):
         d = filedialog.askdirectory(title="选择游戏根目录")

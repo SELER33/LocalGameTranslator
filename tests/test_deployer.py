@@ -10,6 +10,8 @@ import threading
 import unittest
 import zipfile
 
+from unittest import mock
+
 dep = importlib.import_module("30_src.deployer")
 
 
@@ -119,6 +121,89 @@ class TestDeployerSecurityAndResume(unittest.TestCase):
         finally:
             srv.shutdown()
             srv.server_close()
+
+    def test_disk_space_precheck_pass_and_block(self):
+        fake_root = os.path.join(self.tmp, "base_disk")
+        os.makedirs(fake_root)
+        # Sufficient disk (20 GB free) -> passes
+        with mock.patch("shutil.disk_usage", return_value=shutil._ntuple_diskusage(50 * 1024**3, 30 * 1024**3, 20 * 1024**3)):
+            req_mb, free_mb = dep.check_disk_space_for_deploy("cuda", "Q8_0", root_dir=fake_root)
+            self.assertGreater(req_mb, 3500)
+            self.assertEqual(free_mb, 20 * 1024)
+
+        # Insufficient disk (1 GB free) -> blocks with RuntimeError before downloading
+        with mock.patch("shutil.disk_usage", return_value=shutil._ntuple_diskusage(50 * 1024**3, 49 * 1024**3, 1024**3)):
+            with self.assertRaises(RuntimeError) as ctx:
+                dep.check_disk_space_for_deploy("cuda", "Q8_0", root_dir=fake_root)
+            self.assertIn("磁盘可用空间不足", str(ctx.exception))
+
+    def test_migrate_pack_and_whitelist_safe_cleanup(self):
+        src = os.path.join(self.tmp, "mcv_src")
+        for rel in ("10_model", os.path.join("20_env", "llama"), os.path.join("20_env", "app_cache"), os.path.join("20_env", "tmp"), "50_output"):
+            os.makedirs(os.path.join(src, rel))
+        with open(os.path.join(src, "10_model", "demo.gguf"), "wb") as f:
+            f.write(b"MODEL_DATA")
+        with open(os.path.join(src, "20_env", "llama", "llama-server.exe"), "wb") as f:
+            f.write(b"EXE")
+        with open(os.path.join(src, "20_env", "app_cache", "temp.dll"), "wb") as f:
+            f.write(b"CACHE")
+        with open(os.path.join(src, "20_env", "tmp", "junk.tmp"), "wb") as f:
+            f.write(b"TMP")
+        with open(os.path.join(src, "50_output", "game.zh.json"), "w", encoding="utf-8") as f:
+            json.dump({"Hi": "你好"}, f, ensure_ascii=False)
+        with open(os.path.join(src, "glossary.json"), "w", encoding="utf-8") as f:
+            json.dump({"exact": {"Hi": "你好"}}, f, ensure_ascii=False)
+        with open(os.path.join(src, "config.json"), "w", encoding="utf-8") as f:
+            json.dump({"backend": "cuda"}, f)
+        # Unrelated user file in same folder (e.g., Desktop/Downloads protection test!)
+        user_file = os.path.join(src, "my_personal_photo.jpg")
+        with open(user_file, "wb") as f:
+            f.write(b"USER_DATA")
+
+        # 1. Block migrating into self or subdir of self
+        with self.assertRaises(ValueError):
+            dep.migrate_workspace(src, root_dir=src)
+        with self.assertRaises(ValueError):
+            dep.migrate_workspace(os.path.join(src, "nested"), root_dir=src)
+
+        # 2. Migrate to new directory skips app_cache & tmp and ignores unrelated files
+        dst = os.path.join(self.tmp, "mcv_dst")
+        n_files, _ = dep.migrate_workspace(dst, root_dir=src)
+        self.assertGreaterEqual(n_files, 5)
+        self.assertTrue(os.path.isfile(os.path.join(dst, "10_model", "demo.gguf")))
+        self.assertTrue(os.path.isfile(os.path.join(dst, "20_env", "llama", "llama-server.exe")))
+        self.assertFalse(os.path.exists(os.path.join(dst, "20_env", "app_cache")))
+        self.assertFalse(os.path.exists(os.path.join(dst, "20_env", "tmp")))
+        self.assertFalse(os.path.exists(os.path.join(dst, "my_personal_photo.jpg")))
+
+        # 3. Portable ZIP_STORED pack skips cache/tmp
+        zpath = os.path.join(self.tmp, "portable.zip")
+        n_zip, sz = dep.pack_workspace_zip(zpath, root_dir=src)
+        self.assertEqual(n_zip, n_files)
+        self.assertGreater(sz, 0)
+        with zipfile.ZipFile(zpath, "r") as zf:
+            names = set(zf.namelist())
+            self.assertIn("10_model/demo.gguf", names)
+            self.assertIn("50_output/game.zh.json", names)
+            self.assertNotIn("20_env/app_cache/temp.dll", names)
+            self.assertNotIn("my_personal_photo.jpg", names)
+            for info in zf.infolist():
+                self.assertEqual(info.compress_type, zipfile.ZIP_STORED)
+
+        # 4. Safe whitelist cleanup (keep_user_outputs=True preserves 50_output, glossary.json & unrelated user files)
+        removed, deferred = dep.cleanup_workspace_files(src, keep_user_outputs=True, delete_self_exe=False)
+        self.assertEqual(deferred, [])
+        self.assertFalse(os.path.exists(os.path.join(src, "10_model")))
+        self.assertFalse(os.path.exists(os.path.join(src, "20_env", "llama")))
+        self.assertTrue(os.path.isfile(os.path.join(src, "50_output", "game.zh.json")))
+        self.assertTrue(os.path.isfile(os.path.join(src, "glossary.json")))
+        self.assertTrue(os.path.isfile(user_file), "Unrelated user file MUST NEVER be deleted!")
+
+        # 5. Full cleanup removes 50_output & glossary.json, STILL preserves unrelated user file!
+        dep.cleanup_workspace_files(src, keep_user_outputs=False, delete_self_exe=True)
+        self.assertFalse(os.path.exists(os.path.join(src, "50_output")))
+        self.assertFalse(os.path.exists(os.path.join(src, "glossary.json")))
+        self.assertTrue(os.path.isfile(user_file), "Unrelated user file MUST NEVER be deleted even on full uninstall!")
 
 
 if __name__ == "__main__":

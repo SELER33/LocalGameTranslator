@@ -7,9 +7,9 @@ on:
   workflow_dispatch:
     inputs:
       version:
-        description: "4-part Windows PE version (e.g. 1.4.0.0)"
+        description: "4-part Windows PE version (e.g. 1.5.0.0)"
         required: true
-        default: "1.4.0.0"
+        default: "1.5.0.0"
 
 permissions:
   contents: write
@@ -71,7 +71,7 @@ jobs:
           $tag = "${{ github.ref_name }}"
           if ($tag -match "^v(\d+\.\d+\.\d+)$") { $ver = "$($Matches[1]).0" }
           elseif ("${{ inputs.version }}") { $ver = "${{ inputs.version }}" }
-          else { $ver = "1.4.0.0" }
+          else { $ver = "1.5.0.0" }
           python build_exe.py --version $ver --compiler mingw64
       - name: Generate SHA256 checksum
         shell: pwsh

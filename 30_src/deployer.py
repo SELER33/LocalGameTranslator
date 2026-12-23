@@ -82,12 +82,22 @@ BACKEND_PEAK_MB = {
 
 # 可迁移/打包的核心资产白名单（自动排除 20_env/tmp、20_env/app_cache、20_env/venv 等临时/本机缓存）
 PORTABLE_TOP_FILES = ("GameTranslator.exe", "config.json", "glossary.json", "Launch.bat")
-PORTABLE_DIRS = ("00_input", "10_model", "40_work", "50_output", "60_logs", os.path.join("20_env", "llama"))
+PORTABLE_DIRS = (
+    "00_input",
+    "10_model",
+    "40_work",
+    "50_output",
+    "60_logs",
+    os.path.join("20_env", "llama"),
+    os.path.join("20_env", "unity_runtime"),
+    os.path.join("20_env", "fonts"),
+)
 
 # 安全卸载白名单（绝不触碰同级目录内的用户其他文件）
 WHITELIST_CLEAN_ENV_DIRS = (
     "10_model",
     os.path.join("20_env", "llama"),
+    os.path.join("20_env", "unity_runtime"),
     os.path.join("20_env", "tmp"),
     os.path.join("20_env", "app_cache"),
     "40_work",

@@ -68,6 +68,7 @@ from .translator import (
     test_external_api_connection,
     text_hash,
 )
+from .unity_runtime import inspect_unity_game
 
 # ============================================================================
 # 内置说明书与支持类型说明（位于主界面右上角按钮）
@@ -131,7 +132,7 @@ ENGINE_GUIDE_TEXT = """【支持的游戏引擎类型与补丁工作原理】
 • 补丁原理：
   1) 向 game\\ 写入精简译文词典 zh_patch.json（只含实际译文，不含代码键）与轻量脚本 z_zh_patch.rpy；
   2) 通过 Ren'Py 官方钩子 config.replace_text 与 config.say_menu_text_filter 在文本显示前实时替换为中文，支持外层 {i}...{/i} 标签与多行自动匹配，且与游戏原有钩子链式兼容；
-  3) 自动从 Windows 系统复制清晰中文字体（等线 Deng.ttf）到 game\\fonts\\zh_font.ttf 并覆盖默认字体，彻底避免英文游戏显示中文出现「□□□」方块。
+  3) 自动从 Windows 系统复制清晰中文字体（黑体 simhei.ttf，全分辨率通用锚定）到 game\\fonts\\zh_font.ttf 并覆盖默认字体，彻底避免英文游戏显示中文出现「□□□」方块。
 • 如何还原：双击游戏根目录生成的 uninstall_zh_patch.bat，或直接删除上述 3 个文件即可 100% 恢复原版。
 
 ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
@@ -162,7 +163,11 @@ ENGINE_GUIDE_TEXT = """【支持的游戏引擎类型与补丁工作原理】
 • Kirikiri / KAG（.ks）：自动识别 UTF-16LE / Shift-JIS / UTF-8 剧本提取，回写保留所有 [l]/[p]/[r]/[ruby] 标签并按清单备份 .zh_bak，支持纯 Python 一键还原。
 • RPG Maker XP / VX / VX Ace（.rxdata / .rvdata / .rvdata2）：纯 Python 安全无执行 Ruby Marshal 4.8 解析提取（跳过 @note 与脚本），导出 zh_patch.json + zh_patch_rgss.rb 无损挂钩脚本（不破坏原版二进制数据）。
 • Wolf RPG Editor：支持已解包 JSON / WolfTrans dump / .dat & .mps 安全扫描提取，支持 JSON 表无损备份回写与 zh_patch.json 导出。
-• Unity（纯 Python 原生二进制提取 + BepInEx/XUnity 词典）：支持直接只读解包 UnityFS（Addressables `.bundle` / `data.unity3d`，含纯 Python LZ4/LZMA，自动跳过音视频贴图块）与 SerializedFile（`resources.assets` / `sharedassets*.assets` / `level*`，兼容 Unity 6 v22+）中的 TextAsset、TMP_Text 与 MonoBehaviour 文本，并自动扫描 Mono `Assembly-CSharp.dll` 与 IL2CPP `global-metadata.dat` 兜底，严格过滤系统配置与引擎噪音；安装补丁时直接导出标准 XUnity 词典到 `BepInEx\Translation\zh\Text\_LocalGameTranslator.txt`（完整转义 `=` 与换行）。
+• Unity（原生二进制提取 + 一键自动部署 BepInEx & XUnity + 黑体锚定）：
+  1) 原文提取：纯 Python 直接只读解包 UnityFS（Addressables .bundle / data.unity3d）与 SerializedFile（resources.assets / sharedassets*.assets / level*，兼容 Unity 6）中的 TextAsset、TMP_Text、MonoBehaviour，并自动扫描 Mono Assembly-CSharp.dll 与 IL2CPP global-metadata.dat 兜底；
+  2) 自动部署补丁：自动识别 Mono / IL2CPP、x64 / x86 与 Unity 引擎版本号，按需拉取经 SHA-256 强校验的官方 BepInEx（5.4.23.6 / 6.0.0-be.794 IL2CPP）与 XUnity.AutoTranslator 5.6.4 缓存到 20_env\\unity_runtime\\，自动保留已有 Mod；
+  3) 纯离线黑体配置：自动生成纯离线 AutoTranslatorConfig.ini（Endpoint 留空不联网），将 UGUI（OverrideFont=SimHei）与 TextMeshPro（FallbackFontTextMeshPro=SimHei 或 20_env\\fonts 中匹配版本的黑体 TMP 资源包）统一锚定黑体，并写入 BepInEx\\Translation\\zh\\Text\\_LocalGameTranslator.txt；
+  4) 精准清单一键卸载：所有新增文件与备份均记录在 zh_patch_manifest.json，点击「卸载补丁」仅删除本工具新增文件并还原配置，不伤及玩家原有 Mod。
 """
 
 
@@ -423,6 +428,12 @@ class TranslatorApp:
         self.btn_install_patch = ttk.Button(p_row1, text="安装中文补丁", command=self._install_patch)
         self.btn_install_patch.pack(side=tk.LEFT, padx=(0, 6))
         ttk.Button(p_row1, text="卸载补丁", command=self._uninstall_patch).pack(side=tk.LEFT)
+        self.unity_auto_rt_var = tk.BooleanVar(value=True)
+        ttk.Checkbutton(
+            p_row1,
+            text="Unity 自动部署 BepInEx+XUnity（黑体锚定）",
+            variable=self.unity_auto_rt_var,
+        ).pack(side=tk.RIGHT)
 
         p_row2 = ttk.Frame(c3)
         p_row2.pack(fill=tk.X, pady=(5, 0))
@@ -935,6 +946,17 @@ class TranslatorApp:
             "wolf": "Wolf RPG Editor",
             "unity": "Unity (BepInEx + XUnity)",
         }
+        if ext_eng == "unity" or patch_eng == "unity":
+            try:
+                up = inspect_unity_game(d)
+                ver_tag = f"Unity {up.unity_version}" if up.unity_version else "Unity"
+                rt_state = "BepInEx+XUnity 已就绪" if (up.has_bepinex and up.has_xunity) else "打补丁时将自动部署 BepInEx+XUnity"
+                self.engine_hint_var.set(
+                    f"已识别: {ver_tag} ({up.backend.upper()}/{up.arch}) — {rt_state}（黑体锚定）"
+                )
+                return
+            except Exception:
+                pass
         if ext_eng and patch_eng:
             self.engine_hint_var.set(f"已识别: {eng_labels.get(ext_eng, ext_eng)} — 支持一条龙（原文提取 + 翻译 + 无损补丁）")
         elif patch_eng:
@@ -1315,7 +1337,13 @@ class TranslatorApp:
                     self._set_progress(0.0, f"已暂停并保存断点（累计已翻 {changed:,} 条）")
                 elif oneclick_game_dir:
                     self._log(f"[一条龙 3/3] 正在向游戏安装无损中文补丁: {oneclick_game_dir}")
-                    eng, pmsg = install_patch_to_game(out_path, oneclick_game_dir, forced_engine="auto")
+                    eng, pmsg = install_patch_to_game(
+                        out_path,
+                        oneclick_game_dir,
+                        forced_engine="auto",
+                        install_unity_runtime=self.unity_auto_rt_var.get(),
+                        log_cb=self._log,
+                    )
                     self._log(f"[一条龙完成:{eng}] {pmsg}")
                     self._set_progress(100.0, f"一条龙汉化完成！已翻译 {changed:,} 条并打好补丁，可直接启动游戏！")
                     self.root.after(
@@ -1353,18 +1381,43 @@ class TranslatorApp:
 
     # -------------------- 动作 4：安装/导出/卸载补丁 --------------------
     def _install_patch(self):
+        if self.is_busy:
+            return
         game_dir = self.game_dir_var.get().strip()
         if not game_dir or not os.path.isdir(game_dir):
             messagebox.showwarning("提示", "请先选择有效的游戏根目录。")
             return
         try:
             json_path = pick_latest_translated_json()
-            eng, msg = install_patch_to_game(json_path, game_dir, forced_engine="auto")
-            self._log(f"[安装补丁:{eng}] {msg}")
-            messagebox.showinfo("补丁安装成功", f"{msg}\n\n直接启动游戏即可体验中文版！")
         except Exception as e:
             self._log(f"[安装补丁失败] {e}")
             messagebox.showerror("补丁安装失败", str(e))
+            return
+
+        install_unity_rt = self.unity_auto_rt_var.get()
+        self._set_busy(True, "patch")
+        self._set_progress(0.0, "正在安装中文补丁（如为 Unity 首次安装会自动校验并拉取 BepInEx + XUnity）...")
+
+        def _worker():
+            try:
+                eng, msg = install_patch_to_game(
+                    json_path,
+                    game_dir,
+                    forced_engine="auto",
+                    install_unity_runtime=install_unity_rt,
+                    log_cb=self._log,
+                )
+                self._log(f"[安装补丁:{eng}] {msg}")
+                self._set_progress(100.0, f"补丁安装成功 ({eng})")
+                self.root.after(0, lambda m=msg: messagebox.showinfo("补丁安装成功", f"{m}\n\n直接启动游戏即可体验中文版！"))
+            except Exception as e:
+                self._log(f"[安装补丁失败] {e}")
+                self._set_progress(0.0, f"补丁安装失败: {e}")
+                self.root.after(0, lambda err=str(e): messagebox.showerror("补丁安装失败", err))
+            finally:
+                self._set_busy(False)
+
+        threading.Thread(target=_worker, daemon=True).start()
 
     def _export_patch_pkg(self):
         try:

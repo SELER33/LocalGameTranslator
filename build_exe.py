@@ -3,7 +3,7 @@
 
 用法：
   pip install -r requirements.txt nuitka zstandard ordered-set
-  python build_exe.py --version 1.4.0.0
+  python build_exe.py --version 1.5.0.0
 """
 from __future__ import annotations
 
@@ -29,7 +29,7 @@ def sha256_file(path: str) -> str:
     return h.hexdigest()
 
 
-def build(version: str = "1.4.0.0", jobs: int = 0, compiler: str = "mingw64", keep_tmp: bool = False) -> str:
+def build(version: str = "1.5.0.0", jobs: int = 0, compiler: str = "mingw64", keep_tmp: bool = False) -> str:
     tmp_root = os.path.join(ROOT, "20_env", "tmp")
     stage = os.path.join(tmp_root, "build_stage")
     out_dir = os.path.join(tmp_root, "nuitka_out")
@@ -115,7 +115,7 @@ def build(version: str = "1.4.0.0", jobs: int = 0, compiler: str = "mingw64", ke
 
 def main():
     ap = argparse.ArgumentParser(description="Reproducible Nuitka build script for GameTranslator.exe")
-    ap.add_argument("--version", default="1.4.0.0", help="Windows PE version (4-part, e.g. 1.4.0.0)")
+    ap.add_argument("--version", default="1.5.0.0", help="Windows PE version (4-part, e.g. 1.5.0.0)")
     ap.add_argument("--jobs", type=int, default=0, help="Parallel C compile jobs (0=auto)")
     ap.add_argument("--compiler", choices=("mingw64", "msvc"), default="mingw64")
     ap.add_argument("--keep-tmp", action="store_true", help="Keep intermediate Nuitka build dirs")

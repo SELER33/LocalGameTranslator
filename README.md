@@ -80,8 +80,9 @@
 
 ## 支持的作品格式与兼容范围
 
-- **开箱即用一条龙（提取 + 本地翻译 + 无损补丁）**：Ren'Py、RPG Maker MV / MZ、TyranoBuilder、Twine / SugarCube、Kirikiri / KAG（未加密剧本）、Wolf RPG（已解包数据）。
-- **提取与专用格式导出**：RPG Maker XP / VX / VX Ace（无损读取并导出外挂脚本与词典）、Unity（纯 Python 原生二进制解析 `.bundle` / `data.unity3d` / `.assets` / `TextAsset` / `MonoBehaviour` / Mono `Assembly-CSharp.dll` / IL2CPP `global-metadata.dat`，兼容 Unity 6，严格过滤系统配置噪音；安装补丁时导出标准 `BepInEx + XUnity.AutoTranslator` 词典格式）。
+- **开箱即用一条龙（提取 + 本地翻译 + 无损补丁 · 全引擎黑体锚定）**：Ren'Py、RPG Maker MV / MZ、TyranoBuilder、Twine / SugarCube、Kirikiri / KAG（未加密剧本）、Wolf RPG（已解包数据）、**Unity（Mono / IL2CPP，兼容 Unity 6）**。
+  - **Unity 原生全链路**：纯 Python 直接只读提取 `.bundle` / `data.unity3d` / `.assets` / `Assembly-CSharp.dll` / `global-metadata.dat`；打补丁时自动识别 Mono/IL2CPP、x64/x86 与 Unity 版本号，按需拉取经 SHA-256 强校验的官方 `BepInEx` + `XUnity.AutoTranslator 5.6.4` 缓存至 `20_env\unity_runtime\`，自动保留原有 Mod、写入纯离线黑体配置（`OverrideFont=SimHei` + `FallbackFontTextMeshPro=SimHei` 或 `20_env\fonts\` 中匹配版本的黑体 TMP SDF 资源包），并按清单精准无损卸载。
+- **提取与专用格式导出**：RPG Maker XP / VX / VX Ace（无损读取并导出外挂黑体挂钩脚本与词典）。
 - **通用文件兼容**：所有其他引擎或加密封包，只要通过 MTool 等工具导出为标准 `{原文: 原文}` JSON，均可导入本工具高速离线翻译。
 
 ---
@@ -112,7 +113,7 @@ python -m unittest discover -s tests -v
 
 :: 从源码重现单文件 EXE（Nuitka 原生编译，无 UPX）
 pip install nuitka zstandard ordered-set
-python build_exe.py --version 1.4.0.0
+python build_exe.py --version 1.5.0.0
 ```
 
 ## 开源协议

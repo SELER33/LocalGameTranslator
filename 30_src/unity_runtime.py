@@ -1,0 +1,657 @@
+# -*- coding: utf-8 -*-
+"""Unity 运行时（BepInEx + XUnity.AutoTranslator）自动识别、SHA-256 强校验缓存、黑体锚定与无损安装模块。
+
+核心能力：
+1. 自动识别目标 Unity 游戏的运行时架构（Mono vs IL2CPP）、位数（x64 vs x86）与 Unity 引擎版本号（如 2022.3 / 6000.0）；
+2. 按需拉取对应官方发行包（BepInEx 5.4.23.6 / BepInEx 6.0.0-be.794 IL2CPP / XUnity.AutoTranslator 5.6.4），
+   全部经内置 SHA-256 白名单强校验后缓存至 20_env/unity_runtime/（零重复下载、不膨胀单文件 EXE）；
+3. 保留玩家已有 BepInEx / Mod（绝不覆盖），对已有 AutoTranslatorConfig.ini 自动备份 .zh_bak；
+4. 全部字体统一锚定在黑体（UGUI OverrideFont=SimHei + TMP FallbackFontTextMeshPro=SimHei 或 20_env/fonts 中匹配版本的黑体 TMP SDF 资源包）；
+5. 完整输出新增文件清单与备份映射，供 zh_patch_manifest.json 与纯 Python 卸载器 100% 无损还原。
+"""
+from __future__ import annotations
+
+import hashlib
+import os
+import re
+import shutil
+import struct
+import zipfile
+from dataclasses import dataclass, field
+from typing import Callable, Dict, Iterable, List, Optional, Tuple
+
+import httpx
+
+from .config import ROOT
+
+UNITY_RUNTIME_CACHE_DIR = os.path.join(ROOT, "20_env", "unity_runtime")
+CUSTOM_FONT_DIR = os.path.join(ROOT, "20_env", "fonts")
+
+# 统一锚定的系统黑体字体名（Windows 内置黑体 simhei.ttf 的英文 OpenType Family Name，
+# Unity Font.GetOSInstalledFontNames() 在中/英文 Windows 下均返回 "SimHei"，
+# XUnity.AutoTranslator v5.6.4 的 UGUI 与 TextMeshPro 动态系统字体均原生识别）
+ANCHOR_FONT_NAME = "SimHei"
+
+# 官方发行包 SHA-256 强校验白名单（任何来源下载均须精确匹配，否则立即删除拒绝解压）
+UNITY_RUNTIME_CATALOG: Dict[str, Dict[str, object]] = {
+    "bepinex_mono_x64": {
+        "filename": "BepInEx_win_x64_5.4.23.6.zip",
+        "sha256": "6c57a714a892efb4e9e1fef63d608a3391f30ec984031c465404e4ee381a0755",
+        "label": "BepInEx 5.4.23.6 (Mono x64)",
+        "urls": [
+            "https://github.com/BepInEx/BepInEx/releases/download/v5.4.23.6/BepInEx_win_x64_5.4.23.6.zip",
+            "https://ghfast.top/https://github.com/BepInEx/BepInEx/releases/download/v5.4.23.6/BepInEx_win_x64_5.4.23.6.zip",
+            "https://gh-proxy.com/https://github.com/BepInEx/BepInEx/releases/download/v5.4.23.6/BepInEx_win_x64_5.4.23.6.zip",
+        ],
+    },
+    "bepinex_mono_x86": {
+        "filename": "BepInEx_win_x86_5.4.23.6.zip",
+        "sha256": "a4024dafaca5d3784097e34b3c2921415030c0b461e52f30053ed8914be9622d",
+        "label": "BepInEx 5.4.23.6 (Mono x86)",
+        "urls": [
+            "https://github.com/BepInEx/BepInEx/releases/download/v5.4.23.6/BepInEx_win_x86_5.4.23.6.zip",
+            "https://ghfast.top/https://github.com/BepInEx/BepInEx/releases/download/v5.4.23.6/BepInEx_win_x86_5.4.23.6.zip",
+            "https://gh-proxy.com/https://github.com/BepInEx/BepInEx/releases/download/v5.4.23.6/BepInEx_win_x86_5.4.23.6.zip",
+        ],
+    },
+    "bepinex_il2cpp_x64": {
+        "filename": "BepInEx-Unity.IL2CPP-win-x64-6.0.0-be.794.zip",
+        "sha256": "0db23e255f957d8c8e1eb5fa4c3a02487b14b9440eb2864abf30e9ec76ca1f60",
+        "label": "BepInEx 6.0.0-be.794 (IL2CPP x64 · 兼容 Unity 6)",
+        "urls": [
+            "https://builds.bepinex.dev/projects/bepinex_be/794/BepInEx-Unity.IL2CPP-win-x64-6.0.0-be.794%2B54792c7.zip",
+        ],
+    },
+    "bepinex_il2cpp_x86": {
+        "filename": "BepInEx-Unity.IL2CPP-win-x86-6.0.0-be.794.zip",
+        "sha256": "926a28ee84976c8c26a45a3dbc706f5ae8abdd019dd0ed6bd3f1beafc1e6bfdc",
+        "label": "BepInEx 6.0.0-be.794 (IL2CPP x86 · 兼容 Unity 6)",
+        "urls": [
+            "https://builds.bepinex.dev/projects/bepinex_be/794/BepInEx-Unity.IL2CPP-win-x86-6.0.0-be.794%2B54792c7.zip",
+        ],
+    },
+    "xunity_mono": {
+        "filename": "XUnity.AutoTranslator-BepInEx-5.6.4.zip",
+        "sha256": "95e242dc842f09ef1fda87c2d3092fcae5e79141c030f32b7a1fb570065865d7",
+        "label": "XUnity.AutoTranslator 5.6.4 (Mono)",
+        "urls": [
+            "https://github.com/bbepis/XUnity.AutoTranslator/releases/download/v5.6.4/XUnity.AutoTranslator-BepInEx-5.6.4.zip",
+            "https://ghfast.top/https://github.com/bbepis/XUnity.AutoTranslator/releases/download/v5.6.4/XUnity.AutoTranslator-BepInEx-5.6.4.zip",
+            "https://gh-proxy.com/https://github.com/bbepis/XUnity.AutoTranslator/releases/download/v5.6.4/XUnity.AutoTranslator-BepInEx-5.6.4.zip",
+        ],
+    },
+    "xunity_il2cpp": {
+        "filename": "XUnity.AutoTranslator-BepInEx-IL2CPP-5.6.4.zip",
+        "sha256": "0f3419c7c68bb0aa664bb594efeae15ad7c557e912f9d079f59d184282e7af6d",
+        "label": "XUnity.AutoTranslator 5.6.4 (IL2CPP)",
+        "urls": [
+            "https://github.com/bbepis/XUnity.AutoTranslator/releases/download/v5.6.4/XUnity.AutoTranslator-BepInEx-IL2CPP-5.6.4.zip",
+            "https://ghfast.top/https://github.com/bbepis/XUnity.AutoTranslator/releases/download/v5.6.4/XUnity.AutoTranslator-BepInEx-IL2CPP-5.6.4.zip",
+            "https://gh-proxy.com/https://github.com/bbepis/XUnity.AutoTranslator/releases/download/v5.6.4/XUnity.AutoTranslator-BepInEx-IL2CPP-5.6.4.zip",
+        ],
+    },
+}
+
+
+@dataclass
+class UnityGameProfile:
+    game_root: str
+    data_dir: Optional[str]
+    backend: str                # "il2cpp" | "mono"
+    arch: str                   # "x64" | "x86"
+    unity_version: str          # e.g. "6000.0.50f1", "2022.3.20f1", or ""
+    unity_major: int            # e.g. 6000, 2022, 2021, 0
+    has_bepinex: bool
+    has_xunity: bool
+    is_full_game_dir: bool
+
+
+@dataclass
+class UnityInstallReport:
+    profile: UnityGameProfile
+    installed_bepinex: bool = False
+    installed_xunity: bool = False
+    tmp_font_value: str = ANCHOR_FONT_NAME
+    tmp_font_bundle_copied: Optional[str] = None
+    from_language: str = "en"
+    created_files: List[str] = field(default_factory=list)
+    backups: List[Tuple[str, str]] = field(default_factory=list)
+    notes: List[str] = field(default_factory=list)
+
+
+# ============================================================================
+# 1. 自动识别 Unity 架构、位数与引擎版本号（只读无执行）
+# ============================================================================
+def detect_pe_arch(pe_path: str) -> Optional[str]:
+    """只读读取 Windows PE COFF Machine 头，判定 x64 (0x8664) 或 x86 (0x014C)。"""
+    try:
+        with open(pe_path, "rb") as f:
+            dos = f.read(64)
+            if len(dos) < 64 or dos[:2] != b"MZ":
+                return None
+            pe_off = struct.unpack_from("<I", dos, 0x3C)[0]
+            if pe_off <= 0 or pe_off > 1024 * 1024:
+                return None
+            f.seek(pe_off)
+            sig_and_machine = f.read(6)
+            if len(sig_and_machine) < 6 or sig_and_machine[:4] != b"PE\x00\x00":
+                return None
+            machine = struct.unpack_from("<H", sig_and_machine, 4)[0]
+            if machine == 0x8664:
+                return "x64"
+            if machine == 0x014C:
+                return "x86"
+    except OSError:
+        return None
+    return None
+
+
+_UNITY_VER_RE = re.compile(rb"((?:20\d{2}|60\d{2}|5)\.\d+\.\d+[a-z]\d+)")
+
+
+def detect_unity_version(data_dir: Optional[str]) -> Tuple[str, int]:
+    """从 *_Data 下的 data.unity3d / globalgamemanagers / level0 头部只读识别 Unity 引擎版本号。"""
+    if not data_dir or not os.path.isdir(data_dir):
+        return "", 0
+    probes = [
+        os.path.join(data_dir, "data.unity3d"),
+        os.path.join(data_dir, "globalgamemanagers"),
+        os.path.join(data_dir, "globalgamemanagers.assets"),
+        os.path.join(data_dir, "level0"),
+        os.path.join(data_dir, "resources.assets"),
+    ]
+    for p in probes:
+        if not os.path.isfile(p):
+            continue
+        try:
+            with open(p, "rb") as f:
+                head = f.read(4096)
+            m = _UNITY_VER_RE.search(head)
+            if m:
+                ver_s = m.group(1).decode("ascii", errors="ignore")
+                major = int(ver_s.split(".", 1)[0])
+                return ver_s, major
+        except OSError:
+            continue
+    return "", 0
+
+
+def inspect_unity_game(game_dir: str) -> UnityGameProfile:
+    """全面检查 Unity 游戏目录，识别 Mono/IL2CPP、x64/x86、Unity 版本及现有 BepInEx/XUnity 状态。"""
+    game_root = os.path.abspath(game_dir)
+    data_dir: Optional[str] = None
+    try:
+        for fn in sorted(os.listdir(game_root)):
+            if fn.endswith("_Data") and os.path.isdir(os.path.join(game_root, fn)):
+                data_dir = os.path.join(game_root, fn)
+                break
+    except OSError:
+        pass
+
+    has_game_assembly = os.path.isfile(os.path.join(game_root, "GameAssembly.dll"))
+    has_il2cpp_data = bool(data_dir and os.path.isdir(os.path.join(data_dir, "il2cpp_data")))
+    backend = "il2cpp" if (has_game_assembly or has_il2cpp_data) else "mono"
+
+    arch: Optional[str] = None
+    pe_candidates: List[str] = []
+    for fixed in ("UnityPlayer.dll", "GameAssembly.dll"):
+        fp = os.path.join(game_root, fixed)
+        if os.path.isfile(fp):
+            pe_candidates.append(fp)
+    try:
+        for fn in sorted(os.listdir(game_root)):
+            low = fn.lower()
+            if low.endswith(".exe") and not low.startswith(("unins", "unitycrashhandler")):
+                pe_candidates.append(os.path.join(game_root, fn))
+    except OSError:
+        pass
+    for pe in pe_candidates:
+        arch = detect_pe_arch(pe)
+        if arch:
+            break
+    if not arch:
+        arch = "x64"
+
+    unity_ver, unity_major = detect_unity_version(data_dir)
+    has_bepinex = (
+        os.path.isfile(os.path.join(game_root, "winhttp.dll"))
+        and os.path.isdir(os.path.join(game_root, "BepInEx", "core"))
+    )
+    has_xunity = os.path.isdir(os.path.join(game_root, "BepInEx", "plugins", "XUnity.AutoTranslator"))
+    is_full = bool(data_dir) or os.path.isfile(os.path.join(game_root, "UnityPlayer.dll")) or has_game_assembly
+
+    return UnityGameProfile(
+        game_root=game_root,
+        data_dir=data_dir,
+        backend=backend,
+        arch=arch,
+        unity_version=unity_ver,
+        unity_major=unity_major,
+        has_bepinex=has_bepinex,
+        has_xunity=has_xunity,
+        is_full_game_dir=is_full,
+    )
+
+
+# ============================================================================
+# 2. SHA-256 强校验下载与本地缓存（严格落在 20_env/unity_runtime）
+# ============================================================================
+def _sha256_file(path: str) -> str:
+    h = hashlib.sha256()
+    with open(path, "rb") as f:
+        while True:
+            chunk = f.read(4 * 1024 * 1024)
+            if not chunk:
+                break
+            h.update(chunk)
+    return h.hexdigest().lower()
+
+
+def ensure_runtime_zip(
+    package_key: str,
+    cache_dir: Optional[str] = None,
+    log_cb: Optional[Callable[[str], None]] = None,
+) -> str:
+    """确保指定官方运行包已通过 SHA-256 校验并缓存到本地目录，返回 zip 绝对路径。"""
+    if package_key not in UNITY_RUNTIME_CATALOG:
+        raise ValueError(f"未知的 Unity 运行包标识: {package_key}")
+
+    meta = UNITY_RUNTIME_CATALOG[package_key]
+    filename = str(meta["filename"])
+    expected_sha = str(meta["sha256"]).lower()
+    label = str(meta["label"])
+    urls = list(meta["urls"])  # type: ignore[arg-type]
+
+    cdir = os.path.abspath(cache_dir or UNITY_RUNTIME_CACHE_DIR)
+    os.makedirs(cdir, exist_ok=True)
+    dest = os.path.join(cdir, filename)
+
+    if os.path.isfile(dest):
+        if _sha256_file(dest) == expected_sha:
+            if log_cb:
+                log_cb(f"[Unity运行库] 复用本地已校验缓存: {label}")
+            return dest
+        try:
+            os.remove(dest)
+        except OSError:
+            pass
+
+    part = dest + ".part"
+    last_err = ""
+    headers = {"User-Agent": "LocalGameTranslator/1.5"}
+    for url in urls:
+        if log_cb:
+            log_cb(f"[Unity运行库] 正在下载 {label}: {url}")
+        try:
+            with httpx.Client(follow_redirects=True, timeout=httpx.Timeout(30.0, read=120.0)) as client:
+                with client.stream("GET", url, headers=headers) as resp:
+                    resp.raise_for_status()
+                    with open(part, "wb") as wf:
+                        for chunk in resp.iter_bytes(chunk_size=256 * 1024):
+                            if chunk:
+                                wf.write(chunk)
+            actual_sha = _sha256_file(part)
+            if actual_sha != expected_sha:
+                try:
+                    os.remove(part)
+                except OSError:
+                    pass
+                last_err = f"SHA-256 校验不匹配（期望 {expected_sha[:12]}...，实际 {actual_sha[:12]}...）"
+                if log_cb:
+                    log_cb(f"[安全拦截] {filename} {last_err}，已删除并尝试下一源")
+                continue
+            os.replace(part, dest)
+            if log_cb:
+                log_cb(f"[Unity运行库] 下载并 SHA-256 校验通过: {label}")
+            return dest
+        except Exception as e:
+            last_err = str(e)
+            if os.path.isfile(part):
+                try:
+                    os.remove(part)
+                except OSError:
+                    pass
+            if log_cb:
+                log_cb(f"[Unity运行库] 源下载失败 ({e})，切换下一源...")
+
+    raise RuntimeError(
+        f"下载 {label} 失败（最后错误: {last_err}）。\n"
+        f"也可手动下载 {filename} 放入 {cdir} 后重新点击「安装中文补丁」。"
+    )
+
+
+def safe_extract_zip_tracked(
+    zip_path: str,
+    dest_dir: str,
+    overwrite_existing: bool = False,
+) -> List[str]:
+    """防 Zip Slip 安全解压 ZIP 到 dest_dir，仅记录本次新写入文件的相对路径（绝不破坏已有 Mod）。"""
+    dest_real = os.path.realpath(dest_dir)
+    os.makedirs(dest_real, exist_ok=True)
+    created: List[str] = []
+
+    with zipfile.ZipFile(zip_path, "r") as zf:
+        for info in zf.infolist():
+            raw_name = info.filename.replace("\\", "/")
+            if not raw_name or raw_name.startswith("/") or re.match(r"^[A-Za-z]:", raw_name):
+                raise RuntimeError(f"ZIP 路径非法（绝对路径）: {info.filename}")
+            norm_rel = os.path.normpath(raw_name)
+            if norm_rel in (".", "..") or norm_rel.startswith(".." + os.sep):
+                raise RuntimeError(f"ZIP 路径穿越风险: {info.filename}")
+
+            target_abs = os.path.realpath(os.path.join(dest_real, norm_rel))
+            if os.path.commonpath([dest_real, target_abs]) != dest_real:
+                raise RuntimeError(f"ZIP 路径穿越目标目录: {info.filename}")
+
+            if info.is_dir():
+                os.makedirs(target_abs, exist_ok=True)
+                continue
+
+            os.makedirs(os.path.dirname(target_abs), exist_ok=True)
+            existed = os.path.exists(target_abs)
+            if existed and not overwrite_existing:
+                continue
+
+            with zf.open(info, "r") as src, open(target_abs, "wb") as dst:
+                shutil.copyfileobj(src, dst)
+            if not existed:
+                created.append(os.path.relpath(target_abs, dest_real))
+
+    return created
+
+
+# ============================================================================
+# 3. 黑体字体锚定 + TMP 黑体资源包匹配 + 纯离线 AutoTranslatorConfig.ini
+# ============================================================================
+def _is_tmp_bundle_file(path: str) -> bool:
+    """粗校验文件是否为 UnityFS AssetBundle（而非普通 .ttf/.txt/.json）。"""
+    low = path.lower()
+    if low.endswith((".ttf", ".otf", ".ttc", ".txt", ".json", ".md", ".ini", ".zip", ".7z")):
+        return False
+    try:
+        with open(path, "rb") as f:
+            sig = f.read(16)
+        return sig.startswith((b"UnityFS\x00", b"UnityWeb\x00", b"UnityRaw\x00"))
+    except OSError:
+        return False
+
+
+def find_matching_tmp_heiti_bundle(
+    unity_major: int,
+    fonts_dir: Optional[str] = None,
+) -> Optional[str]:
+    """在 20_env/fonts/（含 tmp_heiti/ 子目录）查找与当前游戏 Unity 主版本匹配的 TMP 黑体 SDF 资源包。"""
+    base = os.path.abspath(fonts_dir or CUSTOM_FONT_DIR)
+    search_dirs = [os.path.join(base, "tmp_heiti"), base]
+    candidates: List[Tuple[int, str]] = []
+
+    for d in search_dirs:
+        if not os.path.isdir(d):
+            continue
+        try:
+            for fn in sorted(os.listdir(d)):
+                full = os.path.join(d, fn)
+                if not os.path.isfile(full) or not _is_tmp_bundle_file(full):
+                    continue
+                low = fn.lower()
+                # 若文件名包含版本标识（如 u2022 / 2022 / u6000 / 6000），要求与游戏主版本一致
+                ver_tags = re.findall(r"(?:u)?(20\d{2}|60\d{2})", low)
+                if ver_tags and unity_major > 0:
+                    if str(unity_major) not in ver_tags:
+                        continue
+                score = 0
+                if ver_tags and unity_major > 0 and str(unity_major) in ver_tags:
+                    score += 100
+                if any(k in low for k in ("simhei", "heiti", "notosanssc", "sourcehansans")):
+                    score += 50
+                elif "arialuni" in low or "sdf" in low:
+                    score += 20
+                candidates.append((score, full))
+        except OSError:
+            continue
+
+    if not candidates:
+        return None
+    candidates.sort(key=lambda x: (-x[0], x[1]))
+    return candidates[0][1]
+
+
+def guess_source_lang_for_xunity(keys: Iterable[str]) -> str:
+    """根据译文原文键快速判定 XUnity 的 FromLanguage（ja / ko / ru / en）。"""
+    ja = ko = ru = total = 0
+    for k in keys:
+        if not isinstance(k, str):
+            continue
+        total += 1
+        if re.search(r"[\u3040-\u30ff]", k):
+            ja += 1
+        elif re.search(r"[\uac00-\ud7af]", k):
+            ko += 1
+        elif re.search(r"[\u0400-\u04ff]", k):
+            ru += 1
+        if total >= 400:
+            break
+    if total == 0:
+        return "en"
+    if ja > 0 and ja / total >= 0.12:
+        return "ja"
+    if ko > 0 and ko / total >= 0.12:
+        return "ko"
+    if ru > 0 and ru / total >= 0.12:
+        return "ru"
+    return "en"
+
+
+def build_offline_xunity_ini(
+    from_lang: str = "en",
+    override_font: str = ANCHOR_FONT_NAME,
+    tmp_fallback_font: str = ANCHOR_FONT_NAME,
+) -> str:
+    """生成纯离线、黑体锚定的 XUnity.AutoTranslator AutoTranslatorConfig.ini。"""
+    return (
+        "[Service]\n"
+        "Endpoint=\n"
+        "FallbackEndpoint=\n\n"
+        "[General]\n"
+        "Language=zh\n"
+        f"FromLanguage={from_lang}\n\n"
+        "[Files]\n"
+        "Directory=Translation\\{Lang}\\Text\n"
+        "OutputFile=Translation\\{Lang}\\Text\\_AutoGeneratedTranslations.txt\n"
+        "SubstitutionFile=Translation\\{Lang}\\Text\\_Substitutions.txt\n"
+        "PreprocessorsFile=Translation\\{Lang}\\Text\\_Preprocessors.txt\n"
+        "PostprocessorsFile=Translation\\{Lang}\\Text\\_Postprocessors.txt\n\n"
+        "[TextFrameworks]\n"
+        "EnableUGUI=True\n"
+        "EnableNGUI=True\n"
+        "EnableTextMeshPro=True\n"
+        "EnableTextMesh=True\n"
+        "EnableIMGUI=True\n"
+        "EnableFairyGUI=True\n"
+        "EnableUIElements=True\n\n"
+        "[Behaviour]\n"
+        "MaxCharactersPerTranslation=2500\n"
+        "IgnoreWhitespaceInDialogue=True\n"
+        "IgnoreWhitespaceInNGUI=True\n"
+        "EnableBatching=False\n"
+        "UseStaticTranslations=True\n"
+        f"OverrideFont={override_font}\n"
+        "OverrideFontTextMeshPro=\n"
+        f"FallbackFontTextMeshPro={tmp_fallback_font}\n"
+        "ForceUIResizing=True\n"
+        "EnableTranslationScoping=True\n"
+        "ReloadTranslationsOnFileChange=True\n"
+    )
+
+
+def merge_xunity_ini_text(
+    existing_text: str,
+    updates: Dict[str, Dict[str, str]],
+) -> str:
+    """在保留用户已有自定义项的前提下，精确更新 INI 中指定 Section/Key。"""
+    lines = existing_text.splitlines()
+    out: List[str] = []
+    cur_sec: Optional[str] = None
+    seen_in_sec: Dict[str, set[str]] = {sec: set() for sec in updates}
+
+    def _flush_missing(sec: Optional[str]):
+        if not sec or sec not in updates:
+            return
+        for k, v in updates[sec].items():
+            if k.lower() not in seen_in_sec[sec]:
+                out.append(f"{k}={v}")
+                seen_in_sec[sec].add(k.lower())
+
+    sec_re = re.compile(r"^\s*\[([^\]]+)\]\s*$")
+    kv_re = re.compile(r"^\s*([^=;#\s][^=]*?)\s*=(.*)$")
+
+    for line in lines:
+        sm = sec_re.match(line)
+        if sm:
+            _flush_missing(cur_sec)
+            cur_sec = sm.group(1).strip()
+            out.append(line)
+            continue
+        if cur_sec and cur_sec in updates:
+            km = kv_re.match(line)
+            if km:
+                key_raw = km.group(1).strip()
+                matched_key = next((uk for uk in updates[cur_sec] if uk.lower() == key_raw.lower()), None)
+                if matched_key is not None:
+                    out.append(f"{matched_key}={updates[cur_sec][matched_key]}")
+                    seen_in_sec[cur_sec].add(matched_key.lower())
+                    continue
+        out.append(line)
+
+    _flush_missing(cur_sec)
+
+    # 追加原本不存在的 Section
+    existing_secs = {m.group(1).strip().lower() for l in lines for m in [sec_re.match(l)] if m}
+    for sec, kv_map in updates.items():
+        if sec.lower() not in existing_secs:
+            if out and out[-1].strip():
+                out.append("")
+            out.append(f"[{sec}]")
+            for k, v in kv_map.items():
+                out.append(f"{k}={v}")
+
+    return "\n".join(out) + "\n"
+
+
+# ============================================================================
+# 4. 一键无损部署 BepInEx + XUnity.AutoTranslator + 黑体配置
+# ============================================================================
+def install_unity_runtime_and_config(
+    game_dir: str,
+    source_keys: Iterable[str],
+    install_runtime: bool = True,
+    cache_dir: Optional[str] = None,
+    fonts_dir: Optional[str] = None,
+    log_cb: Optional[Callable[[str], None]] = None,
+) -> UnityInstallReport:
+    """自动识别并向 Unity 游戏无损部署 BepInEx + XUnity.AutoTranslator + 纯离线黑体配置。"""
+    profile = inspect_unity_game(game_dir)
+    from_lang = guess_source_lang_for_xunity(source_keys)
+    report = UnityInstallReport(profile=profile, from_language=from_lang)
+
+    def emit(m: str):
+        if log_cb:
+            log_cb(m)
+
+    ver_desc = f"Unity {profile.unity_version}" if profile.unity_version else "Unity"
+    emit(
+        f"[Unity探测] {ver_desc} | 架构={profile.backend.upper()} | 位数={profile.arch} | "
+        f"BepInEx={'已存在' if profile.has_bepinex else '未安装'} | "
+        f"XUnity={'已存在' if profile.has_xunity else '未安装'}"
+    )
+
+    if install_runtime and profile.is_full_game_dir:
+        bep_key = f"bepinex_{profile.backend}_{profile.arch}"
+        xun_key = f"xunity_{profile.backend}"
+
+        if not profile.has_bepinex:
+            bep_zip = ensure_runtime_zip(bep_key, cache_dir=cache_dir, log_cb=log_cb)
+            new_bep = safe_extract_zip_tracked(bep_zip, profile.game_root, overwrite_existing=False)
+            report.created_files.extend(new_bep)
+            report.installed_bepinex = True
+            if profile.backend == "il2cpp":
+                report.notes.append("IL2CPP 游戏首次启动需 10~30 秒生成代理程序集，请耐心等待画面加载")
+        else:
+            report.notes.append("检测到原有 BepInEx，已完整保留未覆盖")
+
+        if not profile.has_xunity:
+            xun_zip = ensure_runtime_zip(xun_key, cache_dir=cache_dir, log_cb=log_cb)
+            new_xun = safe_extract_zip_tracked(xun_zip, profile.game_root, overwrite_existing=False)
+            report.created_files.extend(new_xun)
+            report.installed_xunity = True
+        else:
+            report.notes.append("检测到原有 XUnity.AutoTranslator，已保留插件本体")
+
+    # 字体全部锚定黑体：若 20_env/fonts 存在匹配 Unity 主版本的黑体 TMP SDF 资源包则优先挂载，
+    # 否则默认使用 XUnity v5.6.4 原生支持的 Windows 系统黑体 SimHei（UGUI + TMP 双锚定）
+    tmp_font_value = ANCHOR_FONT_NAME
+    matched_bundle = find_matching_tmp_heiti_bundle(profile.unity_major, fonts_dir=fonts_dir)
+    if matched_bundle and profile.is_full_game_dir:
+        bname = os.path.basename(matched_bundle)
+        dst_bundle = os.path.join(profile.game_root, bname)
+        existed = os.path.exists(dst_bundle)
+        if not existed:
+            shutil.copy2(matched_bundle, dst_bundle)
+            report.created_files.append(bname)
+        tmp_font_value = bname
+        report.tmp_font_bundle_copied = bname
+        emit(f"[Unity字体] 已匹配黑体 TMP 资源包: {bname}（UGUI 同步锚定 {ANCHOR_FONT_NAME}）")
+    else:
+        emit(f"[Unity字体] UGUI 与 TextMeshPro 均已锚定系统黑体 ({ANCHOR_FONT_NAME})")
+    report.tmp_font_value = tmp_font_value
+
+    # 写入或无损合并纯离线 AutoTranslatorConfig.ini（备份已有配置）
+    cfg_dir = os.path.join(profile.game_root, "BepInEx", "config")
+    os.makedirs(cfg_dir, exist_ok=True)
+    cfg_path = os.path.join(cfg_dir, "AutoTranslatorConfig.ini")
+    rel_cfg = os.path.relpath(cfg_path, profile.game_root)
+
+    if os.path.isfile(cfg_path):
+        bak_path = cfg_path + ".zh_bak"
+        if not os.path.isfile(bak_path):
+            shutil.copy2(cfg_path, bak_path)
+            report.backups.append((os.path.relpath(bak_path, profile.game_root), rel_cfg))
+        with open(cfg_path, "r", encoding="utf-8-sig", errors="replace") as rf:
+            old_ini = rf.read()
+        merged = merge_xunity_ini_text(
+            old_ini,
+            {
+                "Service": {"Endpoint": "", "FallbackEndpoint": ""},
+                "General": {"Language": "zh", "FromLanguage": from_lang},
+                "TextFrameworks": {
+                    "EnableUGUI": "True",
+                    "EnableNGUI": "True",
+                    "EnableTextMeshPro": "True",
+                    "EnableTextMesh": "True",
+                    "EnableIMGUI": "True",
+                    "EnableFairyGUI": "True",
+                    "EnableUIElements": "True",
+                },
+                "Behaviour": {
+                    "OverrideFont": ANCHOR_FONT_NAME,
+                    "FallbackFontTextMeshPro": tmp_font_value,
+                    "UseStaticTranslations": "True",
+                    "ForceUIResizing": "True",
+                    "ReloadTranslationsOnFileChange": "True",
+                },
+            },
+        )
+        with open(cfg_path, "w", encoding="utf-8") as wf:
+            wf.write(merged)
+    else:
+        with open(cfg_path, "w", encoding="utf-8") as wf:
+            wf.write(
+                build_offline_xunity_ini(
+                    from_lang=from_lang,
+                    override_font=ANCHOR_FONT_NAME,
+                    tmp_fallback_font=tmp_font_value,
+                )
+            )
+        report.created_files.append(rel_cfg)
+
+    return report

@@ -15,16 +15,16 @@ import os
 import re
 import shutil
 import sys
-from typing import Any, Dict, List, Tuple
+from typing import Any, Callable, Dict, List, Optional, Tuple
 
 from .config import OUTPUT_DIR, ROOT
 
 CUSTOM_FONT_DIR = os.path.join(ROOT, "20_env", "fonts")
 SYSTEM_FONT_CANDIDATES = [
-    r"C:\Windows\Fonts\Deng.ttf",       # 等线（单字面 .ttf，Ren'Py 6/7/8 全版本兼容性最佳）
-    r"C:\Windows\Fonts\simhei.ttf",     # 黑体（单字面 .ttf）
-    r"C:\Windows\Fonts\msyh.ttc",       # 微软雅黑
-    r"C:\Windows\Fonts\simsun.ttc",     # 宋体
+    r"C:\Windows\Fonts\simhei.ttf",     # 黑体（全分辨率通用锚定，单字面 .ttf，Ren'Py 6/7/8 兼容性极佳）
+    r"C:\Windows\Fonts\Deng.ttf",       # 等线（备用无衬线黑体）
+    r"C:\Windows\Fonts\msyh.ttc",       # 微软雅黑（备用无衬线黑体）
+    r"C:\Windows\Fonts\simsun.ttc",     # 宋体（最终兜底）
 ]
 
 PATCH_TAG_START = "<!-- ZH_PATCH_START -->"
@@ -712,8 +712,8 @@ NWJS_PATCH_JS = r'''/* 自动生成：NW.js 通用中文补丁（支持 RPG Make
       wrapProto(Window_Base.prototype, "standardFontFace", function (orig) {
         return function () {
           var f = orig.call(this) || "GameFont";
-          if (f.indexOf("Microsoft YaHei") < 0) {
-            return f + ', "Microsoft YaHei", "DengXian", "SimHei", sans-serif';
+          if (f.indexOf("SimHei") < 0) {
+            return '"SimHei", "Heiti SC", "Microsoft YaHei", ' + f + ", sans-serif";
           }
           return f;
         };
@@ -773,8 +773,8 @@ NWJS_PATCH_JS = r'''/* 自动生成：NW.js 通用中文补丁（支持 RPG Make
       wrapProto(Game_System.prototype, "mainFontFace", function (orig) {
         return function () {
           var f = orig.call(this) || "rmmz-mainfont";
-          if (f.indexOf("Microsoft YaHei") < 0) {
-            return f + ', "Microsoft YaHei", "DengXian", "SimHei", sans-serif';
+          if (f.indexOf("SimHei") < 0) {
+            return '"SimHei", "Heiti SC", "Microsoft YaHei", ' + f + ", sans-serif";
           }
           return f;
         };
@@ -990,7 +990,7 @@ NWJS_PATCH_JS = r'''/* 自动生成：NW.js 通用中文补丁（支持 RPG Make
       if (!document.head || document.getElementById("__zh_patch_font_css")) return;
       var st = document.createElement("style");
       st.id = "__zh_patch_font_css";
-      st.textContent = 'body { font-family: inherit, "Microsoft YaHei", "DengXian", "SimHei", sans-serif; }';
+      st.textContent = 'body { font-family: "SimHei", "Heiti SC", "Microsoft YaHei", inherit, sans-serif; }';
       document.head.appendChild(st);
     } catch (e) {}
   }
@@ -1088,7 +1088,7 @@ module ZhPatchRGSS
 end
 
 if defined?(Font)
-  Font.default_name = ['Microsoft YaHei', 'SimHei', Font.default_name].flatten.compact.uniq
+  Font.default_name = ['SimHei', 'Microsoft YaHei', Font.default_name].flatten.compact.uniq
 end
 
 if defined?(Game_Message) && Game_Message.method_defined?(:add)
@@ -1704,6 +1704,10 @@ def install_patch_to_game(
     json_path: str,
     game_dir: str,
     forced_engine: str = "auto",
+    install_unity_runtime: Optional[bool] = None,
+    log_cb: Optional[Callable[[str], None]] = None,
+    unity_cache_dir: Optional[str] = None,
+    unity_fonts_dir: Optional[str] = None,
 ) -> Tuple[str, str]:
     """直接将翻译 JSON 无损安装进指定游戏目录，并生成一键卸载脚本。"""
     with open(json_path, "r", encoding="utf-8") as f:
@@ -1757,22 +1761,90 @@ def install_patch_to_game(
         return ("renpy", f"已安装 Ren'Py 补丁到 {target}（{len(changed):,} 条译文），卸载脚本: {uninst}")
 
     if engine == "unity":
+        from .unity_runtime import install_unity_runtime_and_config, inspect_unity_game
+
+        profile = inspect_unity_game(game_root)
+        # 默认对完整 Unity 游戏目录自动部署 BepInEx + XUnity + 黑体离线配置；
+        # 仅当目标只是纯 BepInEx 词典目录或显式传入 install_unity_runtime=False 时只写词典
+        want_runtime = profile.is_full_game_dir if install_unity_runtime is None else bool(install_unity_runtime)
+
+        created_files: List[str] = []
+        backups_u: List[Tuple[str, str]] = []
+        runtime_notes: List[str] = []
+        rt_desc = ""
+
+        if want_runtime or profile.is_full_game_dir:
+            rt_report = install_unity_runtime_and_config(
+                game_root,
+                source_keys=changed.keys(),
+                install_runtime=want_runtime,
+                cache_dir=unity_cache_dir,
+                fonts_dir=unity_fonts_dir,
+                log_cb=log_cb,
+            )
+            created_files.extend(rt_report.created_files)
+            backups_u.extend(rt_report.backups)
+            runtime_notes.extend(rt_report.notes)
+            parts_desc = []
+            if rt_report.installed_bepinex:
+                parts_desc.append(f"已安装 BepInEx({rt_report.profile.backend.upper()}/{rt_report.profile.arch})")
+            if rt_report.installed_xunity:
+                parts_desc.append("已安装 XUnity.AutoTranslator 5.6.4")
+            parts_desc.append(f"字体锚定={rt_report.tmp_font_value}")
+            rt_desc = "；" + "，".join(parts_desc)
+
         txt_dir = os.path.join(game_root, "BepInEx", "Translation", "zh", "Text")
         os.makedirs(txt_dir, exist_ok=True)
         dict_path = os.path.join(txt_dir, "_LocalGameTranslator.txt")
+        rel_dict = os.path.relpath(dict_path, game_root)
+        if not os.path.exists(dict_path) and rel_dict not in created_files:
+            created_files.append(rel_dict)
         with open(dict_path, "w", encoding="utf-8") as f:
             f.write(format_xunity_dict(changed))
+
+        # 合并已有 manifest（防止重复安装/热更新覆盖掉首次安装记录的 created_files）
+        manifest_path = os.path.join(game_root, "zh_patch_manifest.json")
+        if os.path.isfile(manifest_path):
+            try:
+                with open(manifest_path, "r", encoding="utf-8") as mf:
+                    old_mf = json.load(mf)
+                old_created = list(old_mf.get("created_files") or [])
+                for cf in created_files:
+                    if cf not in old_created:
+                        old_created.append(cf)
+                created_files = old_created
+                old_baks = [tuple(x) for x in (old_mf.get("backups") or []) if isinstance(x, (list, tuple)) and len(x) == 2]
+                for bp in backups_u:
+                    if bp not in old_baks:
+                        old_baks.append(bp)
+                backups_u = old_baks  # type: ignore[assignment]
+            except Exception:
+                pass
+
+        with open(manifest_path, "w", encoding="utf-8") as mf:
+            json.dump(
+                {
+                    "engine": "unity",
+                    "created_files": created_files,
+                    "backups": backups_u,
+                },
+                mf,
+                ensure_ascii=False,
+                indent=2,
+            )
+
         uninst = os.path.join(game_root, "uninstall_zh_patch.bat")
         _write_uninstall_bat(
             uninst,
-            rel_deletes=[os.path.relpath(dict_path, game_root)],
-            rel_restore_pair=None,
-            done_msg="Unity XUnity Chinese dictionary removed.",
+            rel_deletes=[rel_dict, "zh_patch_manifest.json"],
+            rel_restore_pair=backups_u[0] if backups_u else None,
+            done_msg="Unity XUnity Chinese dictionary removed (for full runtime removal, use Uninstall Patch in GameTranslator).",
         )
-        hint = ""
-        if not os.path.isdir(os.path.join(game_root, "BepInEx", "plugins")):
-            hint = "（提示：若游戏尚未安装 BepInEx + XUnity.AutoTranslator，请先安装插件并设 Language=zh）"
-        return ("unity", f"已导出 Unity/XUnity 词典到 {dict_path}（{len(changed):,} 条译文）{hint}，卸载脚本: {uninst}")
+        note_str = f"（{'；'.join(runtime_notes)}）" if runtime_notes else ""
+        return (
+            "unity",
+            f"已安装 Unity 中文补丁到 {game_root}（词典 {len(changed):,} 条{rt_desc}）{note_str}，支持在主界面一键无损卸载。",
+        )
 
     if engine == "kirikiri":
         ks_dir = target
@@ -1924,13 +1996,51 @@ def uninstall_patch_from_game(game_dir: str) -> Tuple[str, str]:
         return ("renpy", f"已安全移除 Ren'Py 中文补丁（清理 {len(removed)} 个文件: {', '.join(removed)}）。")
 
     if engine == "unity":
+        restored = 0
+        manifest_path = _safe_join_within(game_root, "zh_patch_manifest.json")
+        created_dirs_to_prune: List[str] = []
+        if manifest_path and os.path.isfile(manifest_path):
+            try:
+                with open(manifest_path, "r", encoding="utf-8") as mf:
+                    mf_obj = json.load(mf)
+                for pair in mf_obj.get("backups") or []:
+                    if isinstance(pair, (list, tuple)) and len(pair) == 2:
+                        bak_abs = _safe_join_within(game_root, str(pair[0]))
+                        dst_abs = _safe_join_within(game_root, str(pair[1]))
+                        if bak_abs and dst_abs and os.path.isfile(bak_abs):
+                            os.replace(bak_abs, dst_abs)
+                            restored += 1
+                for rel in mf_obj.get("created_files") or []:
+                    full = _safe_join_within(game_root, str(rel))
+                    if full and os.path.isfile(full):
+                        created_dirs_to_prune.append(os.path.dirname(full))
+                        _safe_rm(full)
+            except Exception:
+                pass
+            _safe_rm(manifest_path)
+
         for rel in (os.path.join("BepInEx", "Translation", "zh", "Text", "_LocalGameTranslator.txt"), "uninstall_zh_patch.bat"):
             full = _safe_join_within(game_root, rel)
             if full:
+                created_dirs_to_prune.append(os.path.dirname(full))
                 _safe_rm(full)
-        if not removed:
-            return ("unity", f"未在 {game_root} 中检测到已安装的 Unity/XUnity 中文词典。")
-        return ("unity", f"已安全移除 Unity/XUnity 中文词典（清理 {len(removed)} 个文件）。")
+
+        # 按深度由浅到深反向清理仅由本工具新建后已变空的子目录（绝不删非空用户 Mod 目录）
+        game_real = os.path.realpath(game_root)
+        seen_dirs = sorted(set(created_dirs_to_prune), key=lambda d: len(d), reverse=True)
+        for d in seen_dirs:
+            cur = os.path.realpath(d)
+            while cur != game_real and os.path.commonpath([game_real, cur]) == game_real:
+                try:
+                    os.rmdir(cur)
+                except OSError:
+                    break
+                cur = os.path.dirname(cur)
+
+        if not removed and restored == 0:
+            return ("unity", f"未在 {game_root} 中检测到已安装的 Unity/XUnity 中文补丁。")
+        extra = f"，还原 {restored} 个原配置文件" if restored else ""
+        return ("unity", f"已按清单安全移除 Unity 中文补丁（清理 {len(removed)} 个新增文件{extra}，未改动原有 Mod）。")
 
     if engine == "rpgm_ruby":
         for rel in ("zh_patch.json", "zh_patch_rgss.rb", "uninstall_zh_patch.bat"):

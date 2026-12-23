@@ -12,12 +12,13 @@ KANA_RE = re.compile(r"[\u3040-\u30ff]")
 THINK_TAG_RE = re.compile(r"<think>.*?</think>", re.S)
 
 # 游戏引擎常见占位符与格式标签（RPG Maker / Ren'Py / printf / Python format / HTML-like）
+# 注意：排除 "100%% right" / "50% faster" 中的字面百分号与空格，避免误判为 printf 占位符
 PLACEHOLDER_RE = re.compile(
     r"(?:"
     r"\\[A-Za-z]+(?:\[\d+\])?"
-    r"|%\([A-Za-z0-9_]+\)[#0\- +.\d]*[A-Za-z]"
-    r"|%\d+\$[sdfr]"
-    r"|%[#0\- +.\d]*[sdfr]"
+    r"|(?<!%)%\([A-Za-z0-9_]+\)[#0\-+.\d]*[A-Za-z]"
+    r"|(?<!%)%\d+\$[sdfr]"
+    r"|(?<!%)%(?!%)[#0\-+.\d]*[sdfr](?![A-Za-z])"
     r"|\{[^{}\n]{0,32}\}"
     r"|\[[A-Za-z_][A-Za-z0-9_.]*\]"
     r"|<[^<>\n]{1,40}>"

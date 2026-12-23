@@ -59,37 +59,60 @@ class TestExtractor(unittest.TestCase):
         os.makedirs(os.path.join(rp, "game", "tl", "spanish"))
 
         with open(os.path.join(rp, "game", "script.rpy"), "w", encoding="utf-8") as f:
-            f.write('define e = Character("Eileen")\nlabel start:\n    e "Hello loose rpy!"\n    menu:\n        "Go left":\n            pass\n')
+            f.write(
+                'define e = Character("Eileen")\n'
+                'label start:\n'
+                '    e "Hello loose rpy!"\n'
+                '    e happy "Line ending with transition!" with dissolve\n'
+                '    e @ blush -smile "Temporary attributes line!" nointeract\n'
+                '    menu:\n'
+                '        "Go left":\n'
+                '            pass\n'
+            )
         with open(os.path.join(rp, "game", "tl", "spanish", "script.rpy"), "w", encoding="utf-8") as f:
             f.write('translate spanish strings:\n    old "Go left"\n    new "Ir a la izquierda"\n')
 
-        # Build authentic RPC2 .rpyc inside RPA-3.0 archive
+        # Build authentic Ren'Py 8 RPC2 .rpyc (including RevertableDict & defaultdict(list)) inside RPA-3.0 archive
+        import collections
         renpy_mod = types.ModuleType("renpy")
         ast_mod = types.ModuleType("renpy.ast")
+        rev_mod = types.ModuleType("renpy.revertable")
+
+        class RevertableDict(dict):
+            pass
 
         class Say:
-            def __init__(self, who, what):
+            def __init__(self, who, what, extra=None):
                 self.who = who
                 self.what = what
+                self.extra = extra
 
         class Menu:
             def __init__(self, items):
                 self.items = items
 
+        RevertableDict.__module__ = "renpy.revertable"
+        RevertableDict.__qualname__ = "RevertableDict"
         Say.__module__ = "renpy.ast"
         Say.__qualname__ = "Say"
         Menu.__module__ = "renpy.ast"
         Menu.__qualname__ = "Menu"
         ast_mod.Say = Say
         ast_mod.Menu = Menu
+        rev_mod.RevertableDict = RevertableDict
         sys.modules["renpy"] = renpy_mod
         sys.modules["renpy.ast"] = ast_mod
+        sys.modules["renpy.revertable"] = rev_mod
         try:
+            rd = RevertableDict({"flag": True})
+            dd = collections.defaultdict(list)
+            dd["k"].append(1)
             raw_pkl = zlib.compress(pickle.dumps([
-                Say("e", "Hello from compiled rpyc!"),
+                Say("e", "Hello from compiled rpyc!", extra=(rd, dd)),
                 Menu([("Open door", "True", [])]),
             ], protocol=2))
         finally:
+            del sys.modules["renpy.revertable"]
             del sys.modules["renpy.ast"]
             del sys.modules["renpy"]
 
@@ -109,7 +132,15 @@ class TestExtractor(unittest.TestCase):
         with open(res.out_json_path, encoding="utf-8") as f:
             data = json.load(f)
         self.assertEqual(res.engine, "renpy")
-        for s in ("Eileen", "Hello loose rpy!", "Go left", "Hello from compiled rpyc!", "Open door"):
+        for s in (
+            "Eileen",
+            "Hello loose rpy!",
+            "Line ending with transition!",
+            "Temporary attributes line!",
+            "Go left",
+            "Hello from compiled rpyc!",
+            "Open door",
+        ):
             self.assertIn(s, data)
         self.assertNotIn("Ir a la izquierda", data)
 

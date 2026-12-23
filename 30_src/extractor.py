@@ -302,10 +302,49 @@ def _safe_codecs_encode(obj: Any, enc: str = "latin1") -> bytes:
     return b""
 
 
+class _StubDict(dict):
+    """安全空壳字典：承接 Ren'Py 8 RevertableDict 等 dict 子类。"""
+
+    def __setstate__(self, state):
+        if isinstance(state, dict):
+            self.update(state)
+
+
+class _StubList(list):
+    """安全空壳列表：承接 Ren'Py 8 RevertableList 等 list 子类。"""
+
+    def __setstate__(self, state):
+        pass
+
+
+class _StubSet(set):
+    """安全空壳集合：承接 Ren'Py 8 RevertableSet 等 set 子类。"""
+
+    def __setstate__(self, state):
+        pass
+
+
+class _StubStr(str):
+    """安全空壳字符串：承接 Ren'Py PyExpr 等 str 子类。"""
+
+    def __new__(cls, s: Any = "", *args, **kwargs):
+        return super().__new__(cls, s if isinstance(s, str) else "")
+
+    def __setstate__(self, state):
+        pass
+
+
 class _SafeRenpyUnpickler(pickle.Unpickler):
-    """严格白名单 Unpickler：绝不执行任意 Python 代码，仅安全还原数据结构与 AST 属性。"""
+    """严格白名单 Unpickler：绝不执行任意 Python 代码，仅安全还原数据结构与 AST 属性（兼容 Ren'Py 6/7/8）。"""
 
     SAFE_BUILTINS = {
+        "list": list,
+        "dict": dict,
+        "tuple": tuple,
+        "str": str,
+        "int": int,
+        "float": float,
+        "bool": bool,
         "set": set,
         "frozenset": frozenset,
         "slice": slice,
@@ -320,6 +359,17 @@ class _SafeRenpyUnpickler(pickle.Unpickler):
             return self.SAFE_BUILTINS[name]
         if module == "collections" and name == "OrderedDict":
             return collections.OrderedDict
+        if module == "collections" and name == "defaultdict":
+            return collections.defaultdict
+        if module == "renpy.revertable":
+            if name == "RevertableDict":
+                return _StubDict
+            if name == "RevertableList":
+                return _StubList
+            if name == "RevertableSet":
+                return _StubSet
+        if name == "PyExpr":
+            return _StubStr
         if module == "_codecs" and name == "encode":
             return _safe_codecs_encode
         return _get_stub_class(module, name)
@@ -527,7 +577,9 @@ def _extract_rpyc_ast(blob: bytes, col: _OrderedTextCollector):
 
 
 _RPY_SAY_RE = re.compile(
-    r'^\s*(?:(?:[A-Za-z_]\w*(?:\s+[A-Za-z0-9_]+){0,3}|"(?:\\.|[^"\\])*")\s+)?(?P<q>")(?P<body>(?:\\.|[^"\\])+)"(?:\s+#.*)?$'
+    r'^\s*(?:(?:[A-Za-z_]\w*(?:\s+[A-Za-z0-9_@\-]+){0,8}|"(?:\\.|[^"\\])*")\s+)?'
+    r'(?P<q>")(?P<body>(?:\\.|[^"\\])+)"'
+    r'(?:\s+(?:with\s+[A-Za-z_][\w.()]*|nointeract|id\s+[A-Za-z_]\w*|\([^)]*\)))*(?:\s+#.*)?$'
 )
 _RPY_MENU_CHOICE_RE = re.compile(r'^\s*"(?P<body>(?:\\.|[^"\\])+)"\s*(?:if\s+[^:]+)?:\s*(?:#.*)?$')
 _RPY_UI_TEXT_RE = re.compile(r'^\s*(?:text|textbutton|label|tooltip)\s+"(?P<body>(?:\\.|[^"\\])+)"')

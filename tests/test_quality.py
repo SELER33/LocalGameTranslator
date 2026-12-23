@@ -21,6 +21,12 @@ class TestQualityAndGlossary(unittest.TestCase):
         self.assertFalse(ok_miss)
         self.assertTrue(reason.startswith("missing_placeholder"))
 
+        # Literal percent signs ("100%% right" / "50% faster") must NOT trigger false printf placeholder errors
+        ok_pct1, _ = qual.validate_translation("You're 100%% right about this.", "你在这件事上百分之百正确。", "en")
+        self.assertTrue(ok_pct1)
+        ok_pct2, _ = qual.validate_translation("It runs 50% faster now.", "现在运行速度快了 50%。", "en")
+        self.assertTrue(ok_pct2)
+
         ok_ref, reason = qual.validate_translation("Some adult line", "抱歉，我无法翻译此类内容。", "en")
         self.assertFalse(ok_ref)
         self.assertEqual(reason, "refusal")

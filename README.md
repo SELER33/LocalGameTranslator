@@ -81,7 +81,7 @@
 ## 支持的作品格式与兼容范围
 
 - **开箱即用一条龙（提取 + 本地翻译 + 无损补丁）**：Ren'Py、RPG Maker MV / MZ、TyranoBuilder、Twine / SugarCube、Kirikiri / KAG（未加密剧本）、Wolf RPG（已解包数据）。
-- **提取与专用格式导出**：RPG Maker XP / VX / VX Ace（无损读取并导出外挂脚本与词典）、Unity（支持导出标准 `BepInEx + XUnity.AutoTranslator` 词典格式）。
+- **提取与专用格式导出**：RPG Maker XP / VX / VX Ace（无损读取并导出外挂脚本与词典）、Unity（纯 Python 原生二进制解析 `.bundle` / `data.unity3d` / `.assets` / `TextAsset` / `MonoBehaviour` / Mono `Assembly-CSharp.dll` / IL2CPP `global-metadata.dat`，兼容 Unity 6，严格过滤系统配置噪音；安装补丁时导出标准 `BepInEx + XUnity.AutoTranslator` 词典格式）。
 - **通用文件兼容**：所有其他引擎或加密封包，只要通过 MTool 等工具导出为标准 `{原文: 原文}` JSON，均可导入本工具高速离线翻译。
 
 ---
@@ -112,7 +112,7 @@ python -m unittest discover -s tests -v
 
 :: 从源码重现单文件 EXE（Nuitka 原生编译，无 UPX）
 pip install nuitka zstandard ordered-set
-python build_exe.py --version 1.3.0.0
+python build_exe.py --version 1.4.0.0
 ```
 
 ## 开源协议

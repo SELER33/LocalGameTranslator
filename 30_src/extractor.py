@@ -1458,17 +1458,8 @@ def extract_wolf(
 
 
 # ============================================================================
-# 8. Unity（BepInEx + XUnity.AutoTranslator 词典与 StreamingAssets 明文表）
+# 8. Unity（纯 Python 原生二进制提取：.bundle / data.unity3d / .assets / Mono / IL2CPP / BepInEx）
 # ============================================================================
-def _unescape_xunity(s: str) -> str:
-    return (
-        s.replace("\\n", "\n")
-        .replace("\\r", "\r")
-        .replace("\\=", "=")
-        .replace("\\\\", "\\")
-    )
-
-
 def _find_unity_root(game_dir: str) -> str | None:
     if os.path.isdir(os.path.join(game_dir, "BepInEx")):
         return game_dir
@@ -1478,7 +1469,12 @@ def _find_unity_root(game_dir: str) -> str | None:
         for fn in os.listdir(game_dir):
             if fn.endswith("_Data") and os.path.isdir(os.path.join(game_dir, fn)):
                 sub = os.path.join(game_dir, fn)
-                if os.path.isdir(os.path.join(sub, "Managed")) or os.path.isfile(os.path.join(sub, "globalgamemanagers")):
+                if (
+                    os.path.isdir(os.path.join(sub, "Managed"))
+                    or os.path.isdir(os.path.join(sub, "il2cpp_data"))
+                    or os.path.isfile(os.path.join(sub, "globalgamemanagers"))
+                    or os.path.isfile(os.path.join(sub, "data.unity3d"))
+                ):
                     return game_dir
     except OSError:
         pass
@@ -1491,62 +1487,19 @@ def extract_unity(
 ) -> Tuple[Dict[str, str], int, List[str]]:
     if not _find_unity_root(game_dir):
         raise RuntimeError("未识别为 Unity 游戏目录（缺少 *_Data/ 或 BepInEx/）")
+
+    from .unity_extractor import extract_unity_native
+
     col = _OrderedTextCollector()
-    warnings: List[str] = []
-    scanned = 0
-
-    # 1) 扫描 BepInEx/Translation/*/Text/*.txt（XUnity.AutoTranslator 标准格式 key=value）
-    tr_root = os.path.join(game_dir, "BepInEx", "Translation")
-    if os.path.isdir(tr_root):
-        for root, _, files in os.walk(tr_root):
-            for fn in sorted(files):
-                if not fn.lower().endswith(".txt"):
-                    continue
-                scanned += 1
-                full = os.path.join(root, fn)
-                try:
-                    with open(full, "r", encoding="utf-8-sig", errors="replace") as f:
-                        for raw_line in f:
-                            line = raw_line.rstrip("\r\n")
-                            if not line or line.startswith("//") or line.startswith("#"):
-                                continue
-                            # 按未转义的 '=' 切分
-                            parts = re.split(r"(?<!\\)=", line, maxsplit=1)
-                            orig = _unescape_xunity(parts[0])
-                            if orig.strip():
-                                col.add(orig)
-                except Exception as e:
-                    warnings.append(f"读取 {fn} 失败: {e}")
-
-    # 2) 扫描 *_Data/StreamingAssets 下的明文 JSON 文本表
-    for fn in sorted(os.listdir(game_dir)):
-        if not fn.endswith("_Data"):
-            continue
-        sa = os.path.join(game_dir, fn, "StreamingAssets")
-        if not os.path.isdir(sa):
-            continue
-        for root, _, files in os.walk(sa):
-            for sfn in sorted(files):
-                if not sfn.lower().endswith(".json"):
-                    continue
-                full = os.path.join(root, sfn)
-                if os.path.getsize(full) > 10 * 1024 * 1024:
-                    continue
-                scanned += 1
-                try:
-                    with open(full, "r", encoding="utf-8-sig") as f:
-                        obj = json.load(f)
-                    _walk_rpgm_terms(obj, col)
-                except Exception as e:
-                    warnings.append(f"读取 {sfn} 失败: {e}")
+    scanned, warnings = extract_unity_native(game_dir, col.add, log_cb=log_cb)
 
     if not col.items:
         warnings.append(
-            "Unity 游戏文本若打包在 .assets/IL2CPP 中，可先安装 BepInEx + XUnity.AutoTranslator 生成文本词典，或导入 MTool JSON 翻译后一键导出 XUnity 词典。"
+            "未能从 Unity 二进制资产中提取到可读文本（可能采用了自定义加密壳），可先安装 BepInEx + XUnity.AutoTranslator 或导入 MTool 导出的 JSON。"
         )
 
     if log_cb:
-        log_cb(f"[提取:Unity] 扫描 {scanned} 个文本/词典文件，共提取 {len(col.items):,} 条原文。")
+        log_cb(f"[提取:Unity] 扫描 {scanned} 个资产/归档/代码文件，共提取 {len(col.items):,} 条纯净原文。")
     return col.items, scanned, warnings
 
 

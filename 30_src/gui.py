@@ -162,7 +162,7 @@ ENGINE_GUIDE_TEXT = """【支持的游戏引擎类型与补丁工作原理】
 • Kirikiri / KAG（.ks）：自动识别 UTF-16LE / Shift-JIS / UTF-8 剧本提取，回写保留所有 [l]/[p]/[r]/[ruby] 标签并按清单备份 .zh_bak，支持纯 Python 一键还原。
 • RPG Maker XP / VX / VX Ace（.rxdata / .rvdata / .rvdata2）：纯 Python 安全无执行 Ruby Marshal 4.8 解析提取（跳过 @note 与脚本），导出 zh_patch.json + zh_patch_rgss.rb 无损挂钩脚本（不破坏原版二进制数据）。
 • Wolf RPG Editor：支持已解包 JSON / WolfTrans dump / .dat & .mps 安全扫描提取，支持 JSON 表无损备份回写与 zh_patch.json 导出。
-• Unity（BepInEx + XUnity.AutoTranslator）：支持提取 BepInEx\\Translation 词典与 StreamingAssets 明文表，安装补丁时直接导出标准 XUnity 词典到 BepInEx\\Translation\\zh\\Text\\_LocalGameTranslator.txt（完整转义 = 与换行）。
+• Unity（纯 Python 原生二进制提取 + BepInEx/XUnity 词典）：支持直接只读解包 UnityFS（Addressables `.bundle` / `data.unity3d`，含纯 Python LZ4/LZMA，自动跳过音视频贴图块）与 SerializedFile（`resources.assets` / `sharedassets*.assets` / `level*`，兼容 Unity 6 v22+）中的 TextAsset、TMP_Text 与 MonoBehaviour 文本，并自动扫描 Mono `Assembly-CSharp.dll` 与 IL2CPP `global-metadata.dat` 兜底，严格过滤系统配置与引擎噪音；安装补丁时直接导出标准 XUnity 词典到 `BepInEx\Translation\zh\Text\_LocalGameTranslator.txt`（完整转义 `=` 与换行）。
 """
 
 

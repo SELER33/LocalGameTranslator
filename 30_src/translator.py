@@ -40,6 +40,15 @@ from .server import LlamaServer, query_gpu_vram_mb
 BATCH_LINE_RE = re.compile(r"^\[(\d+)\]\s*(.*)$")
 
 
+def _safe_print(msg: str):
+    try:
+        print(msg, flush=True)
+    except UnicodeEncodeError:
+        enc = getattr(sys.stdout, "encoding", None) or "utf-8"
+        safe = msg.encode(enc, errors="replace").decode(enc, errors="replace")
+        print(safe, flush=True)
+
+
 def sha256_file_short(path: str, n_hex: int = 8) -> str:
     h = hashlib.sha256()
     with open(path, "rb") as f:
@@ -655,7 +664,7 @@ async def run_batch_async(
                             if log_cb:
                                 log_cb(line)
                             else:
-                                print(line, flush=True)
+                                _safe_print(line)
                     queue.task_done()
 
             workers = [asyncio.create_task(worker()) for _ in range(concurrency)]
@@ -689,7 +698,7 @@ async def refine_failed_with_external_api(
         if log_cb:
             log_cb(m)
         else:
-            print(m, flush=True)
+            _safe_print(m)
 
     emit(f"[混合精修] 本地质检异常 {len(failed_reviews)} 条，正在调用外部 API ({model_name}) 二段精修...")
     conc = max(1, min(16, int(cfg.external_api_concurrency or 4), len(failed_reviews)))

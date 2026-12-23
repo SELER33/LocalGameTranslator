@@ -68,6 +68,21 @@ class AppConfig:
     micro_batch_size: int = 6
     micro_batch_max_chars: int = 80
 
+    # P1: 上下文增强模式（携带说话人与滑窗上文）
+    context_mode: bool = False
+    context_window_size: int = 2
+
+    # P1: 增量翻译与版本升级迁移（复用旧版 .zh.json 译文记忆库）
+    reuse_memory_path: str = ""
+
+    # P1: 外部 OpenAI 兼容 API 混合模式（local / hybrid / external）
+    api_mode: str = "local"
+    external_api_base_url: str = ""
+    external_api_key: str = ""
+    external_api_model: str = ""
+    external_api_concurrency: int = 4
+    external_api_timeout: float = 60.0
+
     min_max_tokens: int = 96
     cap_max_tokens: int = 768
     glossary_path: str = "glossary.json"

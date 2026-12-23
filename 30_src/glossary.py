@@ -9,6 +9,32 @@ from typing import Dict, List, Tuple
 
 ASCII_WORD_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9 '\-]*[A-Za-z0-9]$|^[A-Za-z0-9]$")
 
+# 常见游戏对白说话人前缀识别（RPG Maker Yanfly/SRD 名字框、剧本【角色】、Name: 对话）
+_SPEAKER_NAMEBOX_RE = re.compile(r"^\s*(?:\\|\x1b)n[clr]?<([^>\n]{1,40})>", re.I)
+_SPEAKER_BRACKET_RE = re.compile(r"^\s*[【\[]([^】\]\n]{1,28})[】\]]\s*(?=\S)")
+_SPEAKER_COLON_RE = re.compile(r"^\s*([A-Z][A-Za-z0-9 .'\-]{1,24})\s*[:：]\s+(?=\S)")
+
+
+def extract_speaker_hint(text: str) -> str | None:
+    """从单条台词中提取说话人提示（若无则返回 None）。"""
+    if not isinstance(text, str) or not text.strip():
+        return None
+    m = _SPEAKER_NAMEBOX_RE.match(text)
+    if m:
+        return m.group(1).strip() or None
+    m = _SPEAKER_BRACKET_RE.match(text)
+    if m:
+        cand = m.group(1).strip()
+        if cand and not cand.isdigit():
+            return cand
+    m = _SPEAKER_COLON_RE.match(text)
+    if m:
+        cand = m.group(1).strip()
+        # 排除明显不是人名的系统标签
+        if cand.lower() not in ("http", "https", "note", "tip", "warning", "error", "info", "mission", "quest", "objective"):
+            return cand
+    return None
+
 LANG_DISPLAY_ZH = {
     "en": "英语",
     "ja": "日语",
@@ -89,14 +115,43 @@ class Glossary:
                         break
         return hits
 
-    def build_prompt(self, text: str, target_lang: str = "zh") -> str:
-        """按 HY-MT1.5 官方模板构造提示词；仅在当前句命中术语时附加参考译法。"""
+    def build_prompt(
+        self,
+        text: str,
+        target_lang: str = "zh",
+        context_lines: List[str] | None = None,
+        speaker: str | None = None,
+    ) -> str:
+        """按 HY-MT1.5 官方模板构造提示词；支持术语表注入及可选的说话人+滑窗上文增强。"""
         tgt_name = TARGET_DISPLAY_ZH.get(target_lang.lower(), "中文")
         hits = self.match_terms(text)
+
+        sections: List[str] = []
+        if context_lines or speaker:
+            ctx_parts: List[str] = []
+            if context_lines:
+                for idx, cl in enumerate(context_lines, 1):
+                    c = cl.replace("\r\n", " ").replace("\n", " ").strip()
+                    if len(c) > 100:
+                        c = c[:100] + "..."
+                    if c:
+                        ctx_parts.append(f"前文{idx}：{c}")
+            if speaker:
+                ctx_parts.append(f"当前说话人：{speaker.strip()}")
+            if ctx_parts:
+                sections.append(
+                    "以下是仅供理解语境与口吻的参考上下文（严禁翻译上下文，只翻译最后的待译文本）：\n"
+                    + "\n".join(ctx_parts)
+                )
+
         if hits:
             ref_lines = "\n".join(f"{s} 翻译成{t}" for s, t in hits)
+            sections.append(f"参考下面的翻译：\n{ref_lines}")
+
+        if sections:
+            prefix = "\n".join(sections) + "\n"
             return (
-                f"参考下面的翻译：\n{ref_lines}\n"
+                f"{prefix}"
                 f"将以下文本翻译为{tgt_name}，注意只需要输出翻译后的结果，不要额外解释：\n{text}"
             )
         return f"将以下文本翻译为{tgt_name}，注意只需要输出翻译后的结果，不要额外解释：\n{text}"

@@ -26,7 +26,8 @@ from .config import (
 )
 from .detector import ScanResult, scan_entries
 from .extractor import extract_from_game_dir
-from .glossary import Glossary, LANG_DISPLAY_ZH, TARGET_DISPLAY_ZH
+from .glossary import Glossary, LANG_DISPLAY_ZH, TARGET_DISPLAY_ZH, extract_speaker_hint
+from .memory import TranslationMemory, load_translation_memory, parse_memory_paths
 from .patcher import build_patches_for_output, install_patch_to_game
 from .quality import (
     PLACEHOLDER_RE,
@@ -110,6 +111,117 @@ def unmask_placeholders(s: str, phs: List[str]) -> Tuple[str, bool]:
     return s, ok
 
 
+def normalize_openai_chat_url(base_url: str) -> str:
+    """将用户输入的 OpenAI 兼容 Base URL 规范化为 /chat/completions 端点。"""
+    u = (base_url or "").strip().rstrip("/")
+    if not u:
+        return ""
+    if u.endswith("/chat/completions"):
+        return u
+    if u.endswith("/v1") or re.search(r"/v\d+(?:alpha|beta)?$", u):
+        return f"{u}/chat/completions"
+    return f"{u}/v1/chat/completions"
+
+
+def resolve_external_api_key(cfg: AppConfig) -> str:
+    key = (cfg.external_api_key or "").strip()
+    if key:
+        return key
+    return os.environ.get("OPENAI_API_KEY", "").strip()
+
+
+def test_external_api_connection(
+    base_url: str,
+    api_key: str,
+    model_name: str,
+    timeout: float = 15.0,
+) -> Tuple[bool, str]:
+    """测试外部 OpenAI 兼容 API 连通性（返回 (成功, 简明提示)，绝不回显密钥）。"""
+    chat_url = normalize_openai_chat_url(base_url)
+    if not chat_url:
+        return False, "请先填写外部 API Base URL（例如 http://127.0.0.1:11434/v1）。"
+    if not (model_name or "").strip():
+        return False, "请先填写外部模型名称（例如 qwen2.5:7b 或 gpt-4o-mini）。"
+    headers = {"Content-Type": "application/json"}
+    k = (api_key or "").strip() or os.environ.get("OPENAI_API_KEY", "").strip()
+    if k:
+        headers["Authorization"] = f"Bearer {k}"
+    payload = {
+        "model": model_name.strip(),
+        "messages": [{"role": "user", "content": "Translate 'Hello' to Simplified Chinese. Output only the translation."}],
+        "temperature": 0.0,
+        "max_tokens": 24,
+        "stream": False,
+    }
+    try:
+        with httpx.Client(timeout=timeout) as client:
+            r = client.post(chat_url, json=payload, headers=headers)
+            r.raise_for_status()
+            data = r.json()
+            content = ((data.get("choices") or [{}])[0].get("message", {}).get("content", "") or "").strip()
+            return True, f"连通成功！模型返回: {content[:40]}"
+    except httpx.HTTPStatusError as e:
+        return False, f"HTTP {e.response.status_code}: {e.response.text[:160]}"
+    except Exception as e:
+        return False, f"连接失败 ({type(e).__name__}): {e}"
+
+
+def load_speaker_metadata(src_json_path: str) -> Dict[str, str]:
+    """读取可选的侧车说话人元数据 <stem>.meta.json（若存在），格式 {原文: 说话人} 或 {原文: {speaker: ...}}。"""
+    if not src_json_path:
+        return {}
+    stem, _ = os.path.splitext(src_json_path)
+    meta_path = stem + ".meta.json"
+    if not os.path.isfile(meta_path):
+        return {}
+    try:
+        with open(meta_path, "r", encoding="utf-8") as f:
+            raw = json.load(f)
+    except Exception:
+        return {}
+    out: Dict[str, str] = {}
+    if isinstance(raw, dict):
+        speakers = raw.get("speakers") if isinstance(raw.get("speakers"), dict) else raw
+        for k, v in speakers.items():
+            if not isinstance(k, str):
+                continue
+            if isinstance(v, str) and v.strip():
+                out[k] = v.strip()
+            elif isinstance(v, dict) and isinstance(v.get("speaker"), str) and v["speaker"].strip():
+                out[k] = v["speaker"].strip()
+    return out
+
+
+def build_context_map(
+    keys: List[str],
+    to_translate_indices: List[int],
+    speaker_meta: Dict[str, str] | None = None,
+    window_size: int = 2,
+) -> Dict[str, Tuple[List[str], str | None]]:
+    """按原文顺序为待译条目构造滑窗前文与说话人提示：{text_hash: ([prev1, prev2], speaker)}。"""
+    w = max(0, min(5, int(window_size)))
+    s_meta = speaker_meta or {}
+    ctx_map: Dict[str, Tuple[List[str], str | None]] = {}
+    recent: List[str] = []
+    last_speaker: str | None = None
+
+    for idx in to_translate_indices:
+        src = keys[idx]
+        spk = s_meta.get(src) or extract_speaker_hint(src)
+        if spk:
+            last_speaker = spk
+        h = text_hash(src)
+        if h not in ctx_map:
+            prev_lines = list(recent[-w:]) if w > 0 else []
+            ctx_map[h] = (prev_lines, spk or last_speaker)
+        clean_src = src.strip()
+        if clean_src:
+            recent.append(clean_src)
+            if len(recent) > max(w, 2) + 2:
+                recent = recent[-(max(w, 2) + 2) :]
+    return ctx_map
+
+
 async def call_llm(
     client: httpx.AsyncClient,
     url: str,
@@ -117,9 +229,23 @@ async def call_llm(
     max_tokens: int,
     cfg: AppConfig,
     is_retry: bool = False,
+    is_external: bool = False,
+    api_key: str = "",
+    model_name: str = "local",
 ) -> Tuple[str, int]:
-    """主通道使用纯贪婪解码（最快最稳）；重试通道使用轻度采样脱困避免原地循环。"""
-    if not is_retry:
+    """主通道使用纯贪婪解码（最快最稳）；重试通道使用轻度采样脱困避免原地循环。支持本地 llama-server 与外部 OpenAI 兼容 API。"""
+    headers: Dict[str, str] = {}
+    if is_external:
+        if api_key:
+            headers["Authorization"] = f"Bearer {api_key}"
+        payload = {
+            "model": model_name or "gpt-4o-mini",
+            "messages": [{"role": "user", "content": prompt}],
+            "temperature": cfg.retry_temperature if is_retry else cfg.temperature,
+            "max_tokens": max_tokens,
+            "stream": False,
+        }
+    elif not is_retry:
         payload = {
             "model": "local",
             "messages": [{"role": "user", "content": prompt}],
@@ -141,7 +267,7 @@ async def call_llm(
             "max_tokens": max_tokens,
             "stream": False,
         }
-    resp = await client.post(url, json=payload)
+    resp = await client.post(url, json=payload, headers=headers or None)
     resp.raise_for_status()
     data = resp.json()
     content = (data.get("choices") or [{}])[0].get("message", {}).get("content", "")
@@ -157,15 +283,28 @@ async def translate_one(
     primary_lang: str,
     glossary: Glossary,
     cfg: AppConfig,
+    context_lines: List[str] | None = None,
+    speaker: str | None = None,
+    is_external: bool = False,
+    api_key: str = "",
+    model_name: str = "local",
 ) -> Tuple[str, bool, str, int]:
-    """单条翻译 + 针对性脱困重试。"""
+    """单条翻译 + 针对性脱困重试（支持上下文增强与外部 OpenAI 兼容 API）。"""
     total_toks = 0
-    prompt = glossary.build_prompt(src, cfg.target_lang)
+    prompt = glossary.build_prompt(
+        src,
+        cfg.target_lang,
+        context_lines=context_lines,
+        speaker=speaker,
+    )
     max_toks = estimate_max_tokens(src, cfg.min_max_tokens, cfg.cap_max_tokens)
 
     # 第 1 次：纯贪婪解码
     try:
-        raw, toks = await call_llm(client, api_url, prompt, max_toks, cfg, is_retry=False)
+        raw, toks = await call_llm(
+            client, api_url, prompt, max_toks, cfg,
+            is_retry=False, is_external=is_external, api_key=api_key, model_name=model_name,
+        )
         total_toks += toks
         cand = clean_output(raw, src)
         ok, reason = validate_translation(src, cand, primary_lang)
@@ -183,10 +322,13 @@ async def translate_one(
             if not part.strip():
                 out_parts.append(part)
                 continue
-            p_prompt = glossary.build_prompt(part, cfg.target_lang)
+            p_prompt = glossary.build_prompt(part, cfg.target_lang, speaker=speaker)
             p_max = estimate_max_tokens(part, cfg.min_max_tokens, cfg.cap_max_tokens)
             try:
-                p_raw, p_toks = await call_llm(client, api_url, p_prompt, p_max, cfg, is_retry=False)
+                p_raw, p_toks = await call_llm(
+                    client, api_url, p_prompt, p_max, cfg,
+                    is_retry=False, is_external=is_external, api_key=api_key, model_name=model_name,
+                )
                 total_toks += p_toks
                 p_cand = clean_output(p_raw, part)
                 p_ok, _ = validate_translation(part, p_cand, primary_lang)
@@ -206,9 +348,12 @@ async def translate_one(
     # 第 2 次 B：占位符丢失 -> 掩码 [[P0]] 后重译并还原
     if reason.startswith("missing_placeholder"):
         masked, phs = mask_placeholders(src)
-        m_prompt = glossary.build_prompt(masked, cfg.target_lang)
+        m_prompt = glossary.build_prompt(masked, cfg.target_lang, speaker=speaker)
         try:
-            m_raw, m_toks = await call_llm(client, api_url, m_prompt, max_toks, cfg, is_retry=True)
+            m_raw, m_toks = await call_llm(
+                client, api_url, m_prompt, max_toks, cfg,
+                is_retry=True, is_external=is_external, api_key=api_key, model_name=model_name,
+            )
             total_toks += m_toks
             m_cand = clean_output(m_raw, masked)
             restored, u_ok = unmask_placeholders(m_cand, phs)
@@ -219,11 +364,14 @@ async def translate_one(
         except Exception:
             pass
 
-    # 第 2 次 C：轻度采样 + 高重复惩罚脱困重试（摆脱贪婪循环）
+    # 第 2 次 C：轻度采样 + 高重复惩罚脱困重试（摆脱贪婪循环，去掉上下文防止干扰）
     tgt_name = TARGET_DISPLAY_ZH.get(cfg.target_lang.lower(), "简体中文")
     plain_prompt = f"将以下文本翻译为{tgt_name}，注意只需要输出翻译后的结果，不要额外解释：\n{src}"
     try:
-        r_raw, r_toks = await call_llm(client, api_url, plain_prompt, max_toks, cfg, is_retry=True)
+        r_raw, r_toks = await call_llm(
+            client, api_url, plain_prompt, max_toks, cfg,
+            is_retry=True, is_external=is_external, api_key=api_key, model_name=model_name,
+        )
         total_toks += r_toks
         r_cand = clean_output(r_raw, src)
         r_ok, r_reason = validate_translation(src, r_cand, primary_lang)
@@ -264,6 +412,9 @@ async def translate_micro_batch(
     primary_lang: str,
     glossary: Glossary,
     cfg: AppConfig,
+    is_external: bool = False,
+    api_key: str = "",
+    model_name: str = "local",
 ) -> Tuple[List[Tuple[str, str, str, bool, str]], int, bool]:
     """将 2~6 条无换行短句微打包成 1 次请求，严格逐条校验；错位或单项失败自动单条兜底。
     返回 ([(h, src, zh, ok, reason), ...], total_tokens, batch_aligned)。
@@ -280,7 +431,10 @@ async def translate_micro_batch(
     total_toks = 0
     parsed: List[str] | None = None
     try:
-        raw, toks = await call_llm(client, api_url, prompt, max_toks, cfg, is_retry=False)
+        raw, toks = await call_llm(
+            client, api_url, prompt, max_toks, cfg,
+            is_retry=False, is_external=is_external, api_key=api_key, model_name=model_name,
+        )
         total_toks += toks
         parsed = _parse_numbered_batch(raw, len(batch))
     except Exception:
@@ -296,7 +450,8 @@ async def translate_micro_batch(
                 outputs.append((h, src, cand, True, "ok_batch"))
             else:
                 zh, s_ok, s_reason, s_toks = await translate_one(
-                    client, api_url, src, primary_lang, glossary, cfg
+                    client, api_url, src, primary_lang, glossary, cfg,
+                    is_external=is_external, api_key=api_key, model_name=model_name,
                 )
                 total_toks += s_toks
                 outputs.append((h, src, zh, s_ok, s_reason))
@@ -305,7 +460,8 @@ async def translate_micro_batch(
     # 批次未对齐：安全回退为逐条独立翻译，绝不串行
     for h, src in batch:
         zh, s_ok, s_reason, s_toks = await translate_one(
-            client, api_url, src, primary_lang, glossary, cfg
+            client, api_url, src, primary_lang, glossary, cfg,
+            is_external=is_external, api_key=api_key, model_name=model_name,
         )
         total_toks += s_toks
         outputs.append((h, src, zh, s_ok, s_reason))
@@ -317,9 +473,14 @@ def build_work_units(
     glossary: Glossary,
     cfg: AppConfig,
 ) -> List[List[Tuple[str, str]]]:
-    """把待翻列表拆成“短句微包（相邻短句自然保留对话上下文）”+“长句/多行/命中术语单条”。
-    然后按总字符长度降序（LPT 调度）排列，确保并发槽始终吃满、无尾部拖慢。
+    """把待翻列表拆成“短句微包”+“长句/多行/命中术语单条”。
+    开启 context_mode（说话人与滑窗上下文增强）时，为保证每句携带精确上下文，关闭短句微打包。
     """
+    if cfg.context_mode:
+        units = [[(h, src)] for h, src in todo_items]
+        units.sort(key=lambda u: len(u[0][1]), reverse=True)
+        return units
+
     bsize = max(1, int(cfg.micro_batch_size))
     max_chars = max(0, int(cfg.micro_batch_max_chars))
 
@@ -365,9 +526,13 @@ async def run_batch_async(
     progress_cb: Callable[[int, int, float, float, int, str], None] | None = None,
     log_cb: Callable[[str], None] | None = None,
     cancel_event: threading.Event | None = None,
+    context_map: Dict[str, Tuple[List[str], str | None]] | None = None,
+    is_external: bool = False,
+    api_key: str = "",
+    model_name: str = "local",
 ) -> Tuple[Dict[str, str], List[Tuple[str, str, str]], Dict[str, int]]:
-    """异步高并发调度（支持短句微打包 + 单条并发）。"""
-    api_url = f"{base_url}/v1/chat/completions"
+    """异步高并发调度（支持短句微打包 + 上下文增强 + 外部 OpenAI 兼容 API）。"""
+    api_url = normalize_openai_chat_url(base_url) if is_external else f"{base_url.rstrip('/')}/v1/chat/completions"
     results: Dict[str, str] = {}
     failed_reviews: List[Tuple[str, str, str]] = []
     stats = {
@@ -405,7 +570,8 @@ async def run_batch_async(
         max_connections=concurrency + 8,
         max_keepalive_connections=concurrency + 8,
     )
-    timeout = httpx.Timeout(connect=10.0, read=90.0, write=10.0, pool=15.0)
+    read_to = max(30.0, float(cfg.external_api_timeout)) if is_external else 90.0
+    timeout = httpx.Timeout(connect=10.0, read=read_to, write=10.0, pool=15.0)
 
     try:
         async with httpx.AsyncClient(limits=limits, timeout=timeout) as client:
@@ -421,7 +587,8 @@ async def run_batch_async(
 
                     if len(unit) > 1:
                         outs, toks, aligned = await translate_micro_batch(
-                            client, api_url, unit, primary_lang, glossary, cfg
+                            client, api_url, unit, primary_lang, glossary, cfg,
+                            is_external=is_external, api_key=api_key, model_name=model_name,
                         )
                         stats["batch_total"] += 1
                         if aligned:
@@ -441,8 +608,11 @@ async def run_batch_async(
                                 pending_ckpt.append((h, zh))
                     else:
                         h, src = unit[0]
+                        ctx_lines, spk = (context_map.get(h) if context_map else None) or (None, None)
                         zh, ok, reason, toks = await translate_one(
-                            client, api_url, src, primary_lang, glossary, cfg
+                            client, api_url, src, primary_lang, glossary, cfg,
+                            context_lines=ctx_lines, speaker=spk,
+                            is_external=is_external, api_key=api_key, model_name=model_name,
                         )
                         results[h] = zh
                         stats["done"] += 1
@@ -471,7 +641,7 @@ async def run_batch_async(
                         b_info = (
                             f"微包命中 {stats['batch_aligned']}/{stats['batch_total']} | "
                             if stats["batch_total"]
-                            else ""
+                            else ("上下文增强 | " if cfg.context_mode else "")
                         )
                         line = (
                             f"[{stats['done']}/{total}] {pct:5.1f}% | "
@@ -496,6 +666,79 @@ async def run_batch_async(
             ckpt_fp.close()
 
     return results, failed_reviews, stats
+
+
+async def refine_failed_with_external_api(
+    failed_reviews: List[Tuple[str, str, str]],
+    primary_lang: str,
+    glossary: Glossary,
+    cfg: AppConfig,
+    ckpt_path: str | None = None,
+    context_map: Dict[str, Tuple[List[str], str | None]] | None = None,
+    log_cb: Callable[[str], None] | None = None,
+    cancel_event: threading.Event | None = None,
+) -> Tuple[Dict[str, str], List[Tuple[str, str, str]], int]:
+    """混合模式二段精修：仅将本地质检未通过的异常长句送往外部 OpenAI 兼容 API 重译并复检。"""
+    chat_url = normalize_openai_chat_url(cfg.external_api_base_url)
+    model_name = (cfg.external_api_model or "").strip()
+    api_key = resolve_external_api_key(cfg)
+    if not failed_reviews or not chat_url or not model_name:
+        return {}, failed_reviews, 0
+
+    def emit(m: str):
+        if log_cb:
+            log_cb(m)
+        else:
+            print(m, flush=True)
+
+    emit(f"[混合精修] 本地质检异常 {len(failed_reviews)} 条，正在调用外部 API ({model_name}) 二段精修...")
+    conc = max(1, min(16, int(cfg.external_api_concurrency or 4), len(failed_reviews)))
+    queue: asyncio.Queue[Tuple[str, str, str] | None] = asyncio.Queue()
+    for item in failed_reviews:
+        queue.put_nowait(item)
+    for _ in range(conc):
+        queue.put_nowait(None)
+
+    refined: Dict[str, str] = {}
+    remaining: List[Tuple[str, str, str]] = []
+    ok_cnt = [0]
+
+    timeout = httpx.Timeout(connect=10.0, read=max(30.0, float(cfg.external_api_timeout)), write=10.0, pool=15.0)
+    async with httpx.AsyncClient(timeout=timeout) as client:
+        async def worker():
+            while True:
+                item = await queue.get()
+                if item is None:
+                    queue.task_done()
+                    return
+                src, prev_zh, prev_reason = item
+                if cancel_event and cancel_event.is_set():
+                    remaining.append(item)
+                    queue.task_done()
+                    continue
+                h = text_hash(src)
+                ctx_lines, spk = (context_map.get(h) if context_map else None) or (None, None)
+                zh, ok, new_reason, _ = await translate_one(
+                    client, chat_url, src, primary_lang, glossary, cfg,
+                    context_lines=ctx_lines, speaker=spk,
+                    is_external=True, api_key=api_key, model_name=model_name,
+                )
+                if ok:
+                    refined[h] = zh
+                    ok_cnt[0] += 1
+                else:
+                    remaining.append((src, prev_zh, f"{prev_reason}|ext:{new_reason}"))
+                queue.task_done()
+
+        await asyncio.gather(*(asyncio.create_task(worker()) for _ in range(conc)))
+
+    if ckpt_path and refined:
+        with open(ckpt_path, "a", encoding="utf-8") as fp:
+            for h, v in refined.items():
+                fp.write(json.dumps({"h": h, "v": v}, ensure_ascii=False) + "\n")
+
+    emit(f"[混合精修] 完成：成功修复 {ok_cnt[0]}/{len(failed_reviews)} 条，剩余待复核 {len(remaining)} 条。")
+    return refined, remaining, ok_cnt[0]
 
 
 def print_scan_summary(scan: ScanResult, src_path: str):
@@ -528,7 +771,24 @@ def main():
     ap.add_argument("--fresh", action="store_true", help="忽略已有断点，从头翻译")
     ap.add_argument("--extract-from", default=None, help="直接从游戏根目录提取原文 JSON 再翻译")
     ap.add_argument("--game-dir", default=None, help="翻译完成后直接无损安装补丁到指定游戏目录")
-    ap.add_argument("--patch-engine", choices=("auto", "renpy", "nwjs", "all", "none"), default=None, help="补丁引擎模式（默认跟随 config.json）")
+    ap.add_argument(
+        "--patch-engine",
+        choices=("auto", "renpy", "nwjs", "unity", "kirikiri", "wolf", "rpgm_ruby", "all", "none"),
+        default=None,
+        help="补丁引擎模式（默认跟随 config.json）",
+    )
+    ap.add_argument(
+        "--reuse-from",
+        action="append",
+        default=None,
+        help="增量翻译/版本升级迁移：复用旧版 .zh.json 译文（可多次传入或用 ; 分隔）",
+    )
+    ap.add_argument("--context-mode", action="store_true", help="开启说话人与滑窗上下文增强模式（质量优先）")
+    ap.add_argument("--context-window", type=int, default=None, help="上下文滑窗前文句数（默认 2）")
+    ap.add_argument("--api-mode", choices=("local", "hybrid", "external"), default=None, help="推理模式：local/hybrid/external")
+    ap.add_argument("--api-url", default=None, help="外部 OpenAI 兼容 API Base URL")
+    ap.add_argument("--api-model", default=None, help="外部 OpenAI 兼容模型名")
+    ap.add_argument("--api-key", default=None, help="外部 OpenAI 兼容 API Key（也可使用 OPENAI_API_KEY 环境变量）")
     args = ap.parse_args()
 
     cfg = load_config(args.config)
@@ -538,6 +798,20 @@ def main():
         cfg.source_lang = args.lang
     if args.all_langs:
         cfg.skip_secondary_languages = False
+    if args.context_mode:
+        cfg.context_mode = True
+    if args.context_window is not None:
+        cfg.context_window_size = max(0, min(5, int(args.context_window)))
+    if args.api_mode:
+        cfg.api_mode = args.api_mode
+    if args.api_url:
+        cfg.external_api_base_url = args.api_url
+    if args.api_model:
+        cfg.external_api_model = args.api_model
+    if args.api_key:
+        cfg.external_api_key = args.api_key
+
+    mem_paths = parse_memory_paths(args.reuse_from) if args.reuse_from else parse_memory_paths(cfg.reuse_memory_path)
 
     if args.extract_from:
         ext_res = extract_from_game_dir(args.extract_from, log_cb=lambda m: print(m, flush=True))
@@ -627,6 +901,8 @@ def main():
         os.remove(ckpt_path)
 
     done_map = load_checkpoint(ckpt_path)
+    tm = load_translation_memory(mem_paths)
+    tm_hits = 0
     exact_hits = 0
     todo_items: List[Tuple[str, str]] = []
     seen_hash = set()
@@ -640,15 +916,28 @@ def main():
         h = text_hash(k)
         if h in done_map or h in seen_hash:
             continue
+        if tm.size > 0:
+            tm_val = tm.lookup(k)
+            if tm_val is not None:
+                done_map[h] = tm_val
+                tm_hits += 1
+                seen_hash.add(h)
+                continue
         seen_hash.add(h)
         todo_items.append((h, k))
 
     if args.limit is not None:
         todo_items = todo_items[: args.limit]
 
+    context_map = None
+    if cfg.context_mode:
+        spk_meta = load_speaker_metadata(src_path)
+        context_map = build_context_map(keys, scan.to_translate_indices, spk_meta, cfg.context_window_size)
+
+    model_label = cfg.external_api_model if cfg.api_mode == "external" else os.path.basename(cfg.model_abs_path)
     print(
-        f"[Plan] 模型: {os.path.basename(cfg.model_abs_path)} | "
-        f"已有断点: {len(done_map):,} | 精确术语直出: {exact_hits:,} | 本次待翻: {len(todo_items):,}",
+        f"[Plan] 模式: {cfg.api_mode} | 模型: {model_label} | 上下文增强: {'开' if cfg.context_mode else '关'} | "
+        f"已有断点: {len(done_map) - tm_hits:,} | 旧版复用: {tm_hits:,} | 精确术语: {exact_hits:,} | 本次待翻: {len(todo_items):,}",
         flush=True,
     )
 
@@ -657,19 +946,70 @@ def main():
         "tokens": 0, "batch_total": 0, "batch_aligned": 0,
     }
     failed_reviews: List[Tuple[str, str, str]] = []
+    ext_refined_ok = 0
 
     if todo_items:
-        with LlamaServer(cfg) as srv:
-            eff = srv.effective_parallel()
-            conc = cfg.concurrency if cfg.concurrency > 0 else eff
-            conc = min(conc, eff)
-            vram_after = query_gpu_vram_mb()
-            vram_msg = f", 实时显存={vram_after[1]-vram_after[0]}/{vram_after[1]} MiB" if vram_after else ""
-            print(f"[Server] llama-server 已就绪 (并发槽={eff}, 短句微包={cfg.micro_batch_size}条{vram_msg})", flush=True)
+        if cfg.api_mode == "external":
+            if not cfg.external_api_base_url or not cfg.external_api_model:
+                print("[ERR] external 模式需要配置 external_api_base_url 与 external_api_model。", file=sys.stderr)
+                sys.exit(2)
+            conc = max(1, min(32, int(cfg.external_api_concurrency or 4)))
+            print(f"[ExternalAPI] 使用外部 API ({cfg.external_api_model}, 并发={conc})", flush=True)
             new_res, failed_reviews, run_stats = asyncio.run(
-                run_batch_async(srv.base_url, todo_items, scan.primary_lang, glossary, cfg, ckpt_path, conc)
+                run_batch_async(
+                    cfg.external_api_base_url,
+                    todo_items,
+                    scan.primary_lang,
+                    glossary,
+                    cfg,
+                    ckpt_path,
+                    conc,
+                    context_map=context_map,
+                    is_external=True,
+                    api_key=resolve_external_api_key(cfg),
+                    model_name=cfg.external_api_model,
+                )
             )
             done_map.update(new_res)
+        else:
+            with LlamaServer(cfg) as srv:
+                eff = srv.effective_parallel()
+                conc = cfg.concurrency if cfg.concurrency > 0 else eff
+                conc = min(conc, eff)
+                vram_after = query_gpu_vram_mb()
+                vram_msg = f", 实时显存={vram_after[1]-vram_after[0]}/{vram_after[1]} MiB" if vram_after else ""
+                print(
+                    f"[Server] llama-server 已就绪 (并发槽={eff}, "
+                    f"{'上下文增强模式' if cfg.context_mode else f'短句微包={cfg.micro_batch_size}条'}{vram_msg})",
+                    flush=True,
+                )
+                new_res, failed_reviews, run_stats = asyncio.run(
+                    run_batch_async(
+                        srv.base_url,
+                        todo_items,
+                        scan.primary_lang,
+                        glossary,
+                        cfg,
+                        ckpt_path,
+                        conc,
+                        context_map=context_map,
+                    )
+                )
+                done_map.update(new_res)
+
+            if cfg.api_mode == "hybrid" and failed_reviews and cfg.external_api_base_url and cfg.external_api_model:
+                refined, failed_reviews, ext_refined_ok = asyncio.run(
+                    refine_failed_with_external_api(
+                        failed_reviews,
+                        scan.primary_lang,
+                        glossary,
+                        cfg,
+                        ckpt_path=ckpt_path,
+                        context_map=context_map,
+                    )
+                )
+                done_map.update(refined)
+                run_stats["failed"] = len(failed_reviews)
 
     translate_set = set(scan.to_translate_indices)
     out_data: Dict[str, str] = {}
@@ -715,6 +1055,10 @@ def main():
         "scan_counts": scan.counts,
         "lang_distribution": scan.lang_distribution,
         "exact_glossary_hits": exact_hits,
+        "tm_reused_hits": tm_hits,
+        "context_mode": cfg.context_mode,
+        "api_mode": cfg.api_mode,
+        "external_refined_ok": ext_refined_ok,
         "translated_total": changed,
         "translated_this_run": run_stats["done"],
         "micro_batch_aligned": f"{run_stats['batch_aligned']}/{run_stats['batch_total']}",

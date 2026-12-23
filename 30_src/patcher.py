@@ -15,7 +15,7 @@ import os
 import re
 import shutil
 import sys
-from typing import Dict, List, Tuple
+from typing import Any, Dict, List, Tuple
 
 from .config import OUTPUT_DIR, ROOT
 
@@ -232,6 +232,17 @@ NWJS_PATCH_JS = r'''/* 自动生成：NW.js 通用中文补丁（支持 RPG Make
   }
 
   function loadDictionarySync() {
+    // 优先读取内联词典（用于独立单文件 Twine HTML 在浏览器 file:// 下规避 CORS 限制）
+    if (window.__ZH_PATCH_INLINE_DICT__ && typeof window.__ZH_PATCH_INLINE_DICT__ === "object") {
+      var inlineObj = window.__ZH_PATCH_INLINE_DICT__;
+      for (var ik in inlineObj) {
+        if (Object.prototype.hasOwnProperty.call(inlineObj, ik)) {
+          registerEntry(ik, inlineObj[ik]);
+        }
+      }
+      if (zhCount > 0) return;
+    }
+
     var raw = null;
     try {
       if (typeof require === "function") {
@@ -917,6 +928,63 @@ NWJS_PATCH_JS = r'''/* 自动生成：NW.js 通用中文补丁（支持 RPG Make
     } catch (e) {}
   }
 
+  // ---------------- 模块 C：TyranoBuilder / TyranoScript 专用运行时挂钩 ----------------
+  function ensureTyranoHooks() {
+    try {
+      if (!window.TYRANO || !TYRANO.kag) return;
+      var kag = TYRANO.kag;
+      var tagSets = [];
+      if (kag.ftag && kag.ftag.master_tag) tagSets.push(kag.ftag.master_tag);
+      if (kag.tag) tagSets.push(kag.tag);
+      for (var i = 0; i < tagSets.length; i++) {
+        var tags = tagSets[i];
+        if (!tags) continue;
+        if (tags.text && typeof tags.text.start === "function") {
+          wrapProto(tags.text, "start", function (orig) {
+            return function (pm) {
+              if (pm && typeof pm.val === "string") {
+                pm.val = tr(pm.val);
+              }
+              return orig.call(this, pm);
+            };
+          });
+        }
+        var labelTags = ["glink", "ptext", "button", "chara_ptext"];
+        for (var j = 0; j < labelTags.length; j++) {
+          var tObj = tags[labelTags[j]];
+          if (tObj && typeof tObj.start === "function") {
+            wrapProto(tObj, "start", function (orig) {
+              return function (pm) {
+                if (pm) {
+                  if (typeof pm.text === "string") pm.text = tr(pm.text);
+                  if (typeof pm.name === "string") pm.name = tr(pm.name);
+                }
+                return orig.call(this, pm);
+              };
+            });
+          }
+        }
+      }
+    } catch (e) {}
+  }
+
+  // ---------------- 模块 D：Twine / SugarCube 章节渲染挂钩 ----------------
+  var twineHooked = false;
+  function ensureTwineHooks() {
+    if (twineHooked) return;
+    try {
+      if (typeof window.jQuery === "function") {
+        twineHooked = true;
+        window.jQuery(document).on(":passagedisplay :passagerender", function (ev) {
+          try {
+            if (ev && ev.content) walkDOM(ev.content);
+            else if (document.body) walkDOM(document.body);
+          } catch (e) {}
+        });
+      }
+    } catch (e) {}
+  }
+
   function injectChineseFontFallback() {
     try {
       if (!document.head || document.getElementById("__zh_patch_font_css")) return;
@@ -929,16 +997,20 @@ NWJS_PATCH_JS = r'''/* 自动生成：NW.js 通用中文补丁（支持 RPG Make
 
   function boot() {
     ensureRPGMakerHooks();
+    ensureTyranoHooks();
+    ensureTwineHooks();
     sweepExistingRpgmGlobals();
     injectChineseFontFallback();
     installDOMObserver();
     installCanvasAndPixiHooks();
 
-    // 在异步插件（如 YEP_MessageCore 等）加载完成后自动补挂钩，持续监控前 12 秒
+    // 在异步插件（如 YEP_MessageCore / Tyrano / SugarCube 等）加载完成后自动补挂钩，持续监控前 12 秒
     var tries = 0;
     var timer = setInterval(function () {
       tries++;
       ensureRPGMakerHooks();
+      ensureTyranoHooks();
+      ensureTwineHooks();
       sweepExistingRpgmGlobals();
       installCanvasAndPixiHooks();
       if (tries >= 120) {
@@ -954,9 +1026,100 @@ NWJS_PATCH_JS = r'''/* 自动生成：NW.js 通用中文补丁（支持 RPG Make
   }
   window.addEventListener("load", function () {
     ensureRPGMakerHooks();
+    ensureTyranoHooks();
+    ensureTwineHooks();
     sweepExistingRpgmGlobals();
   });
 })();
+'''
+
+# ============================================================================
+# RPG Maker XP / VX / VX Ace (RGSS1/2/3) 轻量无损 Ruby 运行时挂钩模板
+# ============================================================================
+RGSS_PATCH_RB = r'''# -*- coding: utf-8 -*-
+# 自动生成：RPG Maker XP / VX / VX Ace (RGSS) 无损中文运行时补丁脚本
+# 用法：将本文件与 zh_patch.json 放到游戏目录，并在脚本编辑器 Main 之前新建一页粘贴本脚本（或通过脚本加载器加载）。
+
+module ZhPatchRGSS
+  @dict = nil
+
+  def self.unescape_json_str(s)
+    s.gsub(/\\(?:["\\\/bfnrt]|u[0-9a-fA-F]{4})/) do |m|
+      case m[1]
+      when '"', '\\', '/' then m[1]
+      when 'b' then "\b"
+      when 'f' then "\f"
+      when 'n' then "\n"
+      when 'r' then "\r"
+      when 't' then "\t"
+      when 'u' then [m[2..5].to_i(16)].pack('U')
+      else m
+      end
+    end
+  end
+
+  def self.load_dict
+    return @dict if @dict
+    @dict = {}
+    path = File.exist?('zh_patch.json') ? 'zh_patch.json' : 'Data/zh_patch.json'
+    return @dict unless File.exist?(path)
+    raw = File.open(path, 'rb') { |f| f.read }
+    raw.force_encoding('UTF-8') if raw.respond_to?(:force_encoding)
+    raw.scan(/"((?:\\.|[^"\\])*)"\s*:\s*"((?:\\.|[^"\\])*)"/) do |k, v|
+      kk = unescape_json_str(k)
+      vv = unescape_json_str(v)
+      @dict[kk] = vv if vv && !vv.empty? && vv != kk
+    end
+    @dict
+  rescue Exception
+    @dict ||= {}
+  end
+
+  def self.tr(str)
+    return str unless str.is_a?(String) && !str.empty?
+    d = load_dict
+    return d[str] if d.key?(str)
+    stripped = str.strip
+    if d.key?(stripped)
+      return str.sub(stripped, d[stripped])
+    end
+    str
+  end
+end
+
+if defined?(Font)
+  Font.default_name = ['Microsoft YaHei', 'SimHei', Font.default_name].flatten.compact.uniq
+end
+
+if defined?(Game_Message) && Game_Message.method_defined?(:add)
+  class Game_Message
+    alias zh_patch_orig_add add
+    def add(text)
+      zh_patch_orig_add(ZhPatchRGSS.tr(text))
+    end
+  end
+end
+
+if defined?(Window_Base) && Window_Base.method_defined?(:convert_escape_characters)
+  class Window_Base
+    alias zh_patch_orig_convert_escape_characters convert_escape_characters
+    def convert_escape_characters(text)
+      zh_patch_orig_convert_escape_characters(ZhPatchRGSS.tr(text))
+    end
+  end
+end
+
+if defined?(Window_Base) && Window_Base.method_defined?(:draw_text)
+  class Window_Base
+    alias zh_patch_orig_draw_text draw_text
+    def draw_text(*args)
+      args.each_with_index do |a, idx|
+        args[idx] = ZhPatchRGSS.tr(a) if a.is_a?(String)
+      end
+      zh_patch_orig_draw_text(*args)
+    end
+  end
+end
 '''
 
 
@@ -1078,10 +1241,84 @@ def guess_engine_from_json(keys: List[str]) -> str:
     return "both"
 
 
+def _is_twine_html(html_path: str) -> bool:
+    try:
+        with open(html_path, "r", encoding="utf-8", errors="ignore") as f:
+            head = f.read(131072).lower()
+        return "<tw-storydata" in head or "<tw-passagedata" in head
+    except Exception:
+        return False
+
+
+def _detect_kirikiri_ks_dir_patch(game_dir: str) -> str | None:
+    if os.path.isdir(os.path.join(game_dir, "tyrano")) or os.path.isfile(os.path.join(game_dir, "package.json")):
+        return None
+    try:
+        top_entries = os.listdir(game_dir)
+    except OSError:
+        return None
+    low_set = {e.lower() for e in top_entries}
+    has_marker = (
+        any(e.endswith(".xp3") for e in low_set)
+        or "startup.tjs" in low_set
+        or "config.tjs" in low_set
+        or any(e.startswith("krkr") and e.endswith(".exe") for e in low_set)
+        or os.path.isfile(os.path.join(game_dir, "data", "system", "Config.tjs"))
+        or os.path.isfile(os.path.join(game_dir, "data", "startup.tjs"))
+    )
+    for rel in ("data/scenario", "scenario", "patch", "data"):
+        cand = os.path.join(game_dir, rel)
+        if not os.path.isdir(cand):
+            continue
+        for _, _, files in os.walk(cand):
+            if any(fn.lower().endswith(".ks") for fn in files):
+                if has_marker or rel == "scenario":
+                    return cand
+                break
+    return None
+
+
+def _detect_unity_root_patch(game_dir: str) -> bool:
+    if os.path.isdir(os.path.join(game_dir, "BepInEx")) or os.path.isfile(os.path.join(game_dir, "UnityPlayer.dll")):
+        return True
+    try:
+        for fn in os.listdir(game_dir):
+            if fn.endswith("_Data") and os.path.isdir(os.path.join(game_dir, fn)):
+                sub = os.path.join(game_dir, fn)
+                if os.path.isdir(os.path.join(sub, "Managed")) or os.path.isfile(os.path.join(sub, "globalgamemanagers")):
+                    return True
+    except OSError:
+        pass
+    return False
+
+
+def _detect_rpgm_ruby_data_patch(game_dir: str) -> str | None:
+    for rel in ("Data", "data"):
+        cand = os.path.join(game_dir, rel)
+        if os.path.isdir(cand):
+            for ext_name in (".rvdata2", ".rvdata", ".rxdata"):
+                if os.path.isfile(os.path.join(cand, "System" + ext_name)):
+                    return cand
+    return None
+
+
+def _detect_wolf_root_patch(game_dir: str) -> bool:
+    if os.path.isdir(os.path.join(game_dir, "Data", "BasicData")):
+        return True
+    if os.path.isdir(os.path.join(game_dir, "Data")):
+        try:
+            if any(fn.lower().endswith(".wolf") for fn in os.listdir(os.path.join(game_dir, "Data"))):
+                return True
+        except OSError:
+            pass
+    if os.path.isdir(os.path.join(game_dir, "dump", "db")) or os.path.isdir(os.path.join(game_dir, "dump", "mps")):
+        return True
+    return False
+
+
 def detect_game_engine(game_dir: str) -> Tuple[str, str]:
     """检测目标游戏目录引擎，返回 (engine, entry_detail)。
-    - Ren'Py: ('renpy', '<game_dir>/game')
-    - NW.js:  ('nwjs',  '<path_to_entry_index.html>')
+    支持：renpy / nwjs / twine(独立HTML) / unity / kirikiri / rpgm_ruby / wolf
     """
     game_dir = os.path.abspath(game_dir)
 
@@ -1095,13 +1332,13 @@ def detect_game_engine(game_dir: str) -> Tuple[str, str]:
         )
         if has_renpy_dir or has_renpy_files:
             return ("renpy", sub_game)
-    # 用户可能直接拖进了 game/ 子目录本身
     if os.path.basename(game_dir).lower() == "game" and os.path.isdir(os.path.join(os.path.dirname(game_dir), "renpy")):
         return ("renpy", game_dir)
 
-    # 2) 检查 NW.js：存在 package.json（严格防路径穿越读取 main 指向的 html）或 www/index.html / index.html
+    # 2) 检查 NW.js：存在 package.json（严格防路径穿越读取 main 指向的 html）
     pkg_path = os.path.join(game_dir, "package.json")
-    if os.path.isfile(pkg_path):
+    has_pkg = os.path.isfile(pkg_path)
+    if has_pkg:
         try:
             with open(pkg_path, "r", encoding="utf-8") as f:
                 pkg = json.load(f)
@@ -1120,38 +1357,271 @@ def detect_game_engine(game_dir: str) -> Tuple[str, str]:
     for rel in ("www/index.html", "index.html", "www/index.htm", "index.htm"):
         cand = os.path.join(game_dir, rel)
         if os.path.isfile(cand):
+            if not has_pkg and _is_twine_html(cand):
+                return ("twine", cand)
             return ("nwjs", cand)
+
+    # 3) 独立单文件 Twine HTML（如 MyStory.html）
+    try:
+        for fn in sorted(os.listdir(game_dir)):
+            if fn.lower().endswith((".html", ".htm")):
+                cand = os.path.join(game_dir, fn)
+                if os.path.isfile(cand) and _is_twine_html(cand):
+                    return ("twine", cand)
+    except OSError:
+        pass
+
+    # 4) Unity（BepInEx + XUnity.AutoTranslator）
+    if _detect_unity_root_patch(game_dir):
+        return ("unity", game_dir)
+
+    # 5) Kirikiri / KAG（.ks 剧本目录）
+    ks_dir = _detect_kirikiri_ks_dir_patch(game_dir)
+    if ks_dir:
+        return ("kirikiri", ks_dir)
+
+    # 6) RPG Maker XP / VX / VX Ace（Ruby RGSS）
+    ruby_data = _detect_rpgm_ruby_data_patch(game_dir)
+    if ruby_data:
+        return ("rpgm_ruby", ruby_data)
+
+    # 7) Wolf RPG Editor
+    if _detect_wolf_root_patch(game_dir):
+        return ("wolf", game_dir)
 
     raise RuntimeError(
         f"未能自动识别游戏引擎目录: {game_dir}\n"
-        "请确认目录是 Ren'Py 游戏根目录（含 game/ 与 renpy/）或 NW.js / RPG Maker MV/MZ 根目录（含 package.json / index.html）。"
+        "支持引擎：Ren'Py、NW.js（RPGM MV/MZ/Tyrano/HTML5）、独立 Twine HTML、Unity（XUnity）、Kirikiri、RPGM XP/VX/VX Ace、Wolf RPG。"
     )
 
 
-def inject_script_into_html(html_path: str, script_name: str = "zh_patch_nwjs.js") -> str:
-    """无损向 NW.js 入口 HTML 注入补丁脚本，首次注入自动备份为 *.zh_bak。"""
+def inject_script_into_html(
+    html_path: str,
+    script_name: str = "zh_patch_nwjs.js",
+    inline_dict: Dict[str, str] | None = None,
+) -> str:
+    """无损向 NW.js / 独立 Twine HTML 注入补丁脚本，首次注入自动备份为 *.zh_bak。"""
     bak_path = html_path + ".zh_bak"
     if not os.path.isfile(bak_path):
         shutil.copy2(html_path, bak_path)
 
     with open(html_path, "r", encoding="utf-8", errors="replace") as f:
-        html = f.read()
+        html_src = f.read()
 
     # 若之前已注入过，先移除旧标记块保证幂等
     block_re = re.compile(re.escape(PATCH_TAG_START) + r".*?" + re.escape(PATCH_TAG_END), re.S)
-    html = block_re.sub("", html)
+    html_src = block_re.sub("", html_src)
 
-    tag = f'\n{PATCH_TAG_START}<script src="{script_name}"></script>{PATCH_TAG_END}\n'
-    if re.search(r"</body>", html, re.I):
-        html = re.sub(r"</body>", lambda _m: tag + "</body>", html, count=1, flags=re.I)
-    elif re.search(r"</html>", html, re.I):
-        html = re.sub(r"</html>", lambda _m: tag + "</html>", html, count=1, flags=re.I)
+    inline_tag = ""
+    if inline_dict is not None:
+        # 防止 </script> 破坏 HTML 脚本块
+        dumped = json.dumps(inline_dict, ensure_ascii=False, separators=(",", ":")).replace("</", "<\\/")
+        inline_tag = f"<script>window.__ZH_PATCH_INLINE_DICT__={dumped};</script>"
+
+    tag = f'\n{PATCH_TAG_START}{inline_tag}<script src="{script_name}"></script>{PATCH_TAG_END}\n'
+    if re.search(r"</body>", html_src, re.I):
+        html_src = re.sub(r"</body>", lambda _m: tag + "</body>", html_src, count=1, flags=re.I)
+    elif re.search(r"</html>", html_src, re.I):
+        html_src = re.sub(r"</html>", lambda _m: tag + "</html>", html_src, count=1, flags=re.I)
     else:
-        html = html + tag
+        html_src = html_src + tag
 
     with open(html_path, "w", encoding="utf-8") as f:
-        f.write(html)
+        f.write(html_src)
     return bak_path
+
+
+def escape_xunity_str(s: str) -> str:
+    """按 XUnity.AutoTranslator 规范转义反斜杠、换行符与等号。"""
+    return (
+        s.replace("\\", "\\\\")
+        .replace("\r", "\\r")
+        .replace("\n", "\\n")
+        .replace("=", "\\=")
+    )
+
+
+def format_xunity_dict(changed_map: Dict[str, str]) -> str:
+    lines = [
+        "// Generated by LocalGameTranslator for BepInEx + XUnity.AutoTranslator",
+        f"// Entries: {len(changed_map)}",
+    ]
+    for k, v in changed_map.items():
+        if not k.strip() or not v.strip() or v == k:
+            continue
+        lines.append(f"{escape_xunity_str(k)}={escape_xunity_str(v)}")
+    return "\n".join(lines) + "\n"
+
+
+def build_unity_xunity_patch_package(changed_map: Dict[str, str], out_dir: str) -> str:
+    """导出 BepInEx + XUnity.AutoTranslator 标准词典补丁包。"""
+    txt_dir = os.path.join(out_dir, "BepInEx", "Translation", "zh", "Text")
+    os.makedirs(txt_dir, exist_ok=True)
+    dict_path = os.path.join(txt_dir, "_LocalGameTranslator.txt")
+    with open(dict_path, "w", encoding="utf-8") as f:
+        f.write(format_xunity_dict(changed_map))
+
+    with open(os.path.join(out_dir, "使用说明.txt"), "w", encoding="utf-8") as f:
+        f.write(
+            "=== Unity (BepInEx + XUnity.AutoTranslator) 中文词典补丁包 ===\n"
+            f"有效译文条数: {len(changed_map):,}\n\n"
+            "【安装方法】\n"
+            "1. 确保 Unity 游戏已安装 BepInEx 与 XUnity.AutoTranslator 插件；\n"
+            "2. 把本目录内的 BepInEx 文件夹整体复制到游戏根目录合并；\n"
+            "3. 确认 BepInEx\\config\\AutoTranslatorConfig.ini 中 Language=zh（若语言目录为 zh-CN，可把 zh 改名为 zh-CN）。\n"
+        )
+    return out_dir
+
+
+def build_rpgm_ruby_patch_package(changed_map: Dict[str, str], out_dir: str) -> str:
+    """导出 RPG Maker XP / VX / VX Ace (RGSS) 无损脚本与词典补丁包。"""
+    os.makedirs(out_dir, exist_ok=True)
+    with open(os.path.join(out_dir, "zh_patch.json"), "w", encoding="utf-8") as f:
+        json.dump(changed_map, f, ensure_ascii=False, separators=(",", ":"))
+    with open(os.path.join(out_dir, "zh_patch_rgss.rb"), "w", encoding="utf-8") as f:
+        f.write(RGSS_PATCH_RB)
+    with open(os.path.join(out_dir, "使用说明.txt"), "w", encoding="utf-8") as f:
+        f.write(
+            "=== RPG Maker XP / VX / VX Ace (RGSS) 无损中文补丁包 ===\n"
+            f"有效译文条数: {len(changed_map):,}\n\n"
+            "【安装方法（二选一，均不破坏原版 .rvdata2）】\n"
+            "方式 A（RGSS 脚本直挂）：把 zh_patch.json 复制到游戏根目录，在脚本编辑器 Main 上方新建脚本页粘贴 zh_patch_rgss.rb 保存即可；\n"
+            "方式 B（外部工具回填）：直接将 50_output\\*.zh.json 导入 Translator++ 或 MTool 写回游戏。\n"
+        )
+    return out_dir
+
+
+def build_wolf_patch_package(changed_map: Dict[str, str], out_dir: str) -> str:
+    """导出 Wolf RPG Editor 便携词典与补丁包。"""
+    os.makedirs(out_dir, exist_ok=True)
+    with open(os.path.join(out_dir, "zh_patch.json"), "w", encoding="utf-8") as f:
+        json.dump(changed_map, f, ensure_ascii=False, separators=(",", ":"))
+    with open(os.path.join(out_dir, "使用说明.txt"), "w", encoding="utf-8") as f:
+        f.write(
+            "=== Wolf RPG Editor 中文补丁包 ===\n"
+            f"有效译文条数: {len(changed_map):,}\n\n"
+            "【安装方法】\n"
+            "1. 若游戏目录包含已解包的 JSON 数据表，可直接用本工具「安装中文补丁」无损备份并写回；\n"
+            "2. 若为加密 Data.wolf 封包，可配合 WolfTrans / MTool 导入 zh_patch.json 回填。\n"
+        )
+    return out_dir
+
+
+_KAG_PATCH_SPLIT_RE = re.compile(r"(\[[^\]]*\])")
+_KAG_PATCH_ATTR_RE = re.compile(r'(\b(?:text|caption|title)\s*=\s*")([^"]+)(")', re.I)
+_KAG_PATCH_SPEAKER_RE = re.compile(r"^(\s*【)([^】]{1,32})(】\s*)(.*)$")
+
+
+def _patch_kirikiri_ks_text(content: str, changed_map: Dict[str, str]) -> Tuple[str, int]:
+    """保留所有 KAG 标签（[l]/[p]/[r]/[ruby] 等）与 @ 指令，仅替换命中的对话、说话人与按钮文案。"""
+    norm_map = {k.strip(): v for k, v in changed_map.items() if k.strip()}
+    hits = 0
+    out_lines: List[str] = []
+
+    def lookup(s: str) -> str | None:
+        if s in changed_map:
+            return changed_map[s]
+        st = s.strip()
+        if st in norm_map:
+            lead = s[: len(s) - len(s.lstrip(" \t"))]
+            trail = s[len(s.rstrip(" \t")) :]
+            return lead + norm_map[st] + trail
+        return None
+
+    def translate_plain_or_speaker(seg: str) -> Tuple[str, int]:
+        direct = lookup(seg)
+        if direct is not None:
+            return direct, 1
+        ms = _KAG_PATCH_SPEAKER_RE.match(seg)
+        if ms:
+            p1, spk, p3, rest = ms.groups()
+            sub_hits = 0
+            tr_spk = lookup(spk)
+            if tr_spk is not None:
+                spk = tr_spk
+                sub_hits += 1
+            if rest.strip():
+                tr_rest = lookup(rest)
+                if tr_rest is not None:
+                    rest = tr_rest
+                    sub_hits += 1
+            if sub_hits > 0:
+                return p1 + spk + p3 + rest, sub_hits
+        return seg, 0
+
+    for raw_line in content.splitlines(keepends=True):
+        nl = ""
+        if raw_line.endswith("\r\n"):
+            line, nl = raw_line[:-2], "\r\n"
+        elif raw_line.endswith("\n"):
+            line, nl = raw_line[:-1], "\n"
+        else:
+            line = raw_line
+
+        stripped = line.strip()
+        if not stripped or stripped.startswith(";") or stripped.startswith("*"):
+            out_lines.append(raw_line)
+            continue
+
+        # 替换标签属性中的 text="..." / caption="..."
+        def _rep_attr(m: re.Match[str]) -> str:
+            nonlocal hits
+            tr_v = lookup(m.group(2))
+            if tr_v is not None:
+                hits += 1
+                return m.group(1) + tr_v.replace('"', "'") + m.group(3)
+            return m.group(0)
+
+        new_line = _KAG_PATCH_ATTR_RE.sub(_rep_attr, line)
+        if stripped.startswith("@"):
+            out_lines.append(new_line + nl)
+            continue
+
+        # 先尝试剥离首尾标签后的整行/说话人替换（保留行尾标签如 [l][r]）
+        m_lead_tags = re.match(r"^(\s*(?:\[[^\]]*\]\s*)*)", new_line)
+        m_trail_tags = re.search(r"((?:\s*\[[^\]]*\])+\s*)$", new_line)
+        lead_t = m_lead_tags.group(1) if m_lead_tags else ""
+        trail_t = m_trail_tags.group(1) if m_trail_tags else ""
+        mid = new_line[len(lead_t) : len(new_line) - len(trail_t) if trail_t else len(new_line)]
+        if mid.strip() and "[" not in mid:
+            tr_mid, mh = translate_plain_or_speaker(mid)
+            if mh > 0:
+                hits += mh
+                out_lines.append(lead_t + tr_mid + trail_t + nl)
+                continue
+
+        # 按 [tag] 分段替换文本段
+        parts = _KAG_PATCH_SPLIT_RE.split(new_line)
+        for i in range(0, len(parts), 2):
+            seg = parts[i]
+            if not seg.strip():
+                continue
+            tr_seg, sh = translate_plain_or_speaker(seg)
+            if sh > 0:
+                parts[i] = tr_seg
+                hits += sh
+        out_lines.append("".join(parts) + nl)
+
+    return "".join(out_lines), hits
+
+
+def _patch_json_tree_strings(obj: Any, changed_map: Dict[str, str]) -> int:
+    hits = 0
+    if isinstance(obj, dict):
+        for k, v in list(obj.items()):
+            if isinstance(v, str) and v in changed_map:
+                obj[k] = changed_map[v]
+                hits += 1
+            elif isinstance(v, (dict, list)):
+                hits += _patch_json_tree_strings(v, changed_map)
+    elif isinstance(obj, list):
+        for i, v in enumerate(obj):
+            if isinstance(v, str) and v in changed_map:
+                obj[i] = changed_map[v]
+                hits += 1
+            elif isinstance(v, (dict, list)):
+                hits += _patch_json_tree_strings(v, changed_map)
+    return hits
 
 
 def build_renpy_patch_package(changed_map: Dict[str, str], out_dir: str, include_font: bool = True) -> str:
@@ -1212,6 +1682,24 @@ def build_nwjs_patch_package(changed_map: Dict[str, str], out_dir: str) -> str:
     return out_dir
 
 
+def _read_text_for_patch(path: str) -> Tuple[str, str]:
+    """读取待回写文本并记住原始编码，确保 Kirikiri UTF-16LE/Shift-JIS 回写不乱码。"""
+    with open(path, "rb") as f:
+        raw = f.read()
+    if raw.startswith(b"\xff\xfe"):
+        return raw.decode("utf-16", errors="replace"), "utf-16"
+    if raw.startswith(b"\xfe\xff"):
+        return raw.decode("utf-16", errors="replace"), "utf-16"
+    if raw.startswith(b"\xef\xbb\xbf"):
+        return raw.decode("utf-8-sig", errors="replace"), "utf-8-sig"
+    for enc in ("utf-8", "cp932"):
+        try:
+            return raw.decode(enc), enc
+        except UnicodeDecodeError:
+            continue
+    return raw.decode("utf-8", errors="replace"), "utf-8"
+
+
 def install_patch_to_game(
     json_path: str,
     game_dir: str,
@@ -1230,9 +1718,9 @@ def install_patch_to_game(
         sub_game = os.path.join(os.path.abspath(game_dir), "game")
         target = sub_game if os.path.isdir(sub_game) else os.path.abspath(game_dir)
         engine = "renpy"
-    elif forced_engine == "nwjs":
-        _, target = detect_game_engine(game_dir)
-        engine = "nwjs"
+    elif forced_engine in ("nwjs", "twine", "unity", "kirikiri", "rpgm_ruby", "wolf"):
+        det_eng, target = detect_game_engine(game_dir)
+        engine = forced_engine if forced_engine != "nwjs" or det_eng != "twine" else "twine"
     else:
         raise ValueError(f"不支持的引擎类型: {forced_engine}")
 
@@ -1244,7 +1732,6 @@ def install_patch_to_game(
             json.dump(changed, f, ensure_ascii=False, separators=(",", ":"))
         with open(os.path.join(target, "z_zh_patch.rpy"), "w", encoding="utf-8") as f:
             f.write(RENPY_PATCH_RPY)
-        # 清理旧编译缓存，确保新脚本立刻生效
         old_rpyc = os.path.join(target, "z_zh_patch.rpyc")
         if os.path.isfile(old_rpyc):
             os.remove(old_rpyc)
@@ -1269,29 +1756,144 @@ def install_patch_to_game(
         )
         return ("renpy", f"已安装 Ren'Py 补丁到 {target}（{len(changed):,} 条译文），卸载脚本: {uninst}")
 
-    # NW.js 安装
+    if engine == "unity":
+        txt_dir = os.path.join(game_root, "BepInEx", "Translation", "zh", "Text")
+        os.makedirs(txt_dir, exist_ok=True)
+        dict_path = os.path.join(txt_dir, "_LocalGameTranslator.txt")
+        with open(dict_path, "w", encoding="utf-8") as f:
+            f.write(format_xunity_dict(changed))
+        uninst = os.path.join(game_root, "uninstall_zh_patch.bat")
+        _write_uninstall_bat(
+            uninst,
+            rel_deletes=[os.path.relpath(dict_path, game_root)],
+            rel_restore_pair=None,
+            done_msg="Unity XUnity Chinese dictionary removed.",
+        )
+        hint = ""
+        if not os.path.isdir(os.path.join(game_root, "BepInEx", "plugins")):
+            hint = "（提示：若游戏尚未安装 BepInEx + XUnity.AutoTranslator，请先安装插件并设 Language=zh）"
+        return ("unity", f"已导出 Unity/XUnity 词典到 {dict_path}（{len(changed):,} 条译文）{hint}，卸载脚本: {uninst}")
+
+    if engine == "kirikiri":
+        ks_dir = target
+        patched_files = 0
+        total_hits = 0
+        backups: List[Tuple[str, str]] = []
+        for root, _, files in os.walk(ks_dir):
+            for fn in sorted(files):
+                if not fn.lower().endswith(".ks"):
+                    continue
+                full = os.path.join(root, fn)
+                bak = full + ".zh_bak"
+                src_read = bak if os.path.isfile(bak) else full
+                content, orig_enc = _read_text_for_patch(src_read)
+                new_content, hits = _patch_kirikiri_ks_text(content, changed)
+                if hits > 0 and new_content != content:
+                    if not os.path.isfile(bak):
+                        shutil.copy2(full, bak)
+                    # 中文译文写入 UTF-16LE BOM（Kirikiri KAG 完美兼容 Unicode）或保留 UTF-8
+                    write_enc = "utf-16" if orig_enc in ("utf-16", "cp932") else orig_enc
+                    with open(full, "w", encoding=write_enc, newline="") as wf:
+                        wf.write(new_content)
+                    patched_files += 1
+                    total_hits += hits
+                    backups.append((os.path.relpath(bak, game_root), os.path.relpath(full, game_root)))
+        manifest_path = os.path.join(game_root, "zh_patch_manifest.json")
+        with open(manifest_path, "w", encoding="utf-8") as mf:
+            json.dump({"engine": "kirikiri", "backups": backups}, mf, ensure_ascii=False, indent=2)
+        return (
+            "kirikiri",
+            f"已无损回写 Kirikiri 剧本 {patched_files} 个（命中 {total_hits:,} 处，原文件均备份为 .zh_bak，可用本工具「卸载补丁」一键还原）。",
+        )
+
+    if engine == "rpgm_ruby":
+        with open(os.path.join(game_root, "zh_patch.json"), "w", encoding="utf-8") as f:
+            json.dump(changed, f, ensure_ascii=False, separators=(",", ":"))
+        rb_path = os.path.join(game_root, "zh_patch_rgss.rb")
+        with open(rb_path, "w", encoding="utf-8") as f:
+            f.write(RGSS_PATCH_RB)
+        uninst = os.path.join(game_root, "uninstall_zh_patch.bat")
+        _write_uninstall_bat(
+            uninst,
+            rel_deletes=["zh_patch.json", "zh_patch_rgss.rb"],
+            rel_restore_pair=None,
+            done_msg="RPG Maker RGSS patch files removed.",
+        )
+        return (
+            "rpgm_ruby",
+            f"已写入 RGSS 词典与挂钩脚本到 {game_root}（zh_patch.json + zh_patch_rgss.rb，{len(changed):,} 条译文；不破坏原版 .rvdata2，在脚本编辑器 Main 上方引入 zh_patch_rgss.rb 或用 Translator++ 导入即可生效）。",
+        )
+
+    if engine == "wolf":
+        # 优先无损回写已解包的 JSON 数据表，同时落地 zh_patch.json 供 WolfTrans 使用
+        backups_w: List[Tuple[str, str]] = []
+        patched_json = 0
+        total_hits_w = 0
+        for sub in ("dump", "Data/BasicData", "Data/MapData"):
+            d = os.path.join(game_root, sub)
+            if not os.path.isdir(d):
+                continue
+            for root, _, files in os.walk(d):
+                for fn in sorted(files):
+                    if not fn.lower().endswith(".json"):
+                        continue
+                    full = os.path.join(root, fn)
+                    bak = full + ".zh_bak"
+                    src_read = bak if os.path.isfile(bak) else full
+                    try:
+                        with open(src_read, "r", encoding="utf-8-sig") as rf:
+                            obj = json.load(rf)
+                        hits = _patch_json_tree_strings(obj, changed)
+                        if hits > 0:
+                            if not os.path.isfile(bak):
+                                shutil.copy2(full, bak)
+                            with open(full, "w", encoding="utf-8") as wf:
+                                json.dump(obj, wf, ensure_ascii=False, indent=2)
+                            patched_json += 1
+                            total_hits_w += hits
+                            backups_w.append((os.path.relpath(bak, game_root), os.path.relpath(full, game_root)))
+                    except Exception:
+                        continue
+        with open(os.path.join(game_root, "zh_patch.json"), "w", encoding="utf-8") as f:
+            json.dump(changed, f, ensure_ascii=False, separators=(",", ":"))
+        manifest_path = os.path.join(game_root, "zh_patch_manifest.json")
+        with open(manifest_path, "w", encoding="utf-8") as mf:
+            json.dump({"engine": "wolf", "backups": backups_w}, mf, ensure_ascii=False, indent=2)
+        return (
+            "wolf",
+            f"已安装 Wolf RPG 补丁到 {game_root}（写入 zh_patch.json {len(changed):,} 条，无损回写 JSON 表 {patched_json} 个 / {total_hits_w:,} 处；可用「卸载补丁」一键还原）。",
+        )
+
+    # NW.js 或独立单文件 Twine HTML 安装
     html_path = target
     html_dir = os.path.dirname(html_path)
-    with open(os.path.join(html_dir, "zh_patch.json"), "w", encoding="utf-8") as f:
-        json.dump(changed, f, ensure_ascii=False, separators=(",", ":"))
+    is_standalone_twine = engine == "twine"
+    if not is_standalone_twine:
+        with open(os.path.join(html_dir, "zh_patch.json"), "w", encoding="utf-8") as f:
+            json.dump(changed, f, ensure_ascii=False, separators=(",", ":"))
     with open(os.path.join(html_dir, "zh_patch_nwjs.js"), "w", encoding="utf-8") as f:
         f.write(NWJS_PATCH_JS)
-    bak_path = inject_script_into_html(html_path, "zh_patch_nwjs.js")
+    bak_path = inject_script_into_html(
+        html_path,
+        "zh_patch_nwjs.js",
+        inline_dict=changed if is_standalone_twine else None,
+    )
 
     rel_html = os.path.relpath(html_path, game_root)
     rel_bak = os.path.relpath(bak_path, game_root)
     rel_dir = os.path.relpath(html_dir, game_root)
     uninst = os.path.join(game_root, "uninstall_zh_patch.bat")
+    del_list = [os.path.join(rel_dir, "zh_patch_nwjs.js")]
+    if not is_standalone_twine:
+        del_list.insert(0, os.path.join(rel_dir, "zh_patch.json"))
     _write_uninstall_bat(
         uninst,
-        rel_deletes=[
-            os.path.join(rel_dir, "zh_patch.json"),
-            os.path.join(rel_dir, "zh_patch_nwjs.js"),
-        ],
+        rel_deletes=del_list,
         rel_restore_pair=(rel_bak, rel_html),
-        done_msg="NW.js Chinese patch removed and original HTML restored.",
+        done_msg=f"{engine.upper()} Chinese patch removed and original HTML restored.",
     )
-    return ("nwjs", f"已安装 NW.js 补丁到 {html_dir}（入口 {os.path.basename(html_path)}，{len(changed):,} 条译文），卸载脚本: {uninst}")
+    label = "独立 Twine HTML（内联词典免浏览器 CORS）" if is_standalone_twine else "NW.js"
+    return (engine, f"已安装 {label} 补丁到 {html_dir}（入口 {os.path.basename(html_path)}，{len(changed):,} 条译文），卸载脚本: {uninst}")
 
 
 def uninstall_patch_from_game(game_dir: str) -> Tuple[str, str]:
@@ -1321,7 +1923,50 @@ def uninstall_patch_from_game(game_dir: str) -> Tuple[str, str]:
             return ("renpy", f"未在 {target} 中检测到已安装的中文补丁文件。")
         return ("renpy", f"已安全移除 Ren'Py 中文补丁（清理 {len(removed)} 个文件: {', '.join(removed)}）。")
 
-    # NW.js 安全卸载
+    if engine == "unity":
+        for rel in (os.path.join("BepInEx", "Translation", "zh", "Text", "_LocalGameTranslator.txt"), "uninstall_zh_patch.bat"):
+            full = _safe_join_within(game_root, rel)
+            if full:
+                _safe_rm(full)
+        if not removed:
+            return ("unity", f"未在 {game_root} 中检测到已安装的 Unity/XUnity 中文词典。")
+        return ("unity", f"已安全移除 Unity/XUnity 中文词典（清理 {len(removed)} 个文件）。")
+
+    if engine == "rpgm_ruby":
+        for rel in ("zh_patch.json", "zh_patch_rgss.rb", "uninstall_zh_patch.bat"):
+            full = _safe_join_within(game_root, rel)
+            if full:
+                _safe_rm(full)
+        if not removed:
+            return ("rpgm_ruby", f"未在 {game_root} 中检测到已安装的 RGSS 补丁文件。")
+        return ("rpgm_ruby", f"已安全移除 RGSS 补丁文件（清理 {len(removed)} 个文件）。")
+
+    if engine in ("kirikiri", "wolf"):
+        restored = 0
+        manifest_path = _safe_join_within(game_root, "zh_patch_manifest.json")
+        if manifest_path and os.path.isfile(manifest_path):
+            try:
+                with open(manifest_path, "r", encoding="utf-8") as mf:
+                    mf_obj = json.load(mf)
+                for pair in mf_obj.get("backups") or []:
+                    if isinstance(pair, (list, tuple)) and len(pair) == 2:
+                        bak_abs = _safe_join_within(game_root, str(pair[0]))
+                        dst_abs = _safe_join_within(game_root, str(pair[1]))
+                        if bak_abs and dst_abs and os.path.isfile(bak_abs):
+                            os.replace(bak_abs, dst_abs)
+                            restored += 1
+            except Exception:
+                pass
+            _safe_rm(manifest_path)
+        for rel in ("zh_patch.json", "uninstall_zh_patch.bat"):
+            full = _safe_join_within(game_root, rel)
+            if full:
+                _safe_rm(full)
+        if not removed and restored == 0:
+            return (engine, f"未在 {game_root} 中检测到已安装的 {engine} 中文补丁。")
+        return (engine, f"已安全移除 {engine} 中文补丁（还原 {restored} 个原文件，清理 {len(removed)} 个补丁文件）。")
+
+    # NW.js / 独立 Twine HTML 安全卸载
     html_path = target
     html_dir = os.path.dirname(html_path)
     bak_path = html_path + ".zh_bak"
@@ -1330,13 +1975,12 @@ def uninstall_patch_from_game(game_dir: str) -> Tuple[str, str]:
         os.replace(bak_path, html_path)
         restored_html = True
     else:
-        # 即使没有 .zh_bak，也安全剔除我们注入的标记块
         if os.path.isfile(html_path):
             with open(html_path, "r", encoding="utf-8", errors="replace") as f:
-                html = f.read()
+                html_src = f.read()
             block_re = re.compile(re.escape(PATCH_TAG_START) + r".*?" + re.escape(PATCH_TAG_END), re.S)
-            cleaned = block_re.sub("", html)
-            if cleaned != html:
+            cleaned = block_re.sub("", html_src)
+            if cleaned != html_src:
                 with open(html_path, "w", encoding="utf-8") as f:
                     f.write(cleaned)
                 restored_html = True
@@ -1350,9 +1994,9 @@ def uninstall_patch_from_game(game_dir: str) -> Tuple[str, str]:
         _safe_rm(uninst_bat)
 
     if not removed and not restored_html:
-        return ("nwjs", f"未在 {html_dir} 中检测到已安装的中文补丁文件。")
+        return (engine, f"未在 {html_dir} 中检测到已安装的中文补丁文件。")
     status = "并已还原原版 HTML" if restored_html else ""
-    return ("nwjs", f"已安全移除 NW.js 中文补丁{status}（清理 {len(removed)} 个文件）。")
+    return (engine, f"已安全移除 {engine.upper()} 中文补丁{status}（清理 {len(removed)} 个文件）。")
 
 
 def build_patches_for_output(json_path: str, engine: str = "auto") -> List[str]:
@@ -1380,6 +2024,18 @@ def build_patches_for_output(json_path: str, engine: str = "auto") -> List[str]:
         d = os.path.join(base_out, f"{stem}_patch_nwjs")
         build_nwjs_patch_package(changed, d)
         created.append(d)
+    if mode in ("unity", "all"):
+        d = os.path.join(base_out, f"{stem}_patch_unity_xunity")
+        build_unity_xunity_patch_package(changed, d)
+        created.append(d)
+    if mode in ("rpgm_ruby", "all"):
+        d = os.path.join(base_out, f"{stem}_patch_rpgm_ruby")
+        build_rpgm_ruby_patch_package(changed, d)
+        created.append(d)
+    if mode in ("wolf", "all"):
+        d = os.path.join(base_out, f"{stem}_patch_wolf")
+        build_wolf_patch_package(changed, d)
+        created.append(d)
     return created
 
 
@@ -1398,11 +2054,18 @@ def pick_latest_translated_json() -> str:
 
 
 def main():
-    ap = argparse.ArgumentParser(description="原生游戏汉化补丁生成与自动安装器（Ren'Py / NW.js）")
+    ap = argparse.ArgumentParser(
+        description="原生游戏汉化补丁生成与自动安装器（Ren'Py / NW.js / Twine / Unity XUnity / Kirikiri / RPGM Ruby / Wolf）"
+    )
     ap.add_argument("--json", default=None, help="已翻译的 .zh.json 路径（默认 50_output 下最新 .json）")
-    ap.add_argument("--game-dir", default=None, help="直接安装补丁到指定游戏目录（自动识别 Ren'Py / NW.js）")
+    ap.add_argument("--game-dir", default=None, help="直接安装补丁到指定游戏目录（自动识别引擎）")
     ap.add_argument("--uninstall", default=None, help="安全卸载指定游戏目录中的中文补丁（纯 Python 执行）")
-    ap.add_argument("--engine", choices=("auto", "renpy", "nwjs", "all"), default="auto", help="指定引擎（默认 auto）")
+    ap.add_argument(
+        "--engine",
+        choices=("auto", "renpy", "nwjs", "twine", "unity", "kirikiri", "rpgm_ruby", "wolf", "all"),
+        default="auto",
+        help="指定引擎（默认 auto）",
+    )
     args = ap.parse_args()
 
     if args.uninstall:

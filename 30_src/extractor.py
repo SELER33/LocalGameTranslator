@@ -5,9 +5,13 @@
 1. RPG Maker MV / MZ（www/data/*.json 或 data/*.json）
 2. Ren'Py（标准 RPA-2.0/3.0/3.2 归档只读解包 + 安全无执行 .rpyc AST 读取 + 明文 .rpy 扫描，自动跳过 tl/ 多语包）
 3. TyranoBuilder / TyranoScript（data/scenario/*.ks）
-4. Twine / SugarCube（入口 HTML 内 <tw-passagedata>）
+4. Twine / SugarCube（入口 HTML 或独立 .html 内 <tw-passagedata>）
+5. Kirikiri / KAG（UTF-16/Shift-JIS/UTF-8 .ks 剧本，配合 .xp3 / Startup.tjs / Config.tjs 识别）
+6. RPG Maker XP / VX / VX Ace（纯 Python 无执行 Ruby Marshal 4.8 解析 Data/*.rxdata / *.rvdata / *.rvdata2）
+7. Wolf RPG Editor（已解包 Data/BasicData 与 MapData 的 JSON / WolfTrans dump / .dat / .mps）
+8. Unity（BepInEx + XUnity.AutoTranslator 文本词典与 StreamingAssets 明文多语文件）
 
-输出标准 {原文: 原文} JSON（兼容 MTool 译文格式），可直接送入本地翻译器与无损补丁器。
+输出标准 {原文: 原文} JSON（兼容 MTool 译文格式），并可选输出 <stem>.meta.json 侧车说话人信息供上下文增强模式使用。
 """
 from __future__ import annotations
 
@@ -31,12 +35,13 @@ from .detector import is_code_or_non_text
 
 @dataclass
 class ExtractResult:
-    engine: str                 # rpgm_mv_mz / renpy / tyrano / twine
+    engine: str                 # rpgm_mv_mz / renpy / tyrano / twine / kirikiri / rpgm_ruby / wolf / unity
     game_name: str
     out_json_path: str
     extracted_count: int
     files_scanned: int
     warnings: List[str] = field(default_factory=list)
+    meta_json_path: str | None = None
 
 
 # ============================================================================
@@ -45,8 +50,9 @@ class ExtractResult:
 class _OrderedTextCollector:
     def __init__(self):
         self.items: Dict[str, str] = {}
+        self.speakers: Dict[str, str] = {}
 
-    def add(self, text: Any):
+    def add(self, text: Any, speaker: str | None = None):
         if not isinstance(text, str):
             return
         s = text.replace("\r\n", "\n").replace("\r", "\n")
@@ -56,6 +62,10 @@ class _OrderedTextCollector:
             return
         if s not in self.items:
             self.items[s] = s
+        if speaker and isinstance(speaker, str):
+            sp = speaker.strip()
+            if sp and s not in self.speakers:
+                self.speakers[s] = sp
 
 
 def _safe_game_stem(game_dir: str) -> str:
@@ -117,6 +127,7 @@ def _walk_rpgm_terms(obj: Any, col: _OrderedTextCollector):
 def _extract_rpgm_cmd_list(cmd_list: Any, col: _OrderedTextCollector):
     if not isinstance(cmd_list, list):
         return
+    cur_speaker: str | None = None
     for cmd in cmd_list:
         if not isinstance(cmd, dict):
             continue
@@ -124,14 +135,18 @@ def _extract_rpgm_cmd_list(cmd_list: Any, col: _OrderedTextCollector):
         params = cmd.get("parameters") or []
         if not isinstance(params, list):
             continue
-        if code == 401 and len(params) >= 1 and isinstance(params[0], str):
-            # 对话正文行（与 zh_patch_nwjs.js 的 Game_Message.prototype.add 逐行完全对齐）
-            col.add(params[0])
-        elif code == 101 and len(params) >= 5 and isinstance(params[4], str):
-            # RPG Maker MZ 对话说话人名字
-            col.add(params[4])
+        if code == 101:
+            if len(params) >= 5 and isinstance(params[4], str) and params[4].strip():
+                cur_speaker = params[4].strip()
+                col.add(params[4])
+            else:
+                cur_speaker = None
+        elif code == 401 and len(params) >= 1 and isinstance(params[0], str):
+            # 对话正文行（附带当前 101 说话人侧车元数据）
+            col.add(params[0], speaker=cur_speaker)
         elif code == 102 and len(params) >= 1 and isinstance(params[0], list):
             # 选项列表
+            cur_speaker = None
             for choice in params[0]:
                 if isinstance(choice, str):
                     col.add(choice)
@@ -141,11 +156,14 @@ def _extract_rpgm_cmd_list(cmd_list: Any, col: _OrderedTextCollector):
         elif code in (320, 324, 325) and len(params) >= 2 and isinstance(params[1], str):
             # 修改角色名 / 昵称 / 简介
             col.add(params[1])
+        else:
+            cur_speaker = None
 
 
 def extract_rpgm_mv_mz(
     game_dir: str,
     log_cb: Callable[[str], None] | None = None,
+    speakers_out: Dict[str, str] | None = None,
 ) -> Tuple[Dict[str, str], int, List[str]]:
     data_dir = _find_rpgm_data_dir(game_dir)
     if not data_dir:
@@ -237,6 +255,8 @@ def extract_rpgm_mv_mz(
                             _extract_rpgm_cmd_list(page.get("list"), col)
 
     emit(f"[提取:RPG Maker] 扫描 {scanned} 个数据文件，共提取 {len(col.items):,} 条原文。")
+    if speakers_out is not None:
+        speakers_out.update(col.speakers)
     return col.items, scanned, warnings
 
 
@@ -451,12 +471,17 @@ def _extract_rpyc_ast(blob: bytes, col: _OrderedTextCollector):
                 continue
 
             if cls_name == "Say":
+                who = d.get("who")
+                spk_name = None
+                if isinstance(who, str):
+                    if len(who) >= 2 and who[0] in ('"', "'") and who[-1] == who[0]:
+                        spk_name = _unescape_py_str(who[1:-1])
+                        col.add(spk_name)
+                    elif who.strip():
+                        spk_name = who.strip()
                 what = d.get("what")
                 if isinstance(what, str):
-                    col.add(what)
-                who = d.get("who")
-                if isinstance(who, str) and len(who) >= 2 and who[0] in ('"', "'") and who[-1] == who[0]:
-                    col.add(_unescape_py_str(who[1:-1]))
+                    col.add(what, speaker=spk_name)
             elif cls_name == "Menu":
                 items = d.get("items") or []
                 if isinstance(items, (list, tuple)):
@@ -559,6 +584,7 @@ def _extract_rpy_source(text: str, col: _OrderedTextCollector):
 def extract_renpy(
     game_dir: str,
     log_cb: Callable[[str], None] | None = None,
+    speakers_out: Dict[str, str] | None = None,
 ) -> Tuple[Dict[str, str], int, List[str]]:
     sub_game = os.path.join(game_dir, "game")
     target = sub_game if os.path.isdir(sub_game) else game_dir
@@ -610,6 +636,8 @@ def extract_renpy(
                 _extract_rpy_source(blob.decode("utf-8", errors="replace"), col)
 
     emit(f"[提取:Ren'Py] 扫描 {scanned} 个脚本文件，共提取 {len(col.items):,} 条纯净原文。")
+    if speakers_out is not None:
+        speakers_out.update(col.speakers)
     return col.items, scanned, warnings
 
 
@@ -710,12 +738,22 @@ def _find_twine_html(game_dir: str) -> str | None:
             pass
     for rel in ("index.html", "www/index.html"):
         cands.append(os.path.join(game_dir, rel))
+    # 也支持根目录下的独立单文件 Twine HTML（如 MyStory.html）
+    try:
+        for fn in sorted(os.listdir(game_dir)):
+            if fn.lower().endswith((".html", ".htm")):
+                p = os.path.join(game_dir, fn)
+                if p not in cands:
+                    cands.append(p)
+    except OSError:
+        pass
     for p in cands:
         if os.path.isfile(p):
             try:
                 with open(p, "r", encoding="utf-8", errors="ignore") as f:
-                    head = f.read(65536)
-                    if "<tw-storydata" in head.lower() or "<tw-passagedata" in head.lower():
+                    head = f.read(131072)
+                    low = head.lower()
+                    if "<tw-storydata" in low or "<tw-passagedata" in low:
                         return p
             except Exception:
                 pass
@@ -761,6 +799,685 @@ def extract_twine(
 
 
 # ============================================================================
+# 5. Kirikiri / KAG（.ks 剧本提取：自动适配 UTF-16LE / Shift-JIS / UTF-8）
+# ============================================================================
+_KAG_TAG_RE = re.compile(r"\[[^\]]*\]")
+_KAG_ATTR_TEXT_RE = re.compile(r'\b(?:text|caption|title)\s*=\s*"([^"]+)"', re.I)
+_KAG_SPEAKER_RE = re.compile(r"^【([^】]{1,32})】\s*(.*)$")
+
+
+def _read_text_auto_encoding(path: str) -> str:
+    with open(path, "rb") as f:
+        raw = f.read()
+    if raw.startswith(b"\xff\xfe"):
+        return raw.decode("utf-16-le", errors="replace").lstrip("\ufeff")
+    if raw.startswith(b"\xfe\xff"):
+        return raw.decode("utf-16-be", errors="replace").lstrip("\ufeff")
+    if raw.startswith(b"\xef\xbb\xbf"):
+        return raw.decode("utf-8-sig", errors="replace")
+    # 无 BOM UTF-16LE 启发式检测
+    if len(raw) >= 8 and raw[1::2][:64].count(0) > 20:
+        try:
+            return raw.decode("utf-16-le")
+        except UnicodeDecodeError:
+            pass
+    for enc in ("utf-8", "cp932", "gb18030"):
+        try:
+            return raw.decode(enc)
+        except UnicodeDecodeError:
+            continue
+    return raw.decode("utf-8", errors="replace")
+
+
+def _find_kirikiri_ks_dir(game_dir: str) -> str | None:
+    """识别 Kirikiri/KAG 目录（与 TyranoBuilder 严格区分：必须有 Kirikiri 特征且无 tyrano/ 或 package.json）。"""
+    if os.path.isdir(os.path.join(game_dir, "tyrano")) or os.path.isfile(os.path.join(game_dir, "package.json")):
+        return None
+    try:
+        top_entries = os.listdir(game_dir)
+    except OSError:
+        return None
+    low_set = {e.lower() for e in top_entries}
+    has_krkr_marker = (
+        any(e.endswith(".xp3") for e in low_set)
+        or "startup.tjs" in low_set
+        or "config.tjs" in low_set
+        or any(e.startswith("krkr") and e.endswith(".exe") for e in low_set)
+        or os.path.isfile(os.path.join(game_dir, "data", "system", "Config.tjs"))
+        or os.path.isfile(os.path.join(game_dir, "data", "startup.tjs"))
+    )
+    for rel in ("data/scenario", "scenario", "patch", "data"):
+        cand = os.path.join(game_dir, rel)
+        if not os.path.isdir(cand):
+            continue
+        has_ks = False
+        for _, _, files in os.walk(cand):
+            if any(fn.lower().endswith(".ks") for fn in files):
+                has_ks = True
+                break
+        if has_ks and (has_krkr_marker or rel == "scenario"):
+            return cand
+    return None
+
+
+def extract_kirikiri(
+    game_dir: str,
+    log_cb: Callable[[str], None] | None = None,
+    speakers_out: Dict[str, str] | None = None,
+) -> Tuple[Dict[str, str], int, List[str]]:
+    ks_dir = _find_kirikiri_ks_dir(game_dir)
+    if not ks_dir:
+        raise RuntimeError("未找到已解包的 Kirikiri .ks 剧本目录（若仅有 .xp3 归档，请先解包或导入 MTool JSON）。")
+    col = _OrderedTextCollector()
+    warnings: List[str] = []
+    scanned = 0
+
+    for root, _, files in os.walk(ks_dir):
+        for fn in sorted(files):
+            if not fn.lower().endswith(".ks"):
+                continue
+            scanned += 1
+            full = os.path.join(root, fn)
+            try:
+                text = _read_text_auto_encoding(full)
+                cur_speaker: str | None = None
+                for raw_line in text.splitlines():
+                    s = raw_line.strip()
+                    if not s or s.startswith(";") or s.startswith("*"):
+                        continue
+                    for m in _KAG_ATTR_TEXT_RE.finditer(s):
+                        col.add(m.group(1))
+                    if s.startswith("@"):
+                        # @nm / @name 等说话人指令
+                        mn = re.search(r'\bname\s*=\s*"?([^"\s]+)"?', s, re.I)
+                        if mn and re.match(r"^@(?:nm|name|chara_text|speaker)\b", s, re.I):
+                            cur_speaker = mn.group(1).strip()
+                            col.add(cur_speaker)
+                        continue
+                    clean = _KAG_TAG_RE.sub("", s).strip()
+                    if not clean:
+                        continue
+                    ms = _KAG_SPEAKER_RE.match(clean)
+                    if ms:
+                        cur_speaker = ms.group(1).strip()
+                        col.add(cur_speaker)
+                        rest = ms.group(2).strip()
+                        if rest:
+                            col.add(rest, speaker=cur_speaker)
+                    else:
+                        col.add(clean, speaker=cur_speaker)
+            except Exception as e:
+                warnings.append(f"读取 {fn} 失败: {e}")
+
+    if log_cb:
+        log_cb(f"[提取:Kirikiri] 扫描 {scanned} 个 .ks 剧本，共提取 {len(col.items):,} 条原文。")
+    if speakers_out is not None:
+        speakers_out.update(col.speakers)
+    return col.items, scanned, warnings
+
+
+# ============================================================================
+# 6. RPG Maker XP / VX / VX Ace（纯 Python 安全无执行 Ruby Marshal 4.8 解析）
+# ============================================================================
+class _RubyObj:
+    __slots__ = ("cls", "ivars")
+
+    def __init__(self, cls: str, ivars: Dict[str, Any] | None = None):
+        self.cls = cls
+        self.ivars: Dict[str, Any] = ivars or {}
+
+
+class _RubyUserDef:
+    __slots__ = ("cls", "data")
+
+    def __init__(self, cls: str, data: bytes):
+        self.cls = cls
+        self.data = data
+
+
+class _RubyMarshalReader:
+    """安全无执行的 Ruby Marshal 4.8 读取器，用于只读提取 .rxdata / .rvdata / .rvdata2 文本。"""
+
+    def __init__(self, blob: bytes):
+        self.buf = memoryview(blob)
+        self.pos = 0
+        self.symbols: List[str] = []
+        self.objects: List[Any] = []
+
+    def _read(self, n: int) -> bytes:
+        if self.pos + n > len(self.buf):
+            raise EOFError("Ruby Marshal 数据意外截断")
+        out = bytes(self.buf[self.pos : self.pos + n])
+        self.pos += n
+        return out
+
+    def _byte(self) -> int:
+        if self.pos >= len(self.buf):
+            raise EOFError("Ruby Marshal 数据意外截断")
+        b = self.buf[self.pos]
+        self.pos += 1
+        return b
+
+    def _sbyte(self) -> int:
+        b = self._byte()
+        return b - 256 if b >= 128 else b
+
+    def _read_long(self) -> int:
+        c = self._sbyte()
+        if c == 0:
+            return 0
+        if c > 0:
+            if 4 < c < 128:
+                return c - 5
+            x = 0
+            for i in range(c):
+                x |= self._byte() << (8 * i)
+            return x
+        if -129 < c < -4:
+            return c + 5
+        n = -c
+        x = -1
+        for i in range(n):
+            x &= ~(0xFF << (8 * i))
+            x |= self._byte() << (8 * i)
+        return x
+
+    def _decode_bytes(self, raw: bytes, ivars: Dict[str, Any]) -> str:
+        enc_val = ivars.get("encoding")
+        if isinstance(enc_val, bytes):
+            enc_name = enc_val.decode("ascii", errors="ignore").lower()
+            if "shift" in enc_name or "31j" in enc_name or "cp932" in enc_name:
+                return raw.decode("cp932", errors="replace")
+            if "gb" in enc_name:
+                return raw.decode("gb18030", errors="replace")
+            if "utf-8" in enc_name or "utf8" in enc_name:
+                return raw.decode("utf-8", errors="replace")
+        e_flag = ivars.get("E")
+        if e_flag is True:
+            return raw.decode("utf-8", errors="replace")
+        for enc in ("utf-8", "cp932"):
+            try:
+                return raw.decode(enc)
+            except UnicodeDecodeError:
+                continue
+        return raw.decode("utf-8", errors="replace")
+
+    def load(self) -> Any:
+        major = self._byte()
+        minor = self._byte()
+        if (major, minor) != (4, 8):
+            raise ValueError(f"不支持的 Ruby Marshal 版本: {major}.{minor}")
+        return self._read_val()
+
+    def _read_val(self) -> Any:
+        t = chr(self._byte())
+        if t == "0":
+            return None
+        if t == "T":
+            return True
+        if t == "F":
+            return False
+        if t == "i":
+            return self._read_long()
+        if t == ":":
+            n = self._read_long()
+            sym = self._read(n).decode("utf-8", errors="replace")
+            self.symbols.append(sym)
+            return sym
+        if t == ";":
+            idx = self._read_long()
+            return self.symbols[idx] if 0 <= idx < len(self.symbols) else ""
+        if t == "@":
+            idx = self._read_long()
+            return self.objects[idx] if 0 <= idx < len(self.objects) else None
+        if t == '"':
+            n = self._read_long()
+            raw = self._read(n)
+            self.objects.append(raw)
+            return raw
+        if t == "I":
+            obj_idx = len(self.objects)
+            inner = self._read_val()
+            n_iv = self._read_long()
+            ivars: Dict[str, Any] = {}
+            for _ in range(n_iv):
+                k = self._read_val()
+                v = self._read_val()
+                ivars[str(k)] = v
+            if isinstance(inner, bytes):
+                decoded = self._decode_bytes(inner, ivars)
+                if 0 <= obj_idx < len(self.objects):
+                    self.objects[obj_idx] = decoded
+                return decoded
+            if isinstance(inner, _RubyObj):
+                inner.ivars.update(ivars)
+            return inner
+        if t == "[":
+            arr: List[Any] = []
+            self.objects.append(arr)
+            n = self._read_long()
+            for _ in range(n):
+                arr.append(self._read_val())
+            return arr
+        if t in ("{", "}"):
+            d: Dict[Any, Any] = {}
+            self.objects.append(d)
+            n = self._read_long()
+            for _ in range(n):
+                k = self._read_val()
+                v = self._read_val()
+                try:
+                    d[k] = v
+                except TypeError:
+                    pass
+            if t == "}":
+                self._read_val()  # default value
+            return d
+        if t == "o":
+            obj = _RubyObj("")
+            self.objects.append(obj)
+            cls = str(self._read_val())
+            obj.cls = cls
+            n = self._read_long()
+            for _ in range(n):
+                k = str(self._read_val())
+                v = self._read_val()
+                obj.ivars[k] = v
+            return obj
+        if t == "S":
+            obj = _RubyObj("")
+            self.objects.append(obj)
+            obj.cls = str(self._read_val())
+            n = self._read_long()
+            for _ in range(n):
+                k = str(self._read_val())
+                v = self._read_val()
+                obj.ivars[k] = v
+            return obj
+        if t == "u":
+            ud = _RubyUserDef("", b"")
+            self.objects.append(ud)
+            ud.cls = str(self._read_val())
+            n = self._read_long()
+            ud.data = self._read(n)
+            return ud
+        if t == "U":
+            obj = _RubyObj("")
+            self.objects.append(obj)
+            obj.cls = str(self._read_val())
+            obj.ivars["@marshal_data"] = self._read_val()
+            return obj
+        if t == "f":
+            n = self._read_long()
+            raw = self._read(n).decode("ascii", errors="ignore")
+            try:
+                val: Any = float(raw)
+            except ValueError:
+                val = raw
+            self.objects.append(val)
+            return val
+        if t == "l":
+            sign = chr(self._byte())
+            words = self._read_long()
+            raw = self._read(words * 2)
+            val_int = int.from_bytes(raw, "little")
+            if sign == "-":
+                val_int = -val_int
+            self.objects.append(val_int)
+            return val_int
+        if t == "/":
+            n = self._read_long()
+            pat = self._read(n)
+            self._byte()  # regexp options
+            self.objects.append(pat)
+            return pat
+        if t in ("c", "m", "M"):
+            n = self._read_long()
+            name = self._read(n).decode("utf-8", errors="replace")
+            self.objects.append(name)
+            return name
+        if t in ("C", "e"):
+            _cls = self._read_val()
+            return self._read_val()
+        raise ValueError(f"未知的 Ruby Marshal 类型标签: {t!r}")
+
+
+def _ruby_str(val: Any) -> str | None:
+    if isinstance(val, str):
+        return val
+    if isinstance(val, bytes):
+        for enc in ("utf-8", "cp932"):
+            try:
+                return val.decode(enc)
+            except UnicodeDecodeError:
+                continue
+        return val.decode("utf-8", errors="replace")
+    return None
+
+
+def _find_rpgm_ruby_data_dir(game_dir: str) -> Tuple[str, str] | None:
+    """检测 RPG Maker XP (.rxdata) / VX (.rvdata) / VX Ace (.rvdata2) 的 Data 目录。"""
+    for rel in ("Data", "data"):
+        cand = os.path.join(game_dir, rel)
+        if not os.path.isdir(cand):
+            continue
+        for ext_name in (".rvdata2", ".rvdata", ".rxdata"):
+            if os.path.isfile(os.path.join(cand, "System" + ext_name)):
+                return (cand, ext_name)
+    return None
+
+
+_RUBY_SAFE_IVARS = {
+    "@name", "@description", "@nickname", "@profile", "@display_name",
+    "@message1", "@message2", "@message3", "@message4",
+    "@game_title", "@currency_unit", "@title",
+}
+_RUBY_SAFE_LIST_IVARS = {
+    "@elements", "@skill_types", "@weapon_types", "@armor_types",
+    "@basic", "@params", "@etypes", "@commands",
+}
+
+
+def _extract_ruby_rpgm_obj(root: Any, col: _OrderedTextCollector):
+    visited: Set[int] = set()
+    stack: List[Any] = [root]
+
+    while stack:
+        cur = stack.pop()
+        if cur is None or isinstance(cur, (bool, int, float, str, bytes, _RubyUserDef)):
+            continue
+        oid = id(cur)
+        if oid in visited:
+            continue
+        visited.add(oid)
+
+        if isinstance(cur, list):
+            for x in reversed(cur):
+                stack.append(x)
+        elif isinstance(cur, dict):
+            for v in cur.values():
+                stack.append(v)
+        elif isinstance(cur, _RubyObj):
+            cls_low = cur.cls.lower()
+            iv = cur.ivars
+            if cls_low.endswith("::eventcommand") or ("@code" in iv and "@parameters" in iv):
+                code = iv.get("@code")
+                params = iv.get("@parameters") or []
+                if isinstance(params, list):
+                    if code in (401, 405) and len(params) >= 1:
+                        s = _ruby_str(params[0])
+                        if s:
+                            col.add(s)
+                    elif code == 102 and len(params) >= 1 and isinstance(params[0], list):
+                        for ch in params[0]:
+                            s = _ruby_str(ch)
+                            if s:
+                                col.add(s)
+                    elif code in (320, 324, 325) and len(params) >= 2:
+                        s = _ruby_str(params[1])
+                        if s:
+                            col.add(s)
+                continue
+
+            # 严禁触碰 @note 与 @scripts（防止泄漏插件备注或 Ruby 脚本代码）
+            for k, v in iv.items():
+                if k in ("@note", "@scripts", "@switches", "@variables"):
+                    continue
+                if k in _RUBY_SAFE_IVARS:
+                    s = _ruby_str(v)
+                    if s:
+                        col.add(s)
+                elif k in _RUBY_SAFE_LIST_IVARS and isinstance(v, list):
+                    for item in v:
+                        s = _ruby_str(item)
+                        if s:
+                            col.add(s)
+                elif k == "@terms" and isinstance(v, _RubyObj):
+                    for tk, tv in v.ivars.items():
+                        if isinstance(tv, list):
+                            for item in tv:
+                                s = _ruby_str(item)
+                                if s:
+                                    col.add(s)
+                        else:
+                            s = _ruby_str(tv)
+                            if s:
+                                col.add(s)
+                elif isinstance(v, (list, dict, _RubyObj)):
+                    stack.append(v)
+
+
+def extract_rpgm_ruby(
+    game_dir: str,
+    log_cb: Callable[[str], None] | None = None,
+) -> Tuple[Dict[str, str], int, List[str]]:
+    found = _find_rpgm_ruby_data_dir(game_dir)
+    if not found:
+        raise RuntimeError("未找到 RPG Maker XP/VX/VX Ace 的 Data/System.(rxdata|rvdata|rvdata2)")
+    data_dir, ext_name = found
+    col = _OrderedTextCollector()
+    warnings: List[str] = []
+    scanned = 0
+
+    if log_cb:
+        log_cb(f"[提取:RPG Maker Ruby ({ext_name})] 扫描数据目录: {data_dir}")
+
+    skip_names = {"scripts" + ext_name, "tilesets" + ext_name, "animations" + ext_name}
+    for fn in sorted(os.listdir(data_dir)):
+        low = fn.lower()
+        if not low.endswith(ext_name) or low in skip_names:
+            continue
+        full = os.path.join(data_dir, fn)
+        if not os.path.isfile(full):
+            continue
+        scanned += 1
+        try:
+            with open(full, "rb") as f:
+                blob = f.read()
+            obj = _RubyMarshalReader(blob).load()
+            _extract_ruby_rpgm_obj(obj, col)
+        except Exception as e:
+            warnings.append(f"解析 {fn} 失败: {e}")
+
+    if log_cb:
+        log_cb(f"[提取:RPG Maker Ruby] 扫描 {scanned} 个 {ext_name} 文件，共提取 {len(col.items):,} 条纯净原文。")
+    return col.items, scanned, warnings
+
+
+# ============================================================================
+# 7. Wolf RPG Editor（已解包 Data JSON / WolfTrans dump / .dat & .mps 安全扫描）
+# ============================================================================
+_WOLF_HUMAN_TEXT_RE = re.compile(r"(?:[A-Za-z]{3,}(?:\s+[A-Za-z0-9'.,!?-]+){1,}|[\u3040-\u30ff\u4e00-\u9fff]{2,})")
+
+
+def _find_wolf_root(game_dir: str) -> str | None:
+    data_dir = os.path.join(game_dir, "Data")
+    if os.path.isdir(os.path.join(data_dir, "BasicData")):
+        return game_dir
+    if os.path.isdir(data_dir):
+        try:
+            if any(fn.lower().endswith(".wolf") for fn in os.listdir(data_dir)):
+                return game_dir
+        except OSError:
+            pass
+    if os.path.isdir(os.path.join(game_dir, "dump")):
+        if os.path.isdir(os.path.join(game_dir, "dump", "db")) or os.path.isdir(os.path.join(game_dir, "dump", "mps")):
+            return game_dir
+    return None
+
+
+def _scan_wolf_binary_strings(blob: bytes, col: _OrderedTextCollector):
+    """安全扫描 Wolf RPG 未加密 .dat/.mps 中的 4 字节长度前缀 CP932/UTF-8 文本。"""
+    n = len(blob)
+    i = 0
+    while i + 5 < n:
+        slen = struct.unpack_from("<I", blob, i)[0]
+        if 3 <= slen <= 600 and i + 4 + slen <= n and blob[i + 4 + slen - 1] == 0:
+            raw = blob[i + 4 : i + 4 + slen - 1]
+            if b"\x00" not in raw and not any(b < 9 or (14 <= b < 32) for b in raw):
+                decoded = None
+                for enc in ("utf-8", "cp932"):
+                    try:
+                        decoded = raw.decode(enc)
+                        break
+                    except UnicodeDecodeError:
+                        continue
+                if decoded and _WOLF_HUMAN_TEXT_RE.search(decoded):
+                    col.add(decoded)
+                    i += 4 + slen
+                    continue
+        i += 1
+
+
+def extract_wolf(
+    game_dir: str,
+    log_cb: Callable[[str], None] | None = None,
+) -> Tuple[Dict[str, str], int, List[str]]:
+    if not _find_wolf_root(game_dir):
+        raise RuntimeError("未找到 Wolf RPG Editor 数据目录（Data/BasicData 或 dump/）")
+    col = _OrderedTextCollector()
+    warnings: List[str] = []
+    scanned = 0
+
+    # 1) WolfTrans dump 目录或 JSON 导出
+    for sub in ("dump", "Data/BasicData", "Data/MapData"):
+        d = os.path.join(game_dir, sub)
+        if not os.path.isdir(d):
+            continue
+        for root, _, files in os.walk(d):
+            for fn in sorted(files):
+                low = fn.lower()
+                full = os.path.join(root, fn)
+                if low.endswith(".json"):
+                    scanned += 1
+                    try:
+                        with open(full, "r", encoding="utf-8-sig") as f:
+                            obj = json.load(f)
+                        _walk_rpgm_terms(obj, col)
+                    except Exception as e:
+                        warnings.append(f"读取 {fn} 失败: {e}")
+                elif low.endswith(".txt") and sub == "dump":
+                    scanned += 1
+                    try:
+                        txt = _read_text_auto_encoding(full)
+                        for line in txt.splitlines():
+                            s = line.strip()
+                            if s and not s.startswith(("#", ";", "//", "---")):
+                                col.add(s)
+                    except Exception as e:
+                        warnings.append(f"读取 {fn} 失败: {e}")
+                elif low.endswith((".dat", ".mps")):
+                    scanned += 1
+                    try:
+                        with open(full, "rb") as f:
+                            _scan_wolf_binary_strings(f.read(), col)
+                    except Exception as e:
+                        warnings.append(f"扫描 {fn} 失败: {e}")
+
+    if not col.items:
+        data_dir = os.path.join(game_dir, "Data")
+        if os.path.isdir(data_dir) and any(fn.lower().endswith(".wolf") for fn in os.listdir(data_dir)):
+            warnings.append("检测到加密封包 Data/*.wolf，请先使用 WolfDec 解包或导入 MTool 导出的 JSON。")
+
+    if log_cb:
+        log_cb(f"[提取:Wolf RPG] 扫描 {scanned} 个数据文件，共提取 {len(col.items):,} 条原文。")
+    return col.items, scanned, warnings
+
+
+# ============================================================================
+# 8. Unity（BepInEx + XUnity.AutoTranslator 词典与 StreamingAssets 明文表）
+# ============================================================================
+def _unescape_xunity(s: str) -> str:
+    return (
+        s.replace("\\n", "\n")
+        .replace("\\r", "\r")
+        .replace("\\=", "=")
+        .replace("\\\\", "\\")
+    )
+
+
+def _find_unity_root(game_dir: str) -> str | None:
+    if os.path.isdir(os.path.join(game_dir, "BepInEx")):
+        return game_dir
+    if os.path.isfile(os.path.join(game_dir, "UnityPlayer.dll")):
+        return game_dir
+    try:
+        for fn in os.listdir(game_dir):
+            if fn.endswith("_Data") and os.path.isdir(os.path.join(game_dir, fn)):
+                sub = os.path.join(game_dir, fn)
+                if os.path.isdir(os.path.join(sub, "Managed")) or os.path.isfile(os.path.join(sub, "globalgamemanagers")):
+                    return game_dir
+    except OSError:
+        pass
+    return None
+
+
+def extract_unity(
+    game_dir: str,
+    log_cb: Callable[[str], None] | None = None,
+) -> Tuple[Dict[str, str], int, List[str]]:
+    if not _find_unity_root(game_dir):
+        raise RuntimeError("未识别为 Unity 游戏目录（缺少 *_Data/ 或 BepInEx/）")
+    col = _OrderedTextCollector()
+    warnings: List[str] = []
+    scanned = 0
+
+    # 1) 扫描 BepInEx/Translation/*/Text/*.txt（XUnity.AutoTranslator 标准格式 key=value）
+    tr_root = os.path.join(game_dir, "BepInEx", "Translation")
+    if os.path.isdir(tr_root):
+        for root, _, files in os.walk(tr_root):
+            for fn in sorted(files):
+                if not fn.lower().endswith(".txt"):
+                    continue
+                scanned += 1
+                full = os.path.join(root, fn)
+                try:
+                    with open(full, "r", encoding="utf-8-sig", errors="replace") as f:
+                        for raw_line in f:
+                            line = raw_line.rstrip("\r\n")
+                            if not line or line.startswith("//") or line.startswith("#"):
+                                continue
+                            # 按未转义的 '=' 切分
+                            parts = re.split(r"(?<!\\)=", line, maxsplit=1)
+                            orig = _unescape_xunity(parts[0])
+                            if orig.strip():
+                                col.add(orig)
+                except Exception as e:
+                    warnings.append(f"读取 {fn} 失败: {e}")
+
+    # 2) 扫描 *_Data/StreamingAssets 下的明文 JSON 文本表
+    for fn in sorted(os.listdir(game_dir)):
+        if not fn.endswith("_Data"):
+            continue
+        sa = os.path.join(game_dir, fn, "StreamingAssets")
+        if not os.path.isdir(sa):
+            continue
+        for root, _, files in os.walk(sa):
+            for sfn in sorted(files):
+                if not sfn.lower().endswith(".json"):
+                    continue
+                full = os.path.join(root, sfn)
+                if os.path.getsize(full) > 10 * 1024 * 1024:
+                    continue
+                scanned += 1
+                try:
+                    with open(full, "r", encoding="utf-8-sig") as f:
+                        obj = json.load(f)
+                    _walk_rpgm_terms(obj, col)
+                except Exception as e:
+                    warnings.append(f"读取 {sfn} 失败: {e}")
+
+    if not col.items:
+        warnings.append(
+            "Unity 游戏文本若打包在 .assets/IL2CPP 中，可先安装 BepInEx + XUnity.AutoTranslator 生成文本词典，或导入 MTool JSON 翻译后一键导出 XUnity 词典。"
+        )
+
+    if log_cb:
+        log_cb(f"[提取:Unity] 扫描 {scanned} 个文本/词典文件，共提取 {len(col.items):,} 条原文。")
+    return col.items, scanned, warnings
+
+
+# ============================================================================
 # 统一自动识别与导出入口
 # ============================================================================
 def detect_extractable_engine(game_dir: str) -> str:
@@ -782,18 +1499,34 @@ def detect_extractable_engine(game_dir: str) -> str:
     if _find_rpgm_data_dir(game_dir):
         return "rpgm_mv_mz"
 
-    # 3) TyranoBuilder / TyranoScript
+    # 3) RPG Maker XP / VX / VX Ace (Ruby Marshal)
+    if _find_rpgm_ruby_data_dir(game_dir):
+        return "rpgm_ruby"
+
+    # 4) Kirikiri / KAG（优先于 Tyrano 判断，因要求 Kirikiri 专属特征）
+    if _find_kirikiri_ks_dir(game_dir):
+        return "kirikiri"
+
+    # 5) TyranoBuilder / TyranoScript
     if _find_tyrano_dir(game_dir):
         return "tyrano"
 
-    # 4) Twine / SugarCube
+    # 6) Twine / SugarCube
     if _find_twine_html(game_dir):
         return "twine"
 
+    # 7) Wolf RPG Editor
+    if _find_wolf_root(game_dir):
+        return "wolf"
+
+    # 8) Unity (BepInEx / StreamingAssets)
+    if _find_unity_root(game_dir):
+        return "unity"
+
     raise RuntimeError(
         f"未识别到支持直接提取原文的游戏引擎: {game_dir}\n"
-        "当前支持原生提取：Ren'Py、RPG Maker MV/MZ、TyranoBuilder、Twine。\n"
-        "若是 Unity / RPG Maker XP & VX Ace / 加密打包游戏，可导入 MTool 导出的 ManualTransFile.json 进行翻译。"
+        "当前支持原生提取：Ren'Py、RPG Maker MV/MZ、RPG Maker XP/VX/VX Ace、Kirikiri、TyranoBuilder、Twine、Wolf RPG、Unity。\n"
+        "若是其他加密打包游戏，可导入 MTool 导出的 ManualTransFile.json 进行翻译。"
     )
 
 
@@ -805,15 +1538,24 @@ def extract_from_game_dir(
     game_dir = os.path.abspath(game_dir)
     engine = detect_extractable_engine(game_dir)
     game_name = _safe_game_stem(game_dir)
+    speakers: Dict[str, str] = {}
 
     if engine == "renpy":
-        items, scanned, warnings = extract_renpy(game_dir, log_cb=log_cb)
+        items, scanned, warnings = extract_renpy(game_dir, log_cb=log_cb, speakers_out=speakers)
     elif engine == "rpgm_mv_mz":
-        items, scanned, warnings = extract_rpgm_mv_mz(game_dir, log_cb=log_cb)
+        items, scanned, warnings = extract_rpgm_mv_mz(game_dir, log_cb=log_cb, speakers_out=speakers)
+    elif engine == "rpgm_ruby":
+        items, scanned, warnings = extract_rpgm_ruby(game_dir, log_cb=log_cb)
+    elif engine == "kirikiri":
+        items, scanned, warnings = extract_kirikiri(game_dir, log_cb=log_cb, speakers_out=speakers)
     elif engine == "tyrano":
         items, scanned, warnings = extract_tyrano(game_dir, log_cb=log_cb)
     elif engine == "twine":
         items, scanned, warnings = extract_twine(game_dir, log_cb=log_cb)
+    elif engine == "wolf":
+        items, scanned, warnings = extract_wolf(game_dir, log_cb=log_cb)
+    elif engine == "unity":
+        items, scanned, warnings = extract_unity(game_dir, log_cb=log_cb)
     else:
         raise RuntimeError(f"不支持的引擎: {engine}")
 
@@ -834,6 +1576,13 @@ def extract_from_game_dir(
         json.dump(items, f, ensure_ascii=False, indent=2)
     os.replace(tmp, out_json_path)
 
+    meta_path: str | None = None
+    if speakers:
+        stem, _ = os.path.splitext(out_json_path)
+        meta_path = stem + ".meta.json"
+        with open(meta_path, "w", encoding="utf-8") as mf:
+            json.dump({"engine": engine, "speakers": speakers}, mf, ensure_ascii=False, indent=2)
+
     return ExtractResult(
         engine=engine,
         game_name=game_name,
@@ -841,17 +1590,22 @@ def extract_from_game_dir(
         extracted_count=len(items),
         files_scanned=scanned,
         warnings=warnings,
+        meta_json_path=meta_path,
     )
 
 
 def main():
-    ap = argparse.ArgumentParser(description="原生游戏原文提取器（Ren'Py / RPG Maker MV&MZ / Tyrano / Twine，兼容 MTool JSON 格式）")
+    ap = argparse.ArgumentParser(
+        description="原生游戏原文提取器（Ren'Py / RPGM MV&MZ / RPGM XP&VX&Ace / Kirikiri / Tyrano / Twine / Wolf / Unity）"
+    )
     ap.add_argument("game_dir", help="游戏根目录路径")
     ap.add_argument("--out", default=None, help="输出 JSON 路径（默认 00_input/<游戏名>_extracted.json）")
     args = ap.parse_args()
 
     res = extract_from_game_dir(args.game_dir, out_json_path=args.out, log_cb=lambda m: print(m, flush=True))
     print(f"[OK] 引擎={res.engine} | 扫描={res.files_scanned} 文件 | 提取={res.extracted_count:,} 条 -> {res.out_json_path}")
+    if res.meta_json_path:
+        print(f"[OK] 侧车说话人元数据: {res.meta_json_path}")
     for w in res.warnings:
         print(f"[WARN] {w}")
 

@@ -16,5 +16,32 @@ jobs:
           python-version: "3.10"
       - name: Install dependencies
         run: python -m pip install --upgrade pip && pip install -r requirements.txt
+      - name: Privacy and secret hygiene check
+        shell: pwsh
+        run: |
+          @'
+          import json, re, subprocess, sys
+          files = subprocess.check_output(['git', '-c', 'core.quotepath=false', 'ls-files'], text=True, encoding='utf-8').splitlines()
+          forbidden_paths = [f for f in files if f.lower() in ('handoff.md',) or (f.startswith(('00_input/', '40_work/', '50_output/', '60_logs/')) and f.endswith(('.json', '.jsonl', '.txt', '.log')))]
+          if forbidden_paths:
+              print('FORBIDDEN TRACKED FILES:', forbidden_paths)
+              sys.exit(1)
+          patterns = [r'C:\\Users\\', r'C:/Users/', r'D:\\TranslateModel', r'sk-[A-Za-z0-9]{20,}', r'ghp_[A-Za-z0-9]{20,}', r'github_pat_[A-Za-z0-9_]{20,}']
+          hits = []
+          for f in files:
+              if f.startswith('.github/workflows/'):
+                  continue
+              txt = open(f, 'r', encoding='utf-8', errors='ignore').read()
+              for pat in patterns:
+                  if re.search(pat, txt):
+                      hits.append((f, pat))
+          cfg = json.load(open('config.json', 'r', encoding='utf-8'))
+          if (cfg.get('external_api_key') or '').strip():
+              hits.append(('config.json', 'non-empty external_api_key'))
+          if hits:
+              print('HYGIENE VIOLATIONS:', hits)
+              sys.exit(1)
+          print(f'[OK] Hygiene check passed across {len(files)} tracked files.')
+          '@ | python -
       - name: Run unit tests
         run: python -m unittest discover -s tests -v

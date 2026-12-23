@@ -40,6 +40,7 @@ from .deployer import (
 from .detector import scan_entries
 from .extractor import detect_extractable_engine, extract_from_game_dir
 from .glossary import Glossary, LANG_DISPLAY_ZH
+from .memory import load_translation_memory, parse_memory_paths
 from .patcher import (
     build_patches_for_output,
     detect_game_engine,
@@ -47,12 +48,18 @@ from .patcher import (
     pick_latest_translated_json,
     uninstall_patch_from_game,
 )
+from .proofreader import open_proofreader_window
 from .server import LlamaServer, query_gpu_vram_mb
 from .translator import (
+    build_context_map,
     load_checkpoint,
+    load_speaker_metadata,
     pick_default_input,
+    refine_failed_with_external_api,
+    resolve_external_api_key,
     run_batch_async,
     sha256_file_short,
+    test_external_api_connection,
     text_hash,
 )
 
@@ -70,10 +77,10 @@ USER_MANUAL_TEXT = """【一、什么是“基地车模式”？】
 
 【二、两种使用流程（参照 MTool 思路开发，支持原生一条龙与兼容导入）】
 
-  ★ 方式 A：一条龙全自动汉化（适用 Ren'Py / RPG Maker MV&MZ / Tyrano / Twine）
+  ★ 方式 A：一条龙全自动汉化（适用 Ren'Py / RPG Maker MV&MZ / Kirikiri / Tyrano / Twine / Wolf / Unity 等）
     第 1 步（仅首次）：点击「一键展开部署」，自动识别显卡并从最快镜像下载推理引擎与 HY-MT1.5 模型。
     第 2 步：在下方第 3 栏选中「游戏根目录」，直接点击「一条龙汉化（提取→翻译→打补丁）」：
-      • 自动提取纯净原文到 00_input\\（自动跳过 Ren'Py 的 tl/ 多语包与 RPG Maker 的插件代码）；
+      • 自动提取纯净原文到 00_input\\（自动跳过 Ren'Py 的 tl/ 多语包与 RPG Maker 的插件代码，并生成侧车说话人元数据）；
       • 自动识别游戏第一源语言（英/日等）并高速并发翻译；
       • 翻完自动向游戏目录安装无损中文补丁，并生成 uninstall_zh_patch.bat 一键还原脚本。
 
@@ -81,6 +88,12 @@ USER_MANUAL_TEXT = """【一、什么是“基地车模式”？】
     第 1 步：可将 MTool 导出的 ManualTransFile.json（或其他 {原文: 原文} JSON）放入 00_input\\。
     第 2 步：在第 2 栏选中该 JSON → 点击「开始翻译」（自动跳过西语/已有中文/代码，支持随时停止与断点续跑）。
     第 3 步：译文输出在 50_output\\*.zh.json，既可在第 3 栏一键安装为本地无损补丁，也可直接导回 MTool 使用。
+
+  ★ 进阶能力（增量升级 / 上下文增强 / 混合 API / 译文校对热更新）
+    • 游戏版本升级迁移：在第 2 栏「旧版译文复用」中选入旧版 .zh.json，只翻新增与改动句，几秒完成新版汉化；
+    • 上下文增强模式：勾选「上下文增强（说话人+前文）」后自动携带说话人与前 2 句上下文，显著改善口吻与人称连贯性；
+    • 外部 API 混合模式：点击「外部 API / 混合模式...」可配置 Ollama / 局域网 / 云端 OpenAI 兼容接口，支持仅对本地质检失败的疑难长句做二段精修（hybrid）或全程外接（external）；
+    • 译文校对与热更新：点击第 3 栏「译文校对与热更新」，按占位符/失败复核/长度异常/关键字快速修改译文，并一键热更新到游戏目录无需重翻。
 
 【三、术语表（glossary.json）怎么用？】
 点击界面下方「编辑术语表」即可修改根目录下的 glossary.json：
@@ -127,25 +140,22 @@ ENGINE_GUIDE_TEXT = """【支持的游戏引擎类型与补丁工作原理】
 • 如何还原：双击游戏根目录生成的 uninstall_zh_patch.bat，会自动恢复原版 index.html.zh_bak 并删除补丁文件。
 
 ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
-3. NW.js — 通用 HTML5 / Twine / TyranoBuilder / PixiJS / Canvas2D
+3. NW.js — 通用 HTML5 / TyranoBuilder / 独立 Twine HTML
 ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
-• 如何判断：游戏根目录有 package.json + index.html，基于网页 DOM 或 Canvas/PixiJS 渲染的 NW.js 游戏。
-• 原文提取：支持 TyranoBuilder（data\\scenario\\*.ks）与 Twine/SugarCube（<tw-passagedata>）原生提取；其余混淆压缩的纯 JS 游戏可导入 MTool 导出的原文 JSON 配合翻译与打补丁。
+• 如何判断：NW.js 游戏（含 package.json + index.html），或文件夹内独立的单文件 Twine HTML（含 <tw-storydata>）。
+• 原文提取：支持 TyranoBuilder（data\\scenario\\*.ks）与 Twine/SugarCube（<tw-passagedata>）原生提取。
 • 补丁原理：
-  • 同样通过无损注入 zh_patch_nwjs.js，自动识别为非 RPG Maker 环境后启用：
-    - DOM MutationObserver：实时翻译网页文字节点、按钮值、标题与悬浮提示；
-    - Canvas2D (fillText / strokeText) 与 PIXI.Text 挂钩：覆盖画布渲染文本；
-    - 注入中文字体回退样式。
-• 如何还原：双击游戏根目录的 uninstall_zh_patch.bat 一键恢复。
+  • TyranoBuilder：专用运行时挂钩 TYRANO.kag（text / glink / ptext / button / chara_ptext），在打字机输出前精准替换为中文；
+  • 独立单文件 Twine HTML：自动采用内联词典注入（规避浏览器 file:// CORS 限制）并挂钩 SugarCube :passagerender 事件，原文件备份为 *.zh_bak；
+  • 通用 HTML5：DOM MutationObserver + Canvas2D + PIXI.Text + 中文字体回退。
 
 ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
-4. 其他引擎（Unity / RPG Maker XP / VX / VX Ace 等）
+4. 扩展引擎原生支持（Kirikiri / RPGM XP-VX-Ace / Wolf RPG / Unity）
 ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
-• 本工具完整兼容 MTool 导出的 ManualTransFile.json，可高速生成 *.zh.json；
-• 译文回填方式：
-  - 可直接导回 MTool 加载使用；
-  - Unity 游戏：也可配合 BepInEx + XUnity.AutoTranslator 导入本地文本词典；
-  - RPG Maker XP / VX / VX Ace（.rvdata2 加密包）：也可用 Translator++ 导入 *.zh.json 重新打包。
+• Kirikiri / KAG（.ks）：自动识别 UTF-16LE / Shift-JIS / UTF-8 剧本提取，回写保留所有 [l]/[p]/[r]/[ruby] 标签并按清单备份 .zh_bak，支持纯 Python 一键还原。
+• RPG Maker XP / VX / VX Ace（.rxdata / .rvdata / .rvdata2）：纯 Python 安全无执行 Ruby Marshal 4.8 解析提取（跳过 @note 与脚本），导出 zh_patch.json + zh_patch_rgss.rb 无损挂钩脚本（不破坏原版二进制数据）。
+• Wolf RPG Editor：支持已解包 JSON / WolfTrans dump / .dat & .mps 安全扫描提取，支持 JSON 表无损备份回写与 zh_patch.json 导出。
+• Unity（BepInEx + XUnity.AutoTranslator）：支持提取 BepInEx\\Translation 词典与 StreamingAssets 明文表，安装补丁时直接导出标准 XUnity 词典到 BepInEx\\Translation\\zh\\Text\\_LocalGameTranslator.txt（完整转义 = 与换行）。
 """
 
 
@@ -316,6 +326,14 @@ class TranslatorApp:
         ttk.Entry(f_row, textvariable=self.input_var).pack(side=tk.LEFT, fill=tk.X, expand=True, padx=6)
         ttk.Button(f_row, text="浏览...", command=self._browse_input).pack(side=tk.LEFT)
 
+        tm_row = ttk.Frame(c2)
+        tm_row.pack(fill=tk.X, pady=(5, 0))
+        ttk.Label(tm_row, text="旧版译文(升级复用):").pack(side=tk.LEFT)
+        self.reuse_tm_var = tk.StringVar(value=self.cfg.reuse_memory_path or "")
+        ttk.Entry(tm_row, textvariable=self.reuse_tm_var).pack(side=tk.LEFT, fill=tk.X, expand=True, padx=6)
+        ttk.Button(tm_row, text="选择旧译文...", command=self._browse_reuse_tm).pack(side=tk.LEFT, padx=(0, 4))
+        ttk.Button(tm_row, text="清除", width=5, command=lambda: self.reuse_tm_var.set("")).pack(side=tk.LEFT)
+
         opt_row = ttk.Frame(c2)
         opt_row.pack(fill=tk.X, pady=(6, 0))
         # 先 pack 右侧操作按钮，确保永不被左侧选项挤掉
@@ -339,9 +357,23 @@ class TranslatorApp:
         ).pack(side=tk.LEFT, padx=(4, 12))
 
         self.skip_sec_var = tk.BooleanVar(value=self.cfg.skip_secondary_languages)
-        ttk.Checkbutton(opt_row, text="仅翻第一语言（自动跳过西班牙语等副语言包）", variable=self.skip_sec_var).pack(
+        ttk.Checkbutton(opt_row, text="仅翻第一语言（自动跳过副语言包）", variable=self.skip_sec_var).pack(
             side=tk.LEFT
         )
+
+        adv_row = ttk.Frame(c2)
+        adv_row.pack(fill=tk.X, pady=(5, 0))
+        self.btn_api_cfg = ttk.Button(adv_row, text="外部 API / 混合模式...", command=self._open_api_dialog)
+        self.btn_api_cfg.pack(side=tk.RIGHT)
+        self.api_mode_lbl_var = tk.StringVar(value=self._format_api_mode_label())
+        ttk.Label(adv_row, textvariable=self.api_mode_lbl_var, style="Sub.TLabel").pack(side=tk.RIGHT, padx=(0, 8))
+
+        self.context_mode_var = tk.BooleanVar(value=bool(self.cfg.context_mode))
+        ttk.Checkbutton(
+            adv_row,
+            text="上下文增强模式（携带说话人与前文，质量优先）",
+            variable=self.context_mode_var,
+        ).pack(side=tk.LEFT)
 
         prog_row = ttk.Frame(c2)
         prog_row.pack(fill=tk.X, pady=(8, 0))
@@ -351,7 +383,7 @@ class TranslatorApp:
         ttk.Label(prog_row, textvariable=self.status_var, style="Sub.TLabel").pack(anchor=tk.W, pady=(3, 0))
 
         # ==================== 卡片 3：原生原文提取 + 一条龙 + 补丁安装 ====================
-        c3 = ttk.LabelFrame(main, text=" 3. 游戏目录：原文提取 · 一条龙汉化 · 无损补丁安装（Ren'Py / NW.js） ", padding=10)
+        c3 = ttk.LabelFrame(main, text=" 3. 游戏目录：原文提取 · 一条龙汉化 · 校对热更新 · 无损补丁 ", padding=10)
         c3.pack(fill=tk.X, pady=(0, 8))
 
         g_row = ttk.Frame(c3)
@@ -364,7 +396,9 @@ class TranslatorApp:
 
         hint_row = ttk.Frame(c3)
         hint_row.pack(fill=tk.X, pady=(4, 0))
-        self.engine_hint_var = tk.StringVar(value="选择游戏根目录后自动识别引擎（支持 Ren'Py / RPG Maker MV&MZ / Tyrano / Twine 一条龙汉化）")
+        self.engine_hint_var = tk.StringVar(
+            value="支持 Ren'Py / RPGM MV&MZ&Ace / Kirikiri / Tyrano / Twine / Wolf / Unity(XUnity)"
+        )
         ttk.Label(hint_row, textvariable=self.engine_hint_var, style="Sub.TLabel").pack(anchor=tk.W)
 
         p_row1 = ttk.Frame(c3)
@@ -381,6 +415,7 @@ class TranslatorApp:
 
         p_row2 = ttk.Frame(c3)
         p_row2.pack(fill=tk.X, pady=(5, 0))
+        ttk.Button(p_row2, text="译文校对与热更新", command=self._open_proofreader).pack(side=tk.LEFT, padx=(0, 6))
         ttk.Button(p_row2, text="导出便携补丁包", command=self._export_patch_pkg).pack(side=tk.LEFT, padx=(0, 6))
         ttk.Button(p_row2, text="编辑术语表", command=lambda: _open_path(os.path.join(ROOT, "glossary.json"))).pack(
             side=tk.LEFT, padx=(0, 6)
@@ -426,6 +461,7 @@ class TranslatorApp:
             self.btn_oneclick_all.configure(state=st)
             self.btn_extract.configure(state=st)
             self.btn_install_patch.configure(state=st)
+            self.btn_api_cfg.configure(state=st)
             self.btn_cancel_deploy.configure(state=tk.NORMAL if (busy and mode == "deploy") else tk.DISABLED)
             self.btn_stop.configure(state=tk.NORMAL if (busy and mode == "translate") else tk.DISABLED)
 
@@ -511,15 +547,123 @@ class TranslatorApp:
         if path:
             self.input_var.set(path)
 
+    def _format_api_mode_label(self) -> str:
+        mode = (self.cfg.api_mode or "local").lower()
+        model = (self.cfg.external_api_model or "").strip()
+        if mode == "hybrid":
+            return f"推理通道: 本地+混合精修 ({model or '未配模型'})"
+        if mode == "external":
+            return f"推理通道: 外部 API ({model or '未配模型'})"
+        return "推理通道: 纯本地 HY-MT1.5"
+
+    def _browse_reuse_tm(self):
+        path = filedialog.askopenfilename(
+            title="选择旧版本已翻译 .zh.json（增量升级复用记忆库）",
+            initialdir=OUTPUT_DIR if os.path.isdir(OUTPUT_DIR) else ROOT,
+            filetypes=[("JSON 文件", "*.json"), ("所有文件", "*.*")],
+        )
+        if path:
+            cur = self.reuse_tm_var.get().strip()
+            self.reuse_tm_var.set(f"{cur};{path}" if cur and path not in cur else path)
+
+    def _open_proofreader(self):
+        gd = self.game_dir_var.get().strip() or None
+        open_proofreader_window(self.root, initial_json=None, initial_game_dir=gd, log_cb=self._log)
+
+    def _open_api_dialog(self):
+        win = tk.Toplevel(self.root)
+        win.title("外部 OpenAI 兼容 API / 混合精修模式设置")
+        win.geometry("560x340")
+        win.resizable(False, False)
+        win.transient(self.root)
+        win.grab_set()
+
+        cfg = load_config()
+        frm = ttk.Frame(win, padding=14)
+        frm.pack(fill=tk.BOTH, expand=True)
+
+        ttk.Label(
+            frm,
+            text="支持 Ollama / LM Studio / vLLM / DeepSeek / OpenAI 等任意 OpenAI 兼容接口。\n密钥仅保存在本地 config.json（亦可留空使用环境变量 OPENAI_API_KEY）。",
+            style="Sub.TLabel",
+        ).pack(anchor=tk.W, pady=(0, 10))
+
+        mode_var = tk.StringVar(value=cfg.api_mode or "local")
+        r_mode = ttk.Frame(frm)
+        r_mode.pack(fill=tk.X, pady=4)
+        ttk.Label(r_mode, text="推理模式:", width=12).pack(side=tk.LEFT)
+        ttk.Radiobutton(r_mode, text="纯本地 (local)", variable=mode_var, value="local").pack(side=tk.LEFT, padx=(0, 10))
+        ttk.Radiobutton(r_mode, text="混合精修异常句 (hybrid)", variable=mode_var, value="hybrid").pack(side=tk.LEFT, padx=(0, 10))
+        ttk.Radiobutton(r_mode, text="全程外部 (external)", variable=mode_var, value="external").pack(side=tk.LEFT)
+
+        url_var = tk.StringVar(value=cfg.external_api_base_url or "")
+        r_url = ttk.Frame(frm)
+        r_url.pack(fill=tk.X, pady=4)
+        ttk.Label(r_url, text="Base URL:", width=12).pack(side=tk.LEFT)
+        ttk.Entry(r_url, textvariable=url_var).pack(side=tk.LEFT, fill=tk.X, expand=True)
+
+        model_var = tk.StringVar(value=cfg.external_api_model or "")
+        r_mod = ttk.Frame(frm)
+        r_mod.pack(fill=tk.X, pady=4)
+        ttk.Label(r_mod, text="模型名称:", width=12).pack(side=tk.LEFT)
+        ttk.Entry(r_mod, textvariable=model_var).pack(side=tk.LEFT, fill=tk.X, expand=True)
+
+        key_var = tk.StringVar(value=cfg.external_api_key or "")
+        r_key = ttk.Frame(frm)
+        r_key.pack(fill=tk.X, pady=4)
+        ttk.Label(r_key, text="API Key:", width=12).pack(side=tk.LEFT)
+        ttk.Entry(r_key, textvariable=key_var, show="*").pack(side=tk.LEFT, fill=tk.X, expand=True)
+
+        conc_var = tk.StringVar(value=str(cfg.external_api_concurrency or 4))
+        r_conc = ttk.Frame(frm)
+        r_conc.pack(fill=tk.X, pady=4)
+        ttk.Label(r_conc, text="外部并发数:", width=12).pack(side=tk.LEFT)
+        ttk.Spinbox(r_conc, from_=1, to=16, textvariable=conc_var, width=8).pack(side=tk.LEFT)
+        ttk.Label(r_conc, text="  示例: http://127.0.0.1:11434/v1  |  qwen2.5:7b", style="Sub.TLabel").pack(side=tk.LEFT)
+
+        test_lbl_var = tk.StringVar(value="")
+        ttk.Label(frm, textvariable=test_lbl_var, style="Sub.TLabel").pack(anchor=tk.W, pady=(8, 4))
+
+        def _test_conn():
+            test_lbl_var.set("正在测试外部 API 连通性...")
+            u, k, m = url_var.get().strip(), key_var.get().strip(), model_var.get().strip()
+
+            def _w():
+                ok, msg = test_external_api_connection(u, k, m)
+                win.after(0, lambda: test_lbl_var.set(("[OK] " if ok else "[ERR] ") + msg))
+
+            threading.Thread(target=_w, daemon=True).start()
+
+        def _save_api():
+            cfg.api_mode = mode_var.get()
+            cfg.external_api_base_url = url_var.get().strip()
+            cfg.external_api_model = model_var.get().strip()
+            cfg.external_api_key = key_var.get().strip()
+            try:
+                cfg.external_api_concurrency = max(1, min(16, int(conc_var.get())))
+            except ValueError:
+                cfg.external_api_concurrency = 4
+            save_config(cfg)
+            self.cfg = cfg
+            self.api_mode_lbl_var.set(self._format_api_mode_label())
+            self._log(f"[API设置] 已保存推理通道: mode={cfg.api_mode}, model={cfg.external_api_model or '(本地)'}")
+            win.destroy()
+
+        btns = ttk.Frame(frm)
+        btns.pack(fill=tk.X, pady=(10, 0))
+        ttk.Button(btns, text="测试连通性", command=_test_conn).pack(side=tk.LEFT)
+        ttk.Button(btns, text="保存设置", style="Primary.TButton", command=_save_api).pack(side=tk.RIGHT)
+        ttk.Button(btns, text="取消", command=win.destroy).pack(side=tk.RIGHT, padx=(0, 6))
+
     def _browse_game_dir(self):
-        d = filedialog.askdirectory(title="选择游戏根目录（含 game/ 或 package.json）")
+        d = filedialog.askdirectory(title="选择游戏根目录")
         if d:
             self.game_dir_var.set(d)
 
     def _on_game_dir_changed(self, *_args):
         d = self.game_dir_var.get().strip()
         if not d or not os.path.isdir(d):
-            self.engine_hint_var.set("选择游戏根目录后自动识别引擎（支持 Ren'Py / RPG Maker MV&MZ / Tyrano / Twine 一条龙汉化）")
+            self.engine_hint_var.set("支持 Ren'Py / RPGM MV&MZ&Ace / Kirikiri / Tyrano / Twine / Wolf / Unity(XUnity)")
             return
         ext_eng = None
         try:
@@ -535,16 +679,20 @@ class TranslatorApp:
         eng_labels = {
             "renpy": "Ren'Py",
             "rpgm_mv_mz": "RPG Maker MV/MZ (NW.js)",
+            "rpgm_ruby": "RPG Maker XP/VX/VX Ace (RGSS)",
+            "kirikiri": "Kirikiri / KAG (.ks)",
             "tyrano": "TyranoBuilder (NW.js)",
-            "twine": "Twine (NW.js)",
+            "twine": "Twine / SugarCube",
+            "wolf": "Wolf RPG Editor",
+            "unity": "Unity (BepInEx + XUnity)",
         }
         if ext_eng and patch_eng:
             self.engine_hint_var.set(f"已识别: {eng_labels.get(ext_eng, ext_eng)} — 支持一条龙（原文提取 + 翻译 + 无损补丁）")
         elif patch_eng:
             rel = os.path.relpath(target, d) if os.path.isfile(target) else os.path.basename(target)
-            self.engine_hint_var.set(f"已识别: {patch_eng.upper()} ({rel}) — 支持无损打补丁（兼容导入 MTool JSON 翻译）")
+            self.engine_hint_var.set(f"已识别: {eng_labels.get(patch_eng, patch_eng.upper())} ({rel}) — 支持无损打补丁（兼容导入 MTool JSON 翻译）")
         else:
-            self.engine_hint_var.set("未识别为 Ren'Py 或 NW.js 目录，请确认选择了游戏根目录")
+            self.engine_hint_var.set("未识别为已知引擎目录，请确认选择了游戏根目录")
 
     # -------------------- 动作 1：基地车展开部署 --------------------
     def _start_deploy(self):
@@ -656,13 +804,24 @@ class TranslatorApp:
 
         threading.Thread(target=_worker, daemon=True).start()
 
-    def _start_oneclick_pipeline(self):
-        """一条龙全自动：从游戏目录提取原文 -> 本地高速翻译 -> 自动安装无损中文补丁。"""
-        if self.is_busy:
-            return
+    def _check_backend_ready(self) -> bool:
+        cfg = load_config()
+        if cfg.api_mode == "external":
+            if not cfg.external_api_base_url or not cfg.external_api_model:
+                messagebox.showwarning("外部 API 未配置", "当前处于外部 API 模式，请先点击「外部 API / 混合模式...」填写 Base URL 与模型名称。")
+                return False
+            return True
         llama_ok, model_ok, _ = check_ready()
         if not (llama_ok and model_ok):
-            messagebox.showwarning("环境未就绪", "请先点击「一键展开部署」下载推理引擎与翻译模型。")
+            messagebox.showwarning("环境未就绪", "请先点击「一键展开部署」下载推理引擎与翻译模型（或在「外部 API / 混合模式...」切换全程外部 API）。")
+            return False
+        return True
+
+    def _start_oneclick_pipeline(self):
+        """一条龙全自动：从游戏目录提取原文 -> 本地/混合高速翻译 -> 自动安装无损中文补丁。"""
+        if self.is_busy:
+            return
+        if not self._check_backend_ready():
             return
         game_dir = self.game_dir_var.get().strip()
         if not game_dir or not os.path.isdir(game_dir):
@@ -673,9 +832,7 @@ class TranslatorApp:
     def _start_translate(self):
         if self.is_busy:
             return
-        llama_ok, model_ok, _ = check_ready()
-        if not (llama_ok and model_ok):
-            messagebox.showwarning("环境未就绪", "请先点击「一键展开部署」下载推理引擎与翻译模型。")
+        if not self._check_backend_ready():
             return
         src_path = self.input_var.get().strip()
         if not src_path or not os.path.isfile(src_path):
@@ -702,9 +859,12 @@ class TranslatorApp:
                     self._log(f"[一条龙 1/3] 原文提取完成（{ext_res.extracted_count:,} 条）-> {cur_src}")
 
                 cfg = load_config()
-                cfg.model_path = model_rel
+                if model_rel:
+                    cfg.model_path = model_rel
                 cfg.source_lang = self.lang_var.get()
                 cfg.skip_secondary_languages = self.skip_sec_var.get()
+                cfg.context_mode = self.context_mode_var.get()
+                cfg.reuse_memory_path = self.reuse_tm_var.get().strip()
                 save_config(cfg)
 
                 t_all = time.time()
@@ -733,6 +893,8 @@ class TranslatorApp:
                 review_path = os.path.join(LOGS_DIR, f"{safe_stem}_review.txt")
 
                 done_map = load_checkpoint(ckpt_path)
+                tm = load_translation_memory(parse_memory_paths(cfg.reuse_memory_path))
+                tm_hits = 0
                 exact_hits = 0
                 todo_items = []
                 seen_hash = set()
@@ -744,12 +906,25 @@ class TranslatorApp:
                     h = text_hash(k)
                     if h in done_map or h in seen_hash:
                         continue
+                    if tm.size > 0:
+                        tm_val = tm.lookup(k)
+                        if tm_val is not None:
+                            done_map[h] = tm_val
+                            tm_hits += 1
+                            seen_hash.add(h)
+                            continue
                     seen_hash.add(h)
                     todo_items.append((h, k))
 
+                context_map = None
+                if cfg.context_mode:
+                    spk_meta = load_speaker_metadata(cur_src)
+                    context_map = build_context_map(keys, scan.to_translate_indices, spk_meta, cfg.context_window_size)
+
+                model_lbl = cfg.external_api_model if cfg.api_mode == "external" else os.path.basename(cfg.model_abs_path)
                 self._log(
-                    f"[计划] 模型={os.path.basename(cfg.model_abs_path)} | 已有断点={len(done_map):,} | "
-                    f"精确术语={exact_hits:,} | 本次待翻={len(todo_items):,}"
+                    f"[计划] 模式={cfg.api_mode} | 模型={model_lbl} | 上下文增强={'开' if cfg.context_mode else '关'} | "
+                    f"已有断点={len(done_map)-tm_hits:,} | 旧版复用={tm_hits:,} | 精确术语={exact_hits:,} | 本次待翻={len(todo_items):,}"
                 )
 
                 run_stats = {
@@ -757,23 +932,19 @@ class TranslatorApp:
                     "tokens": 0, "batch_total": 0, "batch_aligned": 0,
                 }
                 failed_reviews = []
+                ext_refined_ok = 0
+
+                def _prog(done_n, tot_n, epm, tps, rem_s, line):
+                    pct = done_n * 100.0 / max(tot_n, 1)
+                    self._set_progress(pct, line)
 
                 if todo_items:
-                    with LlamaServer(cfg) as srv:
-                        eff = srv.effective_parallel()
-                        conc = cfg.concurrency if cfg.concurrency > 0 else eff
-                        conc = min(conc, eff)
-                        vram = query_gpu_vram_mb()
-                        v_txt = f"，实时显存 {vram[1]-vram[0]}/{vram[1]} MiB" if vram else ""
-                        self._log(f"[引擎就绪] 并发槽={eff}，短句微包={cfg.micro_batch_size}条{v_txt}")
-
-                        def _prog(done_n, tot_n, epm, tps, rem_s, line):
-                            pct = done_n * 100.0 / max(tot_n, 1)
-                            self._set_progress(pct, line)
-
+                    if cfg.api_mode == "external":
+                        conc = max(1, min(32, int(cfg.external_api_concurrency or 4)))
+                        self._log(f"[外部 API] 启动外部推理通道 ({cfg.external_api_model}，并发={conc})")
                         new_res, failed_reviews, run_stats = asyncio.run(
                             run_batch_async(
-                                srv.base_url,
+                                cfg.external_api_base_url,
                                 todo_items,
                                 scan.primary_lang,
                                 glossary,
@@ -783,9 +954,61 @@ class TranslatorApp:
                                 progress_cb=_prog,
                                 log_cb=self._log,
                                 cancel_event=self.cancel_event,
+                                context_map=context_map,
+                                is_external=True,
+                                api_key=resolve_external_api_key(cfg),
+                                model_name=cfg.external_api_model,
                             )
                         )
                         done_map.update(new_res)
+                    else:
+                        with LlamaServer(cfg) as srv:
+                            eff = srv.effective_parallel()
+                            conc = cfg.concurrency if cfg.concurrency > 0 else eff
+                            conc = min(conc, eff)
+                            vram = query_gpu_vram_mb()
+                            v_txt = f"，实时显存 {vram[1]-vram[0]}/{vram[1]} MiB" if vram else ""
+                            mode_txt = "上下文增强模式" if cfg.context_mode else f"短句微包={cfg.micro_batch_size}条"
+                            self._log(f"[引擎就绪] 并发槽={eff}，{mode_txt}{v_txt}")
+
+                            new_res, failed_reviews, run_stats = asyncio.run(
+                                run_batch_async(
+                                    srv.base_url,
+                                    todo_items,
+                                    scan.primary_lang,
+                                    glossary,
+                                    cfg,
+                                    ckpt_path,
+                                    conc,
+                                    progress_cb=_prog,
+                                    log_cb=self._log,
+                                    cancel_event=self.cancel_event,
+                                    context_map=context_map,
+                                )
+                            )
+                            done_map.update(new_res)
+
+                        if (
+                            cfg.api_mode == "hybrid"
+                            and failed_reviews
+                            and not self.cancel_event.is_set()
+                            and cfg.external_api_base_url
+                            and cfg.external_api_model
+                        ):
+                            refined, failed_reviews, ext_refined_ok = asyncio.run(
+                                refine_failed_with_external_api(
+                                    failed_reviews,
+                                    scan.primary_lang,
+                                    glossary,
+                                    cfg,
+                                    ckpt_path=ckpt_path,
+                                    context_map=context_map,
+                                    log_cb=self._log,
+                                    cancel_event=self.cancel_event,
+                                )
+                            )
+                            done_map.update(refined)
+                            run_stats["failed"] = len(failed_reviews)
 
                 # 即使中途点击了停止，也把已完成部分写入输出并保存断点
                 translate_set = set(scan.to_translate_indices)
@@ -822,9 +1045,13 @@ class TranslatorApp:
                     "input": cur_src,
                     "output": out_path,
                     "file_sha8": file_sig,
-                    "model": os.path.basename(cfg.model_abs_path),
+                    "model": model_lbl,
+                    "api_mode": cfg.api_mode,
+                    "context_mode": cfg.context_mode,
                     "primary_lang": scan.primary_lang,
                     "total_entries": scan.total,
+                    "tm_reused_hits": tm_hits,
+                    "external_refined_ok": ext_refined_ok,
                     "translated_total": changed,
                     "translated_this_run": run_stats["done"],
                     "micro_batch_aligned": f"{run_stats['batch_aligned']}/{run_stats['batch_total']}",

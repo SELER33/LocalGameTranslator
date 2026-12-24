@@ -188,6 +188,24 @@ def _open_path(path: str):
         messagebox.showerror("打开失败", str(e))
 
 
+def compute_fitted_window_size(
+    req_w: int,
+    req_h: int,
+    scr_w: int,
+    scr_h: int,
+    min_w: int,
+    min_h: int,
+    pad_w: int = 44,
+    pad_h: int = 32,
+) -> tuple[int, int]:
+    """按当前 DPI 实际渲染所需宽高计算弹窗尺寸，保证文字与全部选项完整展示且不超出屏幕。"""
+    max_w = max(480, scr_w - 60)
+    max_h = max(360, scr_h - 80)
+    fit_w = min(max(min_w, req_w + pad_w), max_w)
+    fit_h = min(max(min_h, req_h + pad_h), max_h)
+    return int(fit_w), int(fit_h)
+
+
 class TranslatorApp:
     def __init__(self, root: tk.Tk):
         self.root = root
@@ -236,6 +254,30 @@ class TranslatorApp:
             cur_h = self.root.winfo_height()
             if cur_w < min_w or cur_h < min_h:
                 self.root.geometry(f"{max(cur_w, min_w)}x{max(cur_h, min_h)}")
+
+    def _fit_dialog_window(self, win: tk.Toplevel, min_w: int, min_h: int):
+        """在弹窗控件全部布局完成后，按当前系统 DPI 实际渲染尺寸自动撑开并居中显示，防止文字与按钮被裁切。"""
+        win.update_idletasks()
+        fit_w, fit_h = compute_fitted_window_size(
+            win.winfo_reqwidth(),
+            win.winfo_reqheight(),
+            win.winfo_screenwidth(),
+            win.winfo_screenheight(),
+            min_w=min_w,
+            min_h=min_h,
+        )
+        win.minsize(fit_w, fit_h)
+        win.resizable(True, True)
+        try:
+            rx = self.root.winfo_rootx()
+            ry = self.root.winfo_rooty()
+            rw = max(self.root.winfo_width(), fit_w)
+            rh = max(self.root.winfo_height(), fit_h)
+            x = max(20, min(rx + (rw - fit_w) // 2, win.winfo_screenwidth() - fit_w - 20))
+            y = max(20, min(ry + (rh - fit_h) // 2, win.winfo_screenheight() - fit_h - 40))
+            win.geometry(f"{fit_w}x{fit_h}+{x}+{y}")
+        except Exception:
+            win.geometry(f"{fit_w}x{fit_h}")
 
     def _setup_style(self):
         style = ttk.Style(self.root)
@@ -596,8 +638,6 @@ class TranslatorApp:
     def _open_api_dialog(self):
         win = tk.Toplevel(self.root)
         win.title("外部 OpenAI 兼容 API / 混合精修模式设置")
-        win.geometry("560x340")
-        win.resizable(False, False)
         win.transient(self.root)
         win.grab_set()
 
@@ -677,6 +717,7 @@ class TranslatorApp:
         ttk.Button(btns, text="测试连通性", command=_test_conn).pack(side=tk.LEFT)
         ttk.Button(btns, text="保存设置", style="Primary.TButton", command=_save_api).pack(side=tk.RIGHT)
         ttk.Button(btns, text="取消", command=win.destroy).pack(side=tk.RIGHT, padx=(0, 6))
+        self._fit_dialog_window(win, min_w=640, min_h=380)
 
     def _reset_manage_clicks(self):
         self._manage_click_count = 0
@@ -711,11 +752,10 @@ class TranslatorApp:
     def _open_manage_base_dialog(self):
         win = tk.Toplevel(self.root)
         win.title("基地车迁移 / 打包回收 / 一键卸载")
-        win.geometry("620x460")
-        win.resizable(False, False)
         win.transient(self.root)
         win.grab_set()
 
+        wrap_w = min(780, max(560, win.winfo_screenwidth() - 160))
         frm = ttk.Frame(win, padding=14)
         frm.pack(fill=tk.BOTH, expand=True)
 
@@ -725,11 +765,13 @@ class TranslatorApp:
         except OSError:
             free_gb = 0.0
 
-        ttk.Label(frm, text=f"当前工作目录：{ROOT}", style="Sub.TLabel").pack(anchor=tk.W)
+        ttk.Label(frm, text=f"当前工作目录：{ROOT}", style="Sub.TLabel", wraplength=wrap_w, justify=tk.LEFT).pack(anchor=tk.W)
         ttk.Label(
             frm,
             text=f"可迁移核心资产约 {portable_mb / 1024:.2f} GB（已自动排除临时运行缓存）  |  当前分区剩余 {free_gb:.2f} GB",
             style="Sub.TLabel",
+            wraplength=wrap_w,
+            justify=tk.LEFT,
         ).pack(anchor=tk.W, pady=(2, 10))
 
         # 卡片 A：迁移与打包回收
@@ -740,6 +782,7 @@ class TranslatorApp:
             text="• 跨盘迁移：直接将程序、模型、加速引擎、断点与译文复制到新硬盘/新文件夹；\n"
                  "• 便携打包：以 0 压缩率极速打包为单个 ZIP64 压缩包（约 5~10 秒），适合拷进 U 盘或换电脑解压即用。",
             style="Sub.TLabel",
+            wraplength=wrap_w - 24,
             justify=tk.LEFT,
         ).pack(anchor=tk.W, pady=(0, 8))
 
@@ -863,6 +906,8 @@ class TranslatorApp:
             box_u,
             text="安全保障：仅删除本工具白名单文件，绝不误删桌面/下载区其他个人文件；也不会影响其他目录已打补丁的游戏。",
             style="Sub.TLabel",
+            wraplength=wrap_w - 24,
+            justify=tk.LEFT,
         ).pack(anchor=tk.W, pady=(0, 8))
 
         def _run_uninstall():
@@ -913,6 +958,8 @@ class TranslatorApp:
         u_btns.pack(fill=tk.X)
         btn_uninst = ttk.Button(u_btns, text="执行卸载 / 清理", command=_run_uninstall)
         btn_uninst.pack(side=tk.LEFT)
+        ttk.Button(u_btns, text="关闭", command=win.destroy).pack(side=tk.RIGHT)
+        self._fit_dialog_window(win, min_w=720, min_h=520)
         ttk.Button(u_btns, text="关闭", command=win.destroy).pack(side=tk.RIGHT)
 
     def _browse_game_dir(self):

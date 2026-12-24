@@ -2,6 +2,7 @@
 
 [![CI Tests](https://github.com/SELER33/LocalGameTranslator/actions/workflows/ci.yml/badge.svg)](https://github.com/SELER33/LocalGameTranslator/actions/workflows/ci.yml)
 [![Latest Release](https://img.shields.io/github/v/release/SELER33/LocalGameTranslator)](https://github.com/SELER33/LocalGameTranslator/releases)
+[![License: MITNC-1.0](https://img.shields.io/badge/License-MITNC--1.0-red.svg)](LICENSE)
 
 > **一个 23 MB 的独立 EXE，放进任意空文件夹双击即可“像基地车一样就地展开”整套本地翻译工作站。**
 > 无需配置 Python / CUDA 环境，不往 C 盘或注册表写垃圾文件；全部翻译均在你的电脑本地离线完成，**无内容审查、无拒答、无字数收费、不上传任何文本**。
@@ -116,5 +117,5 @@ pip install nuitka zstandard ordered-set
 python build_exe.py --version 1.5.1.0
 ```
 
-## 开源协议
-本项目基于 [MIT License](LICENSE) 开源。
+## 许可协议
+本项目采用 [MIT + NO CLAUDE License (MITNC-1.0)](LICENSE)（SPDX: `LicenseRef-MITNC-1.0`，源自 [`the-shop/mitnc`](https://github.com/the-shop/mitnc)）。在保留 MIT 宽松使用、修改、分发与商用权限的基础上，明确排除 Anthropic, PBC 及其关联方与 Claude 相关系统/训练管线的任何使用权。

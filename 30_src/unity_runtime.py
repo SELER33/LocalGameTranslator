@@ -154,6 +154,7 @@ class UnityGameProfile:
     has_bepinex: bool
     has_xunity: bool
     is_full_game_dir: bool
+    has_tmp: bool = True
 
 
 @dataclass
@@ -270,6 +271,19 @@ def inspect_unity_game(game_dir: str) -> UnityGameProfile:
     has_xunity = os.path.isdir(os.path.join(game_root, "BepInEx", "plugins", "XUnity.AutoTranslator"))
     is_full = bool(data_dir) or os.path.isfile(os.path.join(game_root, "UnityPlayer.dll")) or has_game_assembly
 
+    # 检测游戏是否包含 TextMeshPro（旧版 Unity 2017/2018 经典 UGUI 游戏通常不含 TMP）
+    has_tmp = True
+    if backend == "mono" and data_dir:
+        managed_dir = os.path.join(data_dir, "Managed")
+        if os.path.isdir(managed_dir):
+            try:
+                has_tmp = any(
+                    "textmeshpro" in fn.lower() or fn.lower().startswith("tmpro")
+                    for fn in os.listdir(managed_dir)
+                )
+            except OSError:
+                has_tmp = True
+
     return UnityGameProfile(
         game_root=game_root,
         data_dir=data_dir,
@@ -280,6 +294,7 @@ def inspect_unity_game(game_dir: str) -> UnityGameProfile:
         has_bepinex=has_bepinex,
         has_xunity=has_xunity,
         is_full_game_dir=is_full,
+        has_tmp=has_tmp,
     )
 
 
@@ -536,8 +551,13 @@ def build_offline_xunity_ini(
     from_lang: str = "en",
     override_font: str = ANCHOR_FONT_NAME,
     tmp_fallback_font: str = ANCHOR_FONT_NAME,
+    enable_tmp: bool = True,
+    enable_ui_resizing: bool = True,
 ) -> str:
-    """生成纯离线、黑体锚定的 XUnity.AutoTranslator AutoTranslatorConfig.ini。"""
+    """生成纯离线、黑体锚定且防破坏 UI 命中区与 C# get_text 逻辑的 AutoTranslatorConfig.ini。"""
+    tmp_flag = "True" if enable_tmp else "False"
+    tmp_font_line = tmp_fallback_font if enable_tmp else ""
+    resize_flag = "True" if enable_ui_resizing else "False"
     return (
         "[Service]\n"
         "Endpoint=\n"
@@ -554,7 +574,7 @@ def build_offline_xunity_ini(
         "[TextFrameworks]\n"
         "EnableUGUI=True\n"
         "EnableNGUI=True\n"
-        "EnableTextMeshPro=True\n"
+        f"EnableTextMeshPro={tmp_flag}\n"
         "EnableTextMesh=True\n"
         "EnableIMGUI=True\n"
         "EnableFairyGUI=True\n"
@@ -567,10 +587,12 @@ def build_offline_xunity_ini(
         "UseStaticTranslations=True\n"
         f"OverrideFont={override_font}\n"
         "OverrideFontTextMeshPro=\n"
-        f"FallbackFontTextMeshPro={tmp_fallback_font}\n"
-        "ForceUIResizing=True\n"
+        f"FallbackFontTextMeshPro={tmp_font_line}\n"
+        f"EnableUIResizing={resize_flag}\n"
+        "ForceUIResizing=False\n"
+        "TextGetterCompatibilityMode=True\n"
         "EnableTranslationScoping=True\n"
-        "ReloadTranslationsOnFileChange=True\n"
+        "ReloadTranslationsOnFileChange=False\n"
     )
 
 
@@ -683,22 +705,30 @@ def install_unity_runtime_and_config(
         else:
             report.notes.append("检测到原有 XUnity.AutoTranslator，已保留插件本体")
 
-    # 字体全部锚定黑体：若 20_env/fonts 存在匹配 Unity 主版本的黑体 TMP SDF 资源包则优先挂载，
-    # 否则默认使用 XUnity v5.6.4 原生支持的 Windows 系统黑体 SimHei（UGUI + TMP 双锚定）
+    # 字体全部锚定黑体：
+    # - 若游戏本身不包含 TextMeshPro（常见于 Unity 2017/2018 经典 UGUI 游戏），关闭 TMP 字体加载避免红字报错；
+    # - 若包含 TMP，优先挂载 20_env/fonts 中匹配主版本的黑体 TMP SDF 资源包，否则锚定系统黑体 SimHei。
+    is_legacy_unity = 0 < profile.unity_major <= 2018
+    enable_tmp = bool(profile.has_tmp)
+    enable_ui_resizing = not is_legacy_unity
+
     tmp_font_value = ANCHOR_FONT_NAME
-    matched_bundle = find_matching_tmp_heiti_bundle(profile.unity_major, fonts_dir=fonts_dir)
-    if matched_bundle and profile.is_full_game_dir:
-        bname = os.path.basename(matched_bundle)
-        dst_bundle = os.path.join(profile.game_root, bname)
-        existed = os.path.exists(dst_bundle)
-        if not existed:
-            shutil.copy2(matched_bundle, dst_bundle)
-            report.created_files.append(bname)
-        tmp_font_value = bname
-        report.tmp_font_bundle_copied = bname
-        emit(f"[Unity字体] 已匹配黑体 TMP 资源包: {bname}（UGUI 同步锚定 {ANCHOR_FONT_NAME}）")
+    if enable_tmp:
+        matched_bundle = find_matching_tmp_heiti_bundle(profile.unity_major, fonts_dir=fonts_dir)
+        if matched_bundle and profile.is_full_game_dir:
+            bname = os.path.basename(matched_bundle)
+            dst_bundle = os.path.join(profile.game_root, bname)
+            existed = os.path.exists(dst_bundle)
+            if not existed:
+                shutil.copy2(matched_bundle, dst_bundle)
+                report.created_files.append(bname)
+            tmp_font_value = bname
+            report.tmp_font_bundle_copied = bname
+            emit(f"[Unity字体] 已匹配黑体 TMP 资源包: {bname}（UGUI 同步锚定 {ANCHOR_FONT_NAME}）")
+        else:
+            emit(f"[Unity字体] UGUI 与 TextMeshPro 均已锚定系统黑体 ({ANCHOR_FONT_NAME})")
     else:
-        emit(f"[Unity字体] UGUI 与 TextMeshPro 均已锚定系统黑体 ({ANCHOR_FONT_NAME})")
+        emit(f"[Unity字体] 检测到无 TextMeshPro（经典 UGUI），已锚定系统黑体 ({ANCHOR_FONT_NAME}) 并关闭 TMP 钩子")
     report.tmp_font_value = tmp_font_value
 
     # 写入或无损合并纯离线 AutoTranslatorConfig.ini（备份已有配置）
@@ -722,7 +752,7 @@ def install_unity_runtime_and_config(
                 "TextFrameworks": {
                     "EnableUGUI": "True",
                     "EnableNGUI": "True",
-                    "EnableTextMeshPro": "True",
+                    "EnableTextMeshPro": "True" if enable_tmp else "False",
                     "EnableTextMesh": "True",
                     "EnableIMGUI": "True",
                     "EnableFairyGUI": "True",
@@ -730,10 +760,12 @@ def install_unity_runtime_and_config(
                 },
                 "Behaviour": {
                     "OverrideFont": ANCHOR_FONT_NAME,
-                    "FallbackFontTextMeshPro": tmp_font_value,
+                    "FallbackFontTextMeshPro": tmp_font_value if enable_tmp else "",
                     "UseStaticTranslations": "True",
-                    "ForceUIResizing": "True",
-                    "ReloadTranslationsOnFileChange": "True",
+                    "EnableUIResizing": "True" if enable_ui_resizing else "False",
+                    "ForceUIResizing": "False",
+                    "TextGetterCompatibilityMode": "True",
+                    "ReloadTranslationsOnFileChange": "False",
                 },
             },
         )
@@ -746,9 +778,30 @@ def install_unity_runtime_and_config(
                     from_lang=from_lang,
                     override_font=ANCHOR_FONT_NAME,
                     tmp_fallback_font=tmp_font_value,
+                    enable_tmp=enable_tmp,
+                    enable_ui_resizing=enable_ui_resizing,
                 )
             )
         report.created_files.append(rel_cfg)
+
+    # 旧版 Unity (<=2018) 自动设置 BepInEx.cfg 的 HideManagerGameObject = true，防止 BepInEx_Manager 干扰场景对象查找与操作
+    if is_legacy_unity and profile.backend == "mono" and profile.is_full_game_dir:
+        bep_cfg_path = os.path.join(cfg_dir, "BepInEx.cfg")
+        rel_bep_cfg = os.path.relpath(bep_cfg_path, profile.game_root)
+        if os.path.isfile(bep_cfg_path):
+            bep_bak = bep_cfg_path + ".zh_bak"
+            if not os.path.isfile(bep_bak):
+                shutil.copy2(bep_cfg_path, bep_bak)
+                report.backups.append((os.path.relpath(bep_bak, profile.game_root), rel_bep_cfg))
+            with open(bep_cfg_path, "r", encoding="utf-8-sig", errors="replace") as rf:
+                old_bep = rf.read()
+            merged_bep = merge_xunity_ini_text(old_bep, {"Chainloader": {"HideManagerGameObject": "true"}})
+            with open(bep_cfg_path, "w", encoding="utf-8") as wf:
+                wf.write(merged_bep)
+        else:
+            with open(bep_cfg_path, "w", encoding="utf-8") as wf:
+                wf.write("[Chainloader]\nHideManagerGameObject = true\n")
+            report.created_files.append(rel_bep_cfg)
 
     return report
 

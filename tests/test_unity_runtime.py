@@ -191,6 +191,8 @@ class TestUnityRuntimeAndHeitiFonts(unittest.TestCase):
     def test_existing_bepinex_and_ini_preserved_and_restored_on_uninstall(self):
         game_dir = os.path.join(self.tmp, "ExistingModUnity")
         os.makedirs(os.path.join(game_dir, "ExistingModUnity_Data", "Managed"))
+        with open(os.path.join(game_dir, "ExistingModUnity_Data", "Managed", "Unity.TextMeshPro.dll"), "wb") as f:
+            f.write(b"TMP")
         os.makedirs(os.path.join(game_dir, "BepInEx", "core"))
         os.makedirs(os.path.join(game_dir, "BepInEx", "plugins", "XUnity.AutoTranslator"))
         os.makedirs(os.path.join(game_dir, "BepInEx", "config"))

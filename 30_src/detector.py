@@ -216,6 +216,29 @@ class ScanResult:
     lang_distribution: Dict[str, int] = field(default_factory=dict)
 
 
+# 日/韩/俄主语种游戏常在标题/设置界面混用简短英文 UI 标签（如 Options / Music Volume / Stage Select / Thank you for Playing）
+_SHORT_EN_UI_LABEL_RE = re.compile(
+    r"^[A-Z][a-z]+(?:\s+(?:[A-Za-z]{2,14}|&)){0,3}$"
+)
+_EN_TECH_UI_SKIP_RE = re.compile(
+    r"\b(?:Raymarcher|Gizmo|PrePass|Singleton|Debug|Shader|Texture|Render|Camera|Collider|Animator|Layer|Axis|Scroll|Wheel|Mesh|Buffer|Probe|Light|Quad|Cube|Submit|Cancel|Change)\b",
+    re.I,
+)
+
+
+def _is_short_en_ui_label(text: str) -> bool:
+    s = text.strip()
+    if len(s) < 3 or len(s) > 28:
+        return False
+    if any(ch in s for ch in ".,!?;:()[]{}<>\"'=/\\"):
+        return False
+    if not _SHORT_EN_UI_LABEL_RE.match(s):
+        return False
+    if _EN_TECH_UI_SKIP_RE.search(s):
+        return False
+    return True
+
+
 def scan_entries(
     keys: List[str],
     forced_lang: str = "auto",
@@ -266,7 +289,7 @@ def scan_entries(
         elif t in ("en", "ja", "ko", "ru", "es", "fr", "de", "pt", "it") and raw_conf[i] >= 0.78:
             strong_lang[i] = t
 
-    # 对每个位置用前后最近 20 个强信号条目做区块投票（O(n) 前缀和 / 紧凑索引表）
+        # 对每个位置用前后最近 20 个强信号条目做区块投票（O(n) 前缀和 / 紧凑索引表）
     sig_pos = [i for i, s in enumerate(strong_lang) if s]
     sig_val = [strong_lang[i] for i in sig_pos]
 
@@ -317,12 +340,16 @@ def scan_entries(
                 lang_dist["zh"] += 1
             continue
 
-        # 主语言为日语 / 韩语 / 俄语时，按文字系统严格筛选
+        # 主语言为日语 / 韩语 / 俄语时，按文字系统筛选；同时保留少量无标点英文短 UI 菜单（如 Options / Stage Select / Music Volume）
         if primary in ("ja", "ko", "ru"):
             if tag == primary:
                 to_translate.append(i)
                 counts["translate"] += 1
                 lang_dist[primary] += 1
+            elif skip_secondary and tag in ("en", "latin_short") and _is_short_en_ui_label(keys[i]):
+                to_translate.append(i)
+                counts["translate"] += 1
+                lang_dist["en_ui"] += 1
             else:
                 if skip_secondary:
                     counts["skip_secondary_lang"] += 1

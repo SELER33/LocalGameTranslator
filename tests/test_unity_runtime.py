@@ -236,6 +236,93 @@ class TestUnityRuntimeAndHeitiFonts(unittest.TestCase):
         with self.assertRaises(RuntimeError):
             unity_runtime.safe_extract_zip_tracked(bad_zip, os.path.join(self.tmp, "target"))
 
+    def test_unity_demosaic_mono_hot_switch_and_manifest_uninstall(self):
+        game_dir = os.path.join(self.tmp, "DemoMonoDemosaic")
+        os.makedirs(os.path.join(game_dir, "DemoMonoDemosaic_Data", "Managed"))
+        with open(os.path.join(game_dir, "UnityPlayer.dll"), "wb") as f:
+            f.write(_make_fake_pe(0x8664))
+        # 模拟已有用户自定义 Mod，验证切换和卸载绝不误删
+        user_mod = os.path.join(game_dir, "BepInEx", "plugins", "KeepUserMod.dll")
+        os.makedirs(os.path.dirname(user_mod), exist_ok=True)
+        with open(user_mod, "wb") as f:
+            f.write(b"USER_MOD")
+
+        cache_dir = os.path.join(self.tmp, "dm_cache")
+        bep_sha = _make_zip(
+            os.path.join(cache_dir, "BepInEx_win_x64_5.4.23.6.zip"),
+            {"winhttp.dll": b"WINHTTP", "BepInEx/core/BepInEx.dll": b"BEP"},
+        )
+        dm_sha = _make_zip(
+            os.path.join(cache_dir, "UniversalUnityDemosaics_BepInEx5_v1.7.zip"),
+            {
+                "DumbRendererDemosaic.dll": b"DUMB",
+                "CombinedMeshDemosaic.dll": b"COMB",
+                "MaterialReplaceDemosaic.dll": b"MAT",
+                "README.md": b"readme",
+            },
+        )
+        fake_catalog = {
+            **unity_runtime.UNITY_RUNTIME_CATALOG,
+            "bepinex_mono_x64": {**unity_runtime.UNITY_RUNTIME_CATALOG["bepinex_mono_x64"], "sha256": bep_sha},
+            "demosaic_mono": {**unity_runtime.UNITY_RUNTIME_CATALOG["demosaic_mono"], "sha256": dm_sha},
+        }
+        with mock.patch.dict(unity_runtime.UNITY_RUNTIME_CATALOG, fake_catalog, clear=True):
+            # 1. 安装通用首选模式（自动补齐 BepInEx）
+            msg1 = patcher.apply_unity_demosaic_to_game(game_dir, mode="dumb_renderer", unity_cache_dir=cache_dir)
+            self.assertIn("DumbRendererDemosaic.dll", msg1)
+            self.assertEqual(unity_runtime.detect_installed_demosaic_dlls(game_dir), ["DumbRendererDemosaic.dll"])
+            self.assertTrue(os.path.isfile(os.path.join(game_dir, "winhttp.dll")))
+
+            # 2. 热切换至 Live2D MaterialReplace（必须自动清理旧的 DumbRendererDemosaic.dll）
+            msg2 = patcher.apply_unity_demosaic_to_game(game_dir, mode="material_replace", unity_cache_dir=cache_dir)
+            self.assertIn("MaterialReplaceDemosaic.dll", msg2)
+            self.assertEqual(unity_runtime.detect_installed_demosaic_dlls(game_dir), ["MaterialReplaceDemosaic.dll"])
+            self.assertFalse(os.path.isfile(os.path.join(game_dir, "BepInEx", "plugins", "DumbRendererDemosaic.dll")))
+
+            # 3. 切换至组合模式（同时部署两个兼容 DLL）
+            patcher.apply_unity_demosaic_to_game(game_dir, mode="dumb_and_combined", unity_cache_dir=cache_dir)
+            self.assertEqual(
+                set(unity_runtime.detect_installed_demosaic_dlls(game_dir)),
+                {"DumbRendererDemosaic.dll", "CombinedMeshDemosaic.dll"},
+            )
+
+            # 4. 整套卸载补丁：删除 BepInEx 与去码 DLL，保留用户原有 Mod
+            patcher.uninstall_patch_from_game(game_dir)
+            self.assertEqual(unity_runtime.detect_installed_demosaic_dlls(game_dir), [])
+            self.assertFalse(os.path.isfile(os.path.join(game_dir, "winhttp.dll")))
+            self.assertTrue(os.path.isfile(user_mod))
+
+    def test_unity_demosaic_il2cpp_auto_selects_net6_dll(self):
+        game_dir = os.path.join(self.tmp, "DemoIl2CppDemosaic")
+        os.makedirs(os.path.join(game_dir, "DemoIl2CppDemosaic_Data", "il2cpp_data"))
+        os.makedirs(os.path.join(game_dir, "BepInEx", "core"))
+        with open(os.path.join(game_dir, "UnityPlayer.dll"), "wb") as f:
+            f.write(_make_fake_pe(0x8664))
+        with open(os.path.join(game_dir, "GameAssembly.dll"), "wb") as f:
+            f.write(_make_fake_pe(0x8664))
+        with open(os.path.join(game_dir, "winhttp.dll"), "wb") as f:
+            f.write(b"EXISTING_BEP")
+
+        cache_dir = os.path.join(self.tmp, "dm_cache_il2cpp")
+        dm_sha = _make_zip(
+            os.path.join(cache_dir, "UniversalUnityDemosaics_BepInEx6_IL2CPP_net6_v1.7.zip"),
+            {"DumbRendererDemosaic_Il2Cpp_net6.dll": b"IL2CPP_DM"},
+        )
+        fake_catalog = {
+            **unity_runtime.UNITY_RUNTIME_CATALOG,
+            "demosaic_il2cpp": {**unity_runtime.UNITY_RUNTIME_CATALOG["demosaic_il2cpp"], "sha256": dm_sha},
+        }
+        with mock.patch.dict(unity_runtime.UNITY_RUNTIME_CATALOG, fake_catalog, clear=True):
+            msg = patcher.apply_unity_demosaic_to_game(game_dir, mode="material_replace", unity_cache_dir=cache_dir)
+            self.assertIn("DumbRendererDemosaic_Il2Cpp_net6.dll", msg)
+            self.assertEqual(
+                unity_runtime.detect_installed_demosaic_dlls(game_dir),
+                ["DumbRendererDemosaic_Il2Cpp_net6.dll"],
+            )
+            # 切回 none 移除去码插件
+            patcher.apply_unity_demosaic_to_game(game_dir, mode="none", unity_cache_dir=cache_dir)
+            self.assertEqual(unity_runtime.detect_installed_demosaic_dlls(game_dir), [])
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -1708,6 +1708,7 @@ def install_patch_to_game(
     log_cb: Optional[Callable[[str], None]] = None,
     unity_cache_dir: Optional[str] = None,
     unity_fonts_dir: Optional[str] = None,
+    unity_demosaic_mode: str = "none",
 ) -> Tuple[str, str]:
     """直接将翻译 JSON 无损安装进指定游戏目录，并生成一键卸载脚本。"""
     with open(json_path, "r", encoding="utf-8") as f:
@@ -1761,7 +1762,11 @@ def install_patch_to_game(
         return ("renpy", f"已安装 Ren'Py 补丁到 {target}（{len(changed):,} 条译文），卸载脚本: {uninst}")
 
     if engine == "unity":
-        from .unity_runtime import install_unity_runtime_and_config, inspect_unity_game
+        from .unity_runtime import (
+            apply_unity_demosaic_plugin,
+            install_unity_runtime_and_config,
+            inspect_unity_game,
+        )
 
         profile = inspect_unity_game(game_root)
         # 默认对完整 Unity 游戏目录自动部署 BepInEx + XUnity + 黑体离线配置；
@@ -1769,6 +1774,7 @@ def install_patch_to_game(
         want_runtime = profile.is_full_game_dir if install_unity_runtime is None else bool(install_unity_runtime)
 
         created_files: List[str] = []
+        removed_demosaic_rels: List[str] = []
         backups_u: List[Tuple[str, str]] = []
         runtime_notes: List[str] = []
         rt_desc = ""
@@ -1791,6 +1797,21 @@ def install_patch_to_game(
             if rt_report.installed_xunity:
                 parts_desc.append("已安装 XUnity.AutoTranslator 5.6.4")
             parts_desc.append(f"字体锚定={rt_report.tmp_font_value}")
+
+            if unity_demosaic_mode and unity_demosaic_mode != "none":
+                dm_dlls, dm_created, dm_removed, dm_notes = apply_unity_demosaic_plugin(
+                    game_root,
+                    mode=unity_demosaic_mode,
+                    ensure_bepinex=want_runtime,
+                    cache_dir=unity_cache_dir,
+                    log_cb=log_cb,
+                )
+                created_files.extend(dm_created)
+                removed_demosaic_rels.extend(dm_removed)
+                runtime_notes.extend(dm_notes)
+                if dm_dlls:
+                    parts_desc.append(f"去码插件={','.join(dm_dlls)}")
+
             rt_desc = "；" + "，".join(parts_desc)
 
         txt_dir = os.path.join(game_root, "BepInEx", "Translation", "zh", "Text")
@@ -1808,7 +1829,11 @@ def install_patch_to_game(
             try:
                 with open(manifest_path, "r", encoding="utf-8") as mf:
                     old_mf = json.load(mf)
-                old_created = list(old_mf.get("created_files") or [])
+                removed_norm = {os.path.normcase(os.path.normpath(r)) for r in removed_demosaic_rels}
+                old_created = [
+                    x for x in (old_mf.get("created_files") or [])
+                    if os.path.normcase(os.path.normpath(str(x))) not in removed_norm
+                ]
                 for cf in created_files:
                     if cf not in old_created:
                         old_created.append(cf)
@@ -1966,6 +1991,66 @@ def install_patch_to_game(
     )
     label = "独立 Twine HTML（内联词典免浏览器 CORS）" if is_standalone_twine else "NW.js"
     return (engine, f"已安装 {label} 补丁到 {html_dir}（入口 {os.path.basename(html_path)}，{len(changed):,} 条译文），卸载脚本: {uninst}")
+
+
+def apply_unity_demosaic_to_game(
+    game_dir: str,
+    mode: str = "none",
+    ensure_bepinex: bool = True,
+    log_cb: Optional[Callable[[str], None]] = None,
+    unity_cache_dir: Optional[str] = None,
+) -> str:
+    """单独对 Unity 游戏安装、热切换或移除可选去码插件，并同步维护 zh_patch_manifest.json 以支持无损卸载。"""
+    eng, _ = detect_game_engine(game_dir)
+    if eng != "unity":
+        raise RuntimeError(f"当前目录识别为 {eng}，并非 Unity 游戏，无法应用 Unity 去码插件。")
+
+    from .unity_runtime import apply_unity_demosaic_plugin
+
+    game_root = os.path.abspath(game_dir)
+    installed_dlls, created_rel, removed_rel, notes = apply_unity_demosaic_plugin(
+        game_root,
+        mode=mode,
+        ensure_bepinex=ensure_bepinex,
+        cache_dir=unity_cache_dir,
+        log_cb=log_cb,
+    )
+
+    manifest_path = os.path.join(game_root, "zh_patch_manifest.json")
+    old_created: List[str] = []
+    old_baks: List[Tuple[str, str]] = []
+    if os.path.isfile(manifest_path):
+        try:
+            with open(manifest_path, "r", encoding="utf-8") as mf:
+                old_mf = json.load(mf)
+            old_created = list(old_mf.get("created_files") or [])
+            old_baks = [tuple(x) for x in (old_mf.get("backups") or []) if isinstance(x, (list, tuple)) and len(x) == 2]  # type: ignore[misc]
+        except Exception:
+            pass
+
+    removed_norm = {os.path.normcase(os.path.normpath(r)) for r in removed_rel}
+    merged_created = [
+        x for x in old_created if os.path.normcase(os.path.normpath(str(x))) not in removed_norm
+    ]
+    for cf in created_rel:
+        if cf not in merged_created:
+            merged_created.append(cf)
+
+    if merged_created or old_baks:
+        with open(manifest_path, "w", encoding="utf-8") as mf:
+            json.dump(
+                {"engine": "unity", "created_files": merged_created, "backups": old_baks},
+                mf,
+                ensure_ascii=False,
+                indent=2,
+            )
+
+    note_str = f"（{'；'.join(notes)}）" if notes else ""
+    if mode == "none":
+        if removed_rel:
+            return f"已从 {game_root} 移除 Unity 去码插件：{', '.join(os.path.basename(r) for r in removed_rel)}。"
+        return f"{game_root} 中未检测到已安装的 Unity 去码插件。"
+    return f"已在 {game_root} 启用 Unity 去码插件：{', '.join(installed_dlls)}{note_str}"
 
 
 def uninstall_patch_from_game(game_dir: str) -> Tuple[str, str]:

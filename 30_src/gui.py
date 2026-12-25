@@ -48,6 +48,7 @@ from .extractor import detect_extractable_engine, extract_from_game_dir
 from .glossary import Glossary, LANG_DISPLAY_ZH
 from .memory import load_translation_memory, parse_memory_paths
 from .patcher import (
+    apply_unity_demosaic_to_game,
     build_patches_for_output,
     detect_game_engine,
     install_patch_to_game,
@@ -68,7 +69,12 @@ from .translator import (
     test_external_api_connection,
     text_hash,
 )
-from .unity_runtime import inspect_unity_game
+from .unity_runtime import (
+    DEMOSAIC_KEY_BY_LABEL,
+    DEMOSAIC_MODES,
+    detect_installed_demosaic_dlls,
+    inspect_unity_game,
+)
 
 # ============================================================================
 # 内置说明书与支持类型说明（位于主界面右上角按钮）
@@ -167,7 +173,8 @@ ENGINE_GUIDE_TEXT = """【支持的游戏引擎类型与补丁工作原理】
   1) 原文提取：纯 Python 直接只读解包 UnityFS（Addressables .bundle / data.unity3d）与 SerializedFile（resources.assets / sharedassets*.assets / level*，兼容 Unity 6）中的 TextAsset、TMP_Text、MonoBehaviour，并自动扫描 Mono Assembly-CSharp.dll 与 IL2CPP global-metadata.dat 兜底；
   2) 自动部署补丁：自动识别 Mono / IL2CPP、x64 / x86 与 Unity 引擎版本号，按需拉取经 SHA-256 强校验的官方 BepInEx（5.4.23.6 / 6.0.0-be.794 IL2CPP）与 XUnity.AutoTranslator 5.6.4 缓存到 20_env\\unity_runtime\\，自动保留已有 Mod；
   3) 纯离线黑体配置：自动生成纯离线 AutoTranslatorConfig.ini（Endpoint 留空不联网），将 UGUI（OverrideFont=SimHei）与 TextMeshPro（FallbackFontTextMeshPro=SimHei 或 20_env\\fonts 中匹配版本的黑体 TMP 资源包）统一锚定黑体，并写入 BepInEx\\Translation\\zh\\Text\\_LocalGameTranslator.txt；
-  4) 精准清单一键卸载：所有新增文件与备份均记录在 zh_patch_manifest.json，点击「卸载补丁」仅删除本工具新增文件并还原配置，不伤及玩家原有 Mod。
+  4) 可选 Unity 实时去码插件（UniversalUnityDemosaics v1.7）：默认关闭，可在第 3 栏下拉按需选用（Mono 支持 6 种模式一键热切换，IL2CPP 自动匹配 net6 版），仅按需从上游官方源经 SHA-256 校验缓存至 20_env\\unity_runtime\\（不内置仓库或 EXE）；仅对实时渲染叠加的马赛克有效，对 2D 原图写死像素无效；
+  5) 精准清单一键卸载：所有新增文件（含 BepInEx、XUnity、字体包与可选去码插件）及配置备份均记录在 zh_patch_manifest.json，点击「卸载补丁」仅删除本工具新增文件并还原配置，不伤及玩家原有 Mod。
 """
 
 
@@ -486,6 +493,28 @@ class TranslatorApp:
         )
         ttk.Button(p_row2, text="打开输出目录", command=lambda: _open_path(OUTPUT_DIR)).pack(side=tk.LEFT)
 
+        p_row_unity = ttk.Frame(c3)
+        p_row_unity.pack(fill=tk.X, pady=(5, 0))
+        ttk.Label(p_row_unity, text="Unity 可选去码:").pack(side=tk.LEFT)
+        self.unity_demosaic_var = tk.StringVar(value=DEMOSAIC_MODES[0][1])
+        self.unity_demosaic_cb = ttk.Combobox(
+            p_row_unity,
+            textvariable=self.unity_demosaic_var,
+            values=[lbl for _, lbl, _ in DEMOSAIC_MODES],
+            width=28,
+            state="readonly",
+        )
+        self.unity_demosaic_cb.pack(side=tk.LEFT, padx=(4, 6))
+        self.btn_apply_demosaic = ttk.Button(
+            p_row_unity, text="应用 / 切换去码", command=self._apply_unity_demosaic
+        )
+        self.btn_apply_demosaic.pack(side=tk.LEFT, padx=(0, 8))
+        ttk.Label(
+            p_row_unity,
+            text="仅对实时渲染马赛克有效（按需下载校验，切勿全开）",
+            style="Sub.TLabel",
+        ).pack(side=tk.LEFT)
+
         # ==================== 底部实时日志 ====================
         c4 = ttk.LabelFrame(main, text=" 运行日志 ", padding=6)
         c4.pack(fill=tk.BOTH, expand=True)
@@ -525,6 +554,7 @@ class TranslatorApp:
             self.btn_oneclick_all.configure(state=st)
             self.btn_extract.configure(state=st)
             self.btn_install_patch.configure(state=st)
+            self.btn_apply_demosaic.configure(state=st)
             self.btn_api_cfg.configure(state=st)
             self.btn_manage_base.configure(state=st)
             self.btn_cancel_deploy.configure(state=tk.NORMAL if (busy and mode == "deploy") else tk.DISABLED)
@@ -998,8 +1028,10 @@ class TranslatorApp:
                 up = inspect_unity_game(d)
                 ver_tag = f"Unity {up.unity_version}" if up.unity_version else "Unity"
                 rt_state = "BepInEx+XUnity 已就绪" if (up.has_bepinex and up.has_xunity) else "打补丁时将自动部署 BepInEx+XUnity"
+                dm_dlls = detect_installed_demosaic_dlls(d)
+                dm_state = f" | 已装去码: {', '.join(dm_dlls)}" if dm_dlls else ""
                 self.engine_hint_var.set(
-                    f"已识别: {ver_tag} ({up.backend.upper()}/{up.arch}) — {rt_state}（黑体锚定）"
+                    f"已识别: {ver_tag} ({up.backend.upper()}/{up.arch}) — {rt_state}（黑体锚定）{dm_state}"
                 )
                 return
             except Exception:
@@ -1384,12 +1416,14 @@ class TranslatorApp:
                     self._set_progress(0.0, f"已暂停并保存断点（累计已翻 {changed:,} 条）")
                 elif oneclick_game_dir:
                     self._log(f"[一条龙 3/3] 正在向游戏安装无损中文补丁: {oneclick_game_dir}")
+                    dm_mode = DEMOSAIC_KEY_BY_LABEL.get(self.unity_demosaic_var.get(), "none")
                     eng, pmsg = install_patch_to_game(
                         out_path,
                         oneclick_game_dir,
                         forced_engine="auto",
                         install_unity_runtime=self.unity_auto_rt_var.get(),
                         log_cb=self._log,
+                        unity_demosaic_mode=dm_mode,
                     )
                     self._log(f"[一条龙完成:{eng}] {pmsg}")
                     self._set_progress(100.0, f"一条龙汉化完成！已翻译 {changed:,} 条并打好补丁，可直接启动游戏！")
@@ -1442,6 +1476,7 @@ class TranslatorApp:
             return
 
         install_unity_rt = self.unity_auto_rt_var.get()
+        dm_mode = DEMOSAIC_KEY_BY_LABEL.get(self.unity_demosaic_var.get(), "none")
         self._set_busy(True, "patch")
         self._set_progress(0.0, "正在安装中文补丁（如为 Unity 首次安装会自动校验并拉取 BepInEx + XUnity）...")
 
@@ -1453,14 +1488,51 @@ class TranslatorApp:
                     forced_engine="auto",
                     install_unity_runtime=install_unity_rt,
                     log_cb=self._log,
+                    unity_demosaic_mode=dm_mode,
                 )
                 self._log(f"[安装补丁:{eng}] {msg}")
                 self._set_progress(100.0, f"补丁安装成功 ({eng})")
+                self.root.after(0, lambda: self._on_game_dir_changed())
                 self.root.after(0, lambda m=msg: messagebox.showinfo("补丁安装成功", f"{m}\n\n直接启动游戏即可体验中文版！"))
             except Exception as e:
                 self._log(f"[安装补丁失败] {e}")
                 self._set_progress(0.0, f"补丁安装失败: {e}")
                 self.root.after(0, lambda err=str(e): messagebox.showerror("补丁安装失败", err))
+            finally:
+                self._set_busy(False)
+
+        threading.Thread(target=_worker, daemon=True).start()
+
+    def _apply_unity_demosaic(self):
+        """在图形界面内单独安装、热切换或移除 Unity 可选去码插件（无需重翻）。"""
+        if self.is_busy:
+            return
+        game_dir = self.game_dir_var.get().strip()
+        if not game_dir or not os.path.isdir(game_dir):
+            messagebox.showwarning("提示", "请先选择有效的 Unity 游戏根目录。")
+            return
+
+        dm_mode = DEMOSAIC_KEY_BY_LABEL.get(self.unity_demosaic_var.get(), "none")
+        ensure_bep = self.unity_auto_rt_var.get()
+        self._set_busy(True, "patch")
+        self._set_progress(0.0, "正在应用 Unity 去码插件配置（按需从上游下载并校验 SHA-256）...")
+
+        def _worker():
+            try:
+                msg = apply_unity_demosaic_to_game(
+                    game_dir,
+                    mode=dm_mode,
+                    ensure_bepinex=ensure_bep,
+                    log_cb=self._log,
+                )
+                self._log(f"[Unity去码] {msg}")
+                self._set_progress(100.0, "Unity 去码配置已更新")
+                self.root.after(0, lambda: self._on_game_dir_changed())
+                self.root.after(0, lambda m=msg: messagebox.showinfo("Unity 去码配置完成", m))
+            except Exception as e:
+                self._log(f"[Unity去码失败] {e}")
+                self._set_progress(0.0, f"去码配置失败: {e}")
+                self.root.after(0, lambda err=str(e): messagebox.showerror("Unity 去码配置失败", err))
             finally:
                 self._set_busy(False)
 

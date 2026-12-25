@@ -90,7 +90,56 @@ UNITY_RUNTIME_CATALOG: Dict[str, Dict[str, object]] = {
             "https://gh-proxy.com/https://github.com/bbepis/XUnity.AutoTranslator/releases/download/v5.6.4/XUnity.AutoTranslator-BepInEx-IL2CPP-5.6.4.zip",
         ],
     },
+    # 可选第三方去码插件（GPL-3.0 独立上游发行包，不内嵌仓库或 EXE，仅按用户选择从官方源 SHA-256 校验拉取）
+    "demosaic_mono": {
+        "filename": "UniversalUnityDemosaics_BepInEx5_v1.7.zip",
+        "sha256": "b1bf1c575659de330a75083dbd4297e54b362caf492abe38da53b43e86010d3d",
+        "label": "UniversalUnityDemosaics v1.7 (BepInEx 5 / Mono)",
+        "urls": [
+            "https://github.com/ManlyMarco/UniversalUnityDemosaics/releases/download/v1.7/UniversalUnityDemosaics_BepInEx5_v1.7.zip",
+            "https://ghfast.top/https://github.com/ManlyMarco/UniversalUnityDemosaics/releases/download/v1.7/UniversalUnityDemosaics_BepInEx5_v1.7.zip",
+            "https://gh-proxy.com/https://github.com/ManlyMarco/UniversalUnityDemosaics/releases/download/v1.7/UniversalUnityDemosaics_BepInEx5_v1.7.zip",
+        ],
+    },
+    "demosaic_il2cpp": {
+        "filename": "UniversalUnityDemosaics_BepInEx6_IL2CPP_net6_v1.7.zip",
+        "sha256": "1b3d3ba2cdad12dbfc3a12b6cc041e1c0e0cd017e5675cb336558809d1a12b1e",
+        "label": "UniversalUnityDemosaics v1.7 (BepInEx 6 / IL2CPP net6)",
+        "urls": [
+            "https://github.com/ManlyMarco/UniversalUnityDemosaics/releases/download/v1.7/UniversalUnityDemosaics_BepInEx6_IL2CPP_net6_v1.7.zip",
+            "https://ghfast.top/https://github.com/ManlyMarco/UniversalUnityDemosaics/releases/download/v1.7/UniversalUnityDemosaics_BepInEx6_IL2CPP_net6_v1.7.zip",
+            "https://gh-proxy.com/https://github.com/ManlyMarco/UniversalUnityDemosaics/releases/download/v1.7/UniversalUnityDemosaics_BepInEx6_IL2CPP_net6_v1.7.zip",
+        ],
+    },
 }
+
+# 可选 Unity 实时渲染去码模式（(mode_key, GUI 展示文案, Mono 对应 DLL 列表)）
+# 注意：官方建议逐个模式切换尝试，切勿同时放入全部 6 个 DLL 引发模型冲突。
+DEMOSAIC_MODES: Tuple[Tuple[str, str, Tuple[str, ...]], ...] = (
+    ("none", "不安装（关闭）", ()),
+    ("dumb_renderer", "通用首选 (DumbRenderer)", ("DumbRendererDemosaic.dll",)),
+    ("combined_mesh", "合并网格 (CombinedMesh)", ("CombinedMeshDemosaic.dll",)),
+    ("dumb_and_combined", "通用 + 合并网格组合", ("DumbRendererDemosaic.dll", "CombinedMeshDemosaic.dll")),
+    ("material_replace", "Live2D 防隐身 (MaterialReplace)", ("MaterialReplaceDemosaic.dll",)),
+    ("shader_replace", "Shader 替换 (ShaderReplace)", ("ShaderReplaceDemosaic.dll",)),
+    ("cubism_model", "Cubism 框架专用 (CubismModel)", ("CubismModelDemosaic.dll",)),
+    ("dumb_type", "方法拦截兜底 (DumbType)", ("DumbTypeDemosaic.dll",)),
+)
+
+DEMOSAIC_MODE_BY_KEY: Dict[str, Tuple[str, Tuple[str, ...]]] = {
+    k: (label, dlls) for k, label, dlls in DEMOSAIC_MODES
+}
+DEMOSAIC_KEY_BY_LABEL: Dict[str, str] = {label: k for k, label, _ in DEMOSAIC_MODES}
+IL2CPP_DEMOSAIC_DLL = "DumbRendererDemosaic_Il2Cpp_net6.dll"
+ALL_DEMOSAIC_DLLS: Tuple[str, ...] = (
+    "DumbRendererDemosaic.dll",
+    "CombinedMeshDemosaic.dll",
+    "MaterialReplaceDemosaic.dll",
+    "ShaderReplaceDemosaic.dll",
+    "CubismModelDemosaic.dll",
+    "DumbTypeDemosaic.dll",
+    IL2CPP_DEMOSAIC_DLL,
+)
 
 
 @dataclass
@@ -655,3 +704,102 @@ def install_unity_runtime_and_config(
         report.created_files.append(rel_cfg)
 
     return report
+
+
+# ============================================================================
+# 5. 可选 Unity 实时渲染去码插件（按需拉取、单选热切换、清单追踪无损卸载）
+# ============================================================================
+def detect_installed_demosaic_dlls(game_dir: str) -> List[str]:
+    """检测目标 Unity 游戏 BepInEx/plugins 下当前已安装的 UniversalUnityDemosaics DLL。"""
+    plugins_dir = os.path.join(os.path.abspath(game_dir), "BepInEx", "plugins")
+    if not os.path.isdir(plugins_dir):
+        return []
+    found: List[str] = []
+    for dll in ALL_DEMOSAIC_DLLS:
+        if os.path.isfile(os.path.join(plugins_dir, dll)):
+            found.append(dll)
+    return found
+
+
+def apply_unity_demosaic_plugin(
+    game_dir: str,
+    mode: str = "none",
+    ensure_bepinex: bool = True,
+    cache_dir: Optional[str] = None,
+    log_cb: Optional[Callable[[str], None]] = None,
+) -> Tuple[List[str], List[str], List[str], List[str]]:
+    """按所选模式在 Unity 游戏中安装、切换或移除 UniversalUnityDemosaics 插件。
+
+    返回: (installed_dll_names, created_rel_files, removed_rel_files, notes)
+    """
+    if mode not in DEMOSAIC_MODE_BY_KEY:
+        raise ValueError(f"不支持的 Unity 去码模式: {mode}")
+
+    profile = inspect_unity_game(game_dir)
+    game_root = profile.game_root
+    plugins_dir = os.path.join(game_root, "BepInEx", "plugins")
+
+    created_rel: List[str] = []
+    removed_rel: List[str] = []
+    installed_dlls: List[str] = []
+    notes: List[str] = []
+
+    def emit(m: str):
+        if log_cb:
+            log_cb(m)
+
+    # 先清理此前安装过的任意已知去码 DLL，确保切换模式无冲突残留
+    if os.path.isdir(plugins_dir):
+        for dll in ALL_DEMOSAIC_DLLS:
+            old_p = os.path.join(plugins_dir, dll)
+            if os.path.isfile(old_p):
+                os.remove(old_p)
+                removed_rel.append(os.path.relpath(old_p, game_root))
+
+    if mode == "none":
+        if removed_rel:
+            emit(f"[Unity去码] 已移除原有去码插件: {', '.join(os.path.basename(x) for x in removed_rel)}")
+        else:
+            emit("[Unity去码] 当前未安装去码插件，无需清理。")
+        return installed_dlls, created_rel, removed_rel, notes
+
+    # 需要安装去码插件时，若游戏尚无 BepInEx 框架则先自动无损补齐
+    if ensure_bepinex and profile.is_full_game_dir and not profile.has_bepinex:
+        bep_key = f"bepinex_{profile.backend}_{profile.arch}"
+        bep_zip = ensure_runtime_zip(bep_key, cache_dir=cache_dir, log_cb=log_cb)
+        new_bep = safe_extract_zip_tracked(bep_zip, game_root, overwrite_existing=False)
+        created_rel.extend(new_bep)
+        notes.append(f"已自动补齐 BepInEx ({profile.backend.upper()}/{profile.arch})")
+
+    os.makedirs(plugins_dir, exist_ok=True)
+    if profile.backend == "il2cpp":
+        pkg_key = "demosaic_il2cpp"
+        want_dlls = (IL2CPP_DEMOSAIC_DLL,)
+        if mode != "dumb_renderer":
+            notes.append(f"IL2CPP 上游目前仅提供 {IL2CPP_DEMOSAIC_DLL} 单模式，已自动适配安装")
+    else:
+        pkg_key = "demosaic_mono"
+        want_dlls = DEMOSAIC_MODE_BY_KEY[mode][1]
+
+    dm_zip = ensure_runtime_zip(pkg_key, cache_dir=cache_dir, log_cb=log_cb)
+    want_set = set(want_dlls)
+    with zipfile.ZipFile(dm_zip, "r") as zf:
+        for info in zf.infolist():
+            if info.is_dir():
+                continue
+            bname = os.path.basename(info.filename.replace("\\", "/"))
+            if bname not in want_set:
+                continue
+            dst = os.path.join(plugins_dir, bname)
+            with zf.open(info, "r") as src, open(dst, "wb") as out_f:
+                shutil.copyfileobj(src, out_f)
+            installed_dlls.append(bname)
+            created_rel.append(os.path.relpath(dst, game_root))
+
+    if not installed_dlls:
+        raise RuntimeError(f"在 {os.path.basename(dm_zip)} 中未找到目标去码插件: {', '.join(want_dlls)}")
+
+    emit(f"[Unity去码] 已部署 ({profile.backend.upper()}): {', '.join(installed_dlls)}")
+    notes.append("仅对实时渲染马赛克层有效（写死在 2D 原图的马赛克无效）；若画面异常请切换其他模式或选「不安装」移除")
+    return installed_dlls, created_rel, removed_rel, notes
+

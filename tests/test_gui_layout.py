@@ -43,7 +43,8 @@ class TestGuiDialogLayout(unittest.TestCase):
         self.assertEqual(h2, 720 - 80)
 
     def test_manage_and_api_dialogs_not_fixed_unresizable(self):
-        gui_src = open(os.path.join(ROOT, "30_src", "gui.py"), "r", encoding="utf-8").read()
+        with open(os.path.join(ROOT, "30_src", "gui.py"), "r", encoding="utf-8") as f:
+            gui_src = f.read()
         self.assertNotIn("win.resizable(False, False)", gui_src)
         self.assertIn("self._fit_dialog_window(win, min_w=720, min_h=520)", gui_src)
         self.assertIn("self._fit_dialog_window(win, min_w=640, min_h=380)", gui_src)

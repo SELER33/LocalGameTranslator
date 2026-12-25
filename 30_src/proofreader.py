@@ -201,7 +201,7 @@ def auto_retranslate_entries(
             )
         )
     else:
-        if not os.path.isfile(run_cfg.llama_server_abs_path) or not os.path.isfile(run_cfg.model_abs_path):
+        if not os.path.isfile(run_cfg.llama_server_exe) or not os.path.isfile(run_cfg.model_abs_path):
             raise FileNotFoundError(
                 "未检测到本地翻译模型或加速引擎。\n"
                 "请先在主界面点击「一键部署」完成模型部署，或在「外部 API 设置」中切换到外部 API 模式。"

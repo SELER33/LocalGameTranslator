@@ -499,6 +499,16 @@ process.exit(0);
             httpd.shutdown()
             httpd.server_close()
 
+        # 3. 本地模式路径检查应使用 AppConfig.llama_server_exe（缺模型时抛 FileNotFoundError 而非 AttributeError）
+        missing_cfg = config_mod.AppConfig(api_mode="local", model_path=os.path.join(self.tmp, "nonexistent.gguf"))
+        with self.assertRaises(FileNotFoundError):
+            proofreader.auto_retranslate_entries(
+                flagged,
+                primary_lang="ja",
+                cfg=missing_cfg,
+                glossary=glossary_mod.Glossary(),
+            )
+
 
 if __name__ == "__main__":
     unittest.main()

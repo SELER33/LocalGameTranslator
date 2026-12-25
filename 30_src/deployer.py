@@ -154,6 +154,59 @@ def check_disk_space_for_deploy(
     return req_mb, free_mb
 
 
+def check_deploy_location_safety(root_dir: str | None = None) -> Tuple[bool, str]:
+    """首次展开前检查当前目录写入权限及是否位于桌面/下载根目录/系统目录等易混乱位置。
+    返回 (is_writable, warning_or_error_msg)：
+    - (False, msg)：无写权限或位于受保护系统目录，应阻止部署；
+    - (True, msg)：可写但建议换独立空文件夹（如直接放在桌面/下载区/盘符根目录），弹窗提醒用户确认；
+    - (True, "")：安全独立目录，可直接部署。
+    """
+    base = os.path.abspath(root_dir or ROOT)
+    norm_low = os.path.normcase(base).rstrip("\\/")
+    # 1) 检测受保护系统目录（Program Files / Windows）
+    for env_key in ("ProgramFiles", "ProgramFiles(x86)", "SystemRoot", "WINDIR"):
+        sys_dir = os.environ.get(env_key)
+        if sys_dir:
+            s_low = os.path.normcase(os.path.abspath(sys_dir)).rstrip("\\/")
+            if norm_low == s_low or norm_low.startswith(s_low + os.sep):
+                return (
+                    False,
+                    f"当前目录位于受系统保护的只读路径（{base}），无法正常写入模型与配置。\n"
+                    "请先在 D 盘等空间充足的分区新建一个独立空文件夹（例如 D:\\GameTranslator\\），把 GameTranslator.exe 放进去再展开。",
+                )
+
+    # 2) 实测写权限
+    probe = os.path.join(base, ".gt_write_probe.tmp")
+    try:
+        os.makedirs(base, exist_ok=True)
+        with open(probe, "wb") as f:
+            f.write(b"ok")
+        os.remove(probe)
+    except OSError as e:
+        return (
+            False,
+            f"当前目录没有写入权限（{base}: {e}）。\n"
+            "请将 GameTranslator.exe 移动到有写入权限的独立空文件夹后再展开。",
+        )
+
+    # 3) 软提醒：直接放在盘符根目录、桌面或下载根目录
+    drive, tail = os.path.splitdrive(base)
+    if drive and tail in ("\\", "/", ""):
+        return (
+            True,
+            f"检测到程序直接放在盘符根目录（{base}），展开后会在根目录生成多个工作文件夹。\n"
+            "强烈建议先新建一个独立空文件夹（如 D:\\GameTranslator\\）再放入运行。仍要在此处展开吗？",
+        )
+    bname = os.path.basename(base).lower()
+    if bname in ("desktop", "桌面", "downloads", "下载"):
+        return (
+            True,
+            f"检测到程序直接放在「{os.path.basename(base)}」中，展开后会在同级生成 00_input / 10_model / 20_env 等文件夹。\n"
+            "建议先新建一个独立空文件夹再把 GameTranslator.exe 放进去。确定要直接在这里展开吗？",
+        )
+    return (True, "")
+
+
 @dataclass
 class HardwareInfo:
     gpu_name: str

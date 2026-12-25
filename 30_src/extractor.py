@@ -1504,20 +1504,27 @@ def extract_unity(
 
 
 # ============================================================================
-# 统一自动识别与导出入口
+# 统一自动识别与导出入口（支持上下 2 层智能寻根与未解压压缩包提醒）
 # ============================================================================
-def detect_extractable_engine(game_dir: str) -> str:
-    game_dir = os.path.abspath(game_dir)
-    if not os.path.isdir(game_dir):
-        raise FileNotFoundError(f"游戏目录不存在: {game_dir}")
+_ARCHIVE_EXTS = (".zip", ".rar", ".7z", ".tar", ".gz")
+_NEST_PRIORITY_NAMES = ("data", "bin", "game", "www", "app")
+_NEST_SKIP_NAMES = frozenset({
+    "saves", "save", "cache", "logs", "log", "__pycache__", "bepinex", "dotnet",
+    "streamingassets", "resources", "managed", "mono", "il2cpp_data", "plugins", "gi", "tl",
+})
 
+
+def _detect_extractable_engine_exact(game_dir: str) -> str | None:
     # 1) Ren'Py
     sub_game = os.path.join(game_dir, "game")
     if os.path.isdir(sub_game):
-        if os.path.isdir(os.path.join(game_dir, "renpy")) or any(
-            fn.lower().endswith((".rpa", ".rpyc", ".rpy")) for fn in os.listdir(sub_game)
-        ):
-            return "renpy"
+        try:
+            if os.path.isdir(os.path.join(game_dir, "renpy")) or any(
+                fn.lower().endswith((".rpa", ".rpyc", ".rpy")) for fn in os.listdir(sub_game)
+            ):
+                return "renpy"
+        except OSError:
+            pass
     if os.path.basename(game_dir).lower() == "game" and os.path.isdir(os.path.join(os.path.dirname(game_dir), "renpy")):
         return "renpy"
 
@@ -1545,9 +1552,96 @@ def detect_extractable_engine(game_dir: str) -> str:
     if _find_wolf_root(game_dir):
         return "wolf"
 
-    # 8) Unity (BepInEx / StreamingAssets)
+    # 8) Unity
     if _find_unity_root(game_dir):
         return "unity"
+
+    return None
+
+
+def _iter_nearby_game_dirs(base_dir: str) -> List[str]:
+    """生成用于智能寻根的候补目录：先查上 1 层（选太深时），再向下探测 1~2 层（外壳启动器/套娃解压目录）。"""
+    base = os.path.abspath(base_dir)
+    out: List[str] = []
+    seen = {os.path.normcase(base)}
+
+    def _add(p: str):
+        ap = os.path.abspath(p)
+        k = os.path.normcase(ap)
+        if k not in seen and os.path.isdir(ap):
+            seen.add(k)
+            out.append(ap)
+
+    # 1) 向上回溯 1 层（用户不小心点进了 *_Data / www / game / BepInEx / Data 子目录）
+    bname = os.path.basename(base).lower()
+    parent = os.path.dirname(base)
+    if parent and parent != base and (
+        bname.endswith("_data") or bname in ("www", "game", "bepinex", "data", "scenario", "managed")
+    ):
+        _add(parent)
+
+    # 2) 向下 1 层：优先 Data/bin/game/www，其次同名套娃或少量直接子目录
+    def _child_dirs(d: str) -> List[str]:
+        try:
+            subs = [
+                os.path.join(d, fn)
+                for fn in sorted(os.listdir(d))
+                if os.path.isdir(os.path.join(d, fn))
+                and not fn.startswith(".")
+                and not fn.lower().endswith("_data")
+                and fn.lower() not in _NEST_SKIP_NAMES
+            ]
+        except OSError:
+            return []
+        subs.sort(key=lambda p: (0 if os.path.basename(p).lower() in _NEST_PRIORITY_NAMES else 1, os.path.basename(p).lower()))
+        return subs
+
+    lvl1 = _child_dirs(base)
+    for d1 in lvl1[:8]:
+        _add(d1)
+    # 3) 向下 2 层（仅当第 1 层是同名/单一套娃目录，或包含 Data/bin 子目录时）
+    for d1 in lvl1[:4]:
+        lvl2 = _child_dirs(d1)
+        if len(lvl1) == 1 or os.path.basename(d1).lower() == bname:
+            for d2 in lvl2[:6]:
+                _add(d2)
+        else:
+            for d2 in lvl2:
+                if os.path.basename(d2).lower() in _NEST_PRIORITY_NAMES:
+                    _add(d2)
+    return out
+
+
+def _has_unextracted_archives(folder: str) -> List[str]:
+    try:
+        return [
+            fn for fn in sorted(os.listdir(folder))
+            if os.path.isfile(os.path.join(folder, fn)) and fn.lower().endswith(_ARCHIVE_EXTS)
+        ]
+    except OSError:
+        return []
+
+
+def resolve_extractable_game_dir(game_dir: str) -> Tuple[str, str]:
+    """智能解析可提取原文的游戏根目录，返回 (engine, resolved_game_dir)。"""
+    game_dir = os.path.abspath(game_dir)
+    if not os.path.isdir(game_dir):
+        raise FileNotFoundError(f"游戏目录不存在: {game_dir}")
+
+    eng = _detect_extractable_engine_exact(game_dir)
+    if eng:
+        return eng, game_dir
+
+    for cand in _iter_nearby_game_dirs(game_dir):
+        eng = _detect_extractable_engine_exact(cand)
+        if eng:
+            return eng, cand
+
+    archives = _has_unextracted_archives(game_dir)
+    if archives:
+        raise RuntimeError(
+            f"目录中检测到未解压的压缩包（{', '.join(archives[:3])}），请先解压后再选择解压后的游戏根目录。"
+        )
 
     raise RuntimeError(
         f"未识别到支持直接提取原文的游戏引擎: {game_dir}\n"
@@ -1556,14 +1650,27 @@ def detect_extractable_engine(game_dir: str) -> str:
     )
 
 
+def detect_extractable_engine(game_dir: str) -> str:
+    engine, _resolved = resolve_extractable_game_dir(game_dir)
+    return engine
+
+
 def extract_from_game_dir(
     game_dir: str,
     out_json_path: str | None = None,
     log_cb: Callable[[str], None] | None = None,
 ) -> ExtractResult:
-    game_dir = os.path.abspath(game_dir)
-    engine = detect_extractable_engine(game_dir)
-    game_name = _safe_game_stem(game_dir)
+    orig_dir = os.path.abspath(game_dir)
+    engine, game_dir = resolve_extractable_game_dir(orig_dir)
+    if log_cb and os.path.normcase(game_dir) != os.path.normcase(orig_dir):
+        log_cb(f"[自动寻根] 已自动定位实际游戏目录: {game_dir}")
+    # 若实际目录是 Data/bin 等通用子目录，优先用外层游戏名命名输出 JSON（更直观且防张冠李戴）
+    stem_dir = (
+        os.path.dirname(game_dir)
+        if os.path.basename(game_dir).lower() in ("data", "bin", "www", "game") and os.path.dirname(game_dir) != game_dir
+        else game_dir
+    )
+    game_name = _safe_game_stem(stem_dir)
     speakers: Dict[str, str] = {}
 
     if engine == "renpy":

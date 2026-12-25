@@ -1,0 +1,205 @@
+# -*- coding: utf-8 -*-
+"""防误操作与自愈机制单元测试（自动寻根、压缩包提示、防张冠李戴、运行中保护、完整清单卸载脚本、部署位置检查、重复按钮回归、Unity杂音过滤）。"""
+from __future__ import annotations
+
+import json
+import os
+import shutil
+import struct
+import sys
+import tempfile
+import types
+import unittest
+import zipfile
+from unittest import mock
+
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+if ROOT not in sys.path:
+    sys.path.insert(0, ROOT)
+
+if "gt_core" not in sys.modules:
+    _pkg = types.ModuleType("gt_core")
+    _pkg.__path__ = [os.path.join(ROOT, "30_src")]
+    sys.modules["gt_core"] = _pkg
+
+from gt_core import deployer, extractor, patcher, unity_extractor, unity_runtime
+
+
+def _fake_pe_x64() -> bytes:
+    buf = bytearray(0x100)
+    buf[0:2] = b"MZ"
+    struct.pack_into("<I", buf, 0x3C, 0x80)
+    buf[0x80:0x84] = b"PE\x00\x00"
+    struct.pack_into("<H", buf, 0x84, 0x8664)
+    return bytes(buf)
+
+
+class TestSafeguardsAndFoolproofing(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp(prefix="ut_safe_")
+
+    def tearDown(self):
+        shutil.rmtree(self.tmp, ignore_errors=True)
+
+    def test_auto_resolve_wrapper_data_subdir_and_too_deep_subdir(self):
+        # 模拟外壳启动器目录：OuterGame/launcher.exe + OuterGame/Data/UnityPlayer.dll + OuterGame/Data/OuterGame_Data/Managed
+        outer = os.path.join(self.tmp, "OuterGame")
+        data_sub = os.path.join(outer, "Data")
+        u_data = os.path.join(data_sub, "OuterGame_Data")
+        os.makedirs(os.path.join(u_data, "Managed"))
+        with open(os.path.join(outer, "launcher.exe"), "wb") as f:
+            f.write(b"MZ")
+        with open(os.path.join(data_sub, "UnityPlayer.dll"), "wb") as f:
+            f.write(_fake_pe_x64())
+
+        # 选外层外壳目录 → 自动向下定位至 Data
+        eng_e, root_e = extractor.resolve_extractable_game_dir(outer)
+        self.assertEqual(eng_e, "unity")
+        self.assertEqual(os.path.normcase(root_e), os.path.normcase(data_sub))
+
+        eng_p, _detail, root_p = patcher.resolve_game_engine(outer)
+        self.assertEqual(eng_p, "unity")
+        self.assertEqual(os.path.normcase(root_p), os.path.normcase(data_sub))
+
+        # 选得太深（点进了 OuterGame_Data）→ 自动向上定位至 Data
+        eng_up, root_up = extractor.resolve_extractable_game_dir(u_data)
+        self.assertEqual(eng_up, "unity")
+        self.assertEqual(os.path.normcase(root_up), os.path.normcase(data_sub))
+
+    def test_unextracted_archive_folder_gives_friendly_hint(self):
+        arc_dir = os.path.join(self.tmp, "ArchiveOnly")
+        os.makedirs(arc_dir)
+        with open(os.path.join(arc_dir, "MyGame_v1.0.zip"), "wb") as f:
+            f.write(b"PK\x05\x06" + b"\x00" * 18)
+
+        with self.assertRaises(RuntimeError) as ctx1:
+            extractor.resolve_extractable_game_dir(arc_dir)
+        self.assertIn("未解压的压缩包", str(ctx1.exception))
+
+        with self.assertRaises(RuntimeError) as ctx2:
+            patcher.resolve_game_engine(arc_dir)
+        self.assertIn("未解压的压缩包", str(ctx2.exception))
+
+    def test_translation_mismatch_and_incomplete_detection(self):
+        g_beta = os.path.join(self.tmp, "BetaChronicle", "Data")
+        os.makedirs(os.path.join(g_beta, "BetaChronicle_Data", "Managed"))
+        with open(os.path.join(g_beta, "UnityPlayer.dll"), "wb") as f:
+            f.write(_fake_pe_x64())
+
+        logs_dir = os.path.join(self.tmp, "logs")
+        os.makedirs(logs_dir)
+        with open(os.path.join(logs_dir, "BetaChronicle_extracted_report.json"), "w", encoding="utf-8") as f:
+            json.dump({"completed": False, "translated_total": 120, "total_entries": 500}, f)
+
+        # 不同游戏名 -> 触发防张冠李戴
+        chk1 = patcher.check_translation_match_and_completeness(
+            os.path.join(self.tmp, "AlphaStory_extracted.zh.json"), g_beta, logs_dir=logs_dir
+        )
+        self.assertTrue(chk1["name_mismatch"])
+        self.assertFalse(chk1["incomplete"])
+
+        # MTool 默认通用文件名 -> 不误报
+        chk2 = patcher.check_translation_match_and_completeness(
+            os.path.join(self.tmp, "ManualTransFile.zh.json"), g_beta, logs_dir=logs_dir
+        )
+        self.assertFalse(chk2["name_mismatch"])
+
+        # 匹配父目录名但上次暂停 -> 识别为匹配 + 半成品
+        chk3 = patcher.check_translation_match_and_completeness(
+            os.path.join(self.tmp, "BetaChronicle_extracted.zh.json"), g_beta, logs_dir=logs_dir
+        )
+        self.assertFalse(chk3["name_mismatch"])
+        self.assertTrue(chk3["incomplete"])
+
+    def test_running_game_blocks_patch_and_uninstall(self):
+        game_dir = os.path.join(self.tmp, "ActiveGame")
+        os.makedirs(os.path.join(game_dir, "ActiveGame_Data", "Managed"))
+        with open(os.path.join(game_dir, "UnityPlayer.dll"), "wb") as f:
+            f.write(_fake_pe_x64())
+        with open(os.path.join(game_dir, "ActiveGame.exe"), "wb") as f:
+            f.write(_fake_pe_x64())
+        zh_json = os.path.join(self.tmp, "ActiveGame.zh.json")
+        with open(zh_json, "w", encoding="utf-8") as f:
+            json.dump({"Hello": "你好"}, f, ensure_ascii=False)
+
+        with mock.patch.object(patcher, "find_running_game_exes", return_value=["ActiveGame.exe"]):
+            with self.assertRaises(RuntimeError) as c1:
+                patcher.install_patch_to_game(zh_json, game_dir, install_unity_runtime=False)
+            self.assertIn("正在运行", str(c1.exception))
+            with self.assertRaises(RuntimeError) as c2:
+                patcher.uninstall_patch_from_game(game_dir)
+            self.assertIn("正在运行", str(c2.exception))
+
+    def test_unity_uninstall_bat_covers_full_manifest_and_safe_rd(self):
+        game_dir = os.path.join(self.tmp, "FullBatUnity")
+        os.makedirs(os.path.join(game_dir, "FullBatUnity_Data", "Managed"))
+        with open(os.path.join(game_dir, "UnityPlayer.dll"), "wb") as f:
+            f.write(_fake_pe_x64())
+        cache_dir = os.path.join(self.tmp, "rt_cache")
+        os.makedirs(cache_dir)
+
+        def _mkzip(name, entries):
+            import hashlib
+            p = os.path.join(cache_dir, name)
+            with zipfile.ZipFile(p, "w") as zf:
+                for k, v in entries.items():
+                    zf.writestr(k, v)
+            with open(p, "rb") as rf:
+                return hashlib.sha256(rf.read()).hexdigest().lower()
+
+        b_sha = _mkzip("BepInEx_win_x64_5.4.23.6.zip", {"winhttp.dll": b"W", "BepInEx/core/BepInEx.dll": b"B"})
+        x_sha = _mkzip(
+            "XUnity.AutoTranslator-BepInEx-5.6.4.zip",
+            {"BepInEx/plugins/XUnity.AutoTranslator/Plugin.dll": b"X"},
+        )
+        zh_json = os.path.join(self.tmp, "FullBatUnity.zh.json")
+        with open(zh_json, "w", encoding="utf-8") as f:
+            json.dump({"Start": "开始"}, f, ensure_ascii=False)
+
+        fake_cat = {
+            **unity_runtime.UNITY_RUNTIME_CATALOG,
+            "bepinex_mono_x64": {**unity_runtime.UNITY_RUNTIME_CATALOG["bepinex_mono_x64"], "sha256": b_sha},
+            "xunity_mono": {**unity_runtime.UNITY_RUNTIME_CATALOG["xunity_mono"], "sha256": x_sha},
+        }
+        with mock.patch.dict(unity_runtime.UNITY_RUNTIME_CATALOG, fake_cat, clear=True):
+            patcher.install_patch_to_game(zh_json, game_dir, install_unity_runtime=True, unity_cache_dir=cache_dir)
+
+        with open(os.path.join(game_dir, "uninstall_zh_patch.bat"), "r", encoding="ascii") as bf:
+            bat_txt = bf.read()
+        self.assertIn("winhttp.dll", bat_txt)
+        self.assertIn("BepInEx\\core\\BepInEx.dll", bat_txt)
+        self.assertIn("zh_patch_manifest.json", bat_txt)
+        self.assertIn("rd /q ", bat_txt)
+        self.assertNotIn("rd /s", bat_txt.lower())
+
+    def test_deploy_location_safety_checks(self):
+        # 正常独立空子目录 -> 通过无警告
+        safe_dir = os.path.join(self.tmp, "MyTranslatorBase")
+        os.makedirs(safe_dir)
+        ok, msg = deployer.check_deploy_location_safety(safe_dir)
+        self.assertTrue(ok)
+        self.assertEqual(msg, "")
+
+        # 桌面 / 下载根目录 -> 可写但给软提醒
+        desk_dir = os.path.join(self.tmp, "Desktop")
+        os.makedirs(desk_dir)
+        ok2, msg2 = deployer.check_deploy_location_safety(desk_dir)
+        self.assertTrue(ok2)
+        self.assertIn("独立空文件夹", msg2)
+
+    def test_unity_animator_camera_noise_and_no_duplicate_close_button(self):
+        self.assertFalse(unity_extractor.is_unity_translatable_text("Base Layer.walk_cycle_vmd"))
+        self.assertFalse(unity_extractor.is_unity_translatable_text("エンディングACamera"))
+        self.assertFalse(unity_extractor.is_unity_translatable_text("Shader not found ({0})"))
+        self.assertTrue(unity_extractor.is_unity_translatable_text("鋭い針の山に体を貫かれて即死。"))
+
+        with open(os.path.join(ROOT, "30_src", "gui.py"), "r", encoding="utf-8") as f:
+            src = f.read()
+        start = src.index("def _open_manage_base_dialog")
+        end = src.index("def _browse_game_dir", start)
+        dialog_src = src[start:end]
+        self.assertEqual(dialog_src.count('text="关闭"'), 1)
+
+
+if __name__ == "__main__":
+    unittest.main()

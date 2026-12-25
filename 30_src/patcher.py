@@ -14,10 +14,11 @@ import json
 import os
 import re
 import shutil
+import subprocess
 import sys
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
-from .config import OUTPUT_DIR, ROOT
+from .config import LOGS_DIR, OUTPUT_DIR, ROOT
 
 CUSTOM_FONT_DIR = os.path.join(ROOT, "20_env", "fonts")
 SYSTEM_FONT_CANDIDATES = [
@@ -1159,17 +1160,32 @@ def _write_uninstall_bat(
     rel_deletes: List[str],
     rel_restore_pair: Tuple[str, str] | None = None,
     done_msg: str = "Chinese patch removed.",
+    rel_restore_pairs: List[Tuple[str, str]] | None = None,
+    rel_rm_empty_dirs: List[str] | None = None,
 ):
-    """生成纯 ASCII+CRLF 卸载脚本；若任何相对路径含非 ASCII（如中文子目录），改用 PowerShell UTF-16LE Base64 避免 cmd 乱码截断。"""
-    all_rels = list(rel_deletes) + (list(rel_restore_pair) if rel_restore_pair else [])
+    """生成纯 ASCII+CRLF 卸载脚本；支持多备份还原、大清单分行删除与空目录清理（绝不删除非空目录）；含非 ASCII 路径自动切 UTF-16LE Base64 PowerShell。"""
+    restores: List[Tuple[str, str]] = []
+    if rel_restore_pair:
+        restores.append(rel_restore_pair)
+    if rel_restore_pairs:
+        for pair in rel_restore_pairs:
+            if pair not in restores:
+                restores.append(pair)
+    rm_dirs = list(rel_rm_empty_dirs or [])
+    all_rels = list(rel_deletes) + [p for pair in restores for p in pair] + rm_dirs
+
     if all(_is_pure_ascii(p) for p in all_rels):
         lines = ["@echo off", "setlocal", 'cd /d "%~dp0"']
-        if rel_restore_pair:
-            src_bak, dst_orig = rel_restore_pair
+        for src_bak, dst_orig in restores:
             lines.append(f'if exist "{src_bak}" move /y "{src_bak}" "{dst_orig}" >nul')
-        if rel_deletes:
-            quoted = " ".join(f'"{p}"' for p in rel_deletes)
+        # 按 8 个文件一组分行删除，避免超过 cmd.exe 8191 字符单行上限
+        for i in range(0, len(rel_deletes), 8):
+            chunk = rel_deletes[i : i + 8]
+            quoted = " ".join(f'"{p}"' for p in chunk)
             lines.append(f"del /f /q {quoted} 2>nul")
+        # 仅删除已变空的目录（不带 /s，绝不误删玩家非空 Mod 目录）
+        for rd in rm_dirs:
+            lines.append(f'rd /q "{rd}" 2>nul')
         lines.append(f"echo [OK] {done_msg}")
         lines.append("if not defined NOPAUSE pause")
         _write_bat_ascii_crlf(bat_path, lines)
@@ -1180,8 +1196,7 @@ def _write_uninstall_bat(
         return "'" + s.replace("'", "''") + "'"
 
     ps_lines = ["$ProgressPreference='SilentlyContinue'", "$base = (Get-Location).Path"]
-    if rel_restore_pair:
-        src_bak, dst_orig = rel_restore_pair
+    for src_bak, dst_orig in restores:
         ps_lines.append(
             f"$bak = Join-Path $base {_ps_quote(src_bak)}; $dst = Join-Path $base {_ps_quote(dst_orig)}; "
             "if (Test-Path -LiteralPath $bak) { Move-Item -LiteralPath $bak -Destination $dst -Force }"
@@ -1190,6 +1205,11 @@ def _write_uninstall_bat(
         ps_lines.append(
             f"$p = Join-Path $base {_ps_quote(rel)}; "
             "if (Test-Path -LiteralPath $p) { Remove-Item -LiteralPath $p -Force }"
+        )
+    for rd in rm_dirs:
+        ps_lines.append(
+            f"$d = Join-Path $base {_ps_quote(rd)}; "
+            "if ((Test-Path -LiteralPath $d) -and ((Get-ChildItem -LiteralPath $d -Force | Measure-Object).Count -eq 0)) { Remove-Item -LiteralPath $d }"
         )
     ps_script = "; ".join(ps_lines)
     encoded = base64.b64encode(ps_script.encode("utf-16-le")).decode("ascii")
@@ -1316,22 +1336,21 @@ def _detect_wolf_root_patch(game_dir: str) -> bool:
     return False
 
 
-def detect_game_engine(game_dir: str) -> Tuple[str, str]:
-    """检测目标游戏目录引擎，返回 (engine, entry_detail)。
-    支持：renpy / nwjs / twine(独立HTML) / unity / kirikiri / rpgm_ruby / wolf
-    """
-    game_dir = os.path.abspath(game_dir)
-
+def _detect_game_engine_exact(game_dir: str) -> Tuple[str, str] | None:
+    """精确检测单个目录的游戏引擎，不匹配返回 None。"""
     # 1) 检查 Ren'Py：存在 game/ 目录且内部有 .rpa / .rpy / .rpyc 或同级有 renpy/ 目录
     sub_game = os.path.join(game_dir, "game")
     if os.path.isdir(sub_game):
-        has_renpy_dir = os.path.isdir(os.path.join(game_dir, "renpy"))
-        has_renpy_files = any(
-            fn.lower().endswith((".rpa", ".rpy", ".rpyc"))
-            for fn in os.listdir(sub_game)
-        )
-        if has_renpy_dir or has_renpy_files:
-            return ("renpy", sub_game)
+        try:
+            has_renpy_dir = os.path.isdir(os.path.join(game_dir, "renpy"))
+            has_renpy_files = any(
+                fn.lower().endswith((".rpa", ".rpy", ".rpyc"))
+                for fn in os.listdir(sub_game)
+            )
+            if has_renpy_dir or has_renpy_files:
+                return ("renpy", sub_game)
+        except OSError:
+            pass
     if os.path.basename(game_dir).lower() == "game" and os.path.isdir(os.path.join(os.path.dirname(game_dir), "renpy")):
         return ("renpy", game_dir)
 
@@ -1389,10 +1408,164 @@ def detect_game_engine(game_dir: str) -> Tuple[str, str]:
     if _detect_wolf_root_patch(game_dir):
         return ("wolf", game_dir)
 
+    return None
+
+
+def resolve_game_engine(game_dir: str) -> Tuple[str, str, str]:
+    """检测目标游戏目录引擎（含上下 2 层自动寻根与未解压压缩包提醒），返回 (engine, entry_detail, resolved_root)。"""
+    from .extractor import _has_unextracted_archives, _iter_nearby_game_dirs
+
+    game_dir = os.path.abspath(game_dir)
+    if not os.path.isdir(game_dir):
+        raise FileNotFoundError(f"游戏目录不存在: {game_dir}")
+
+    hit = _detect_game_engine_exact(game_dir)
+    if hit:
+        return hit[0], hit[1], game_dir
+
+    for cand in _iter_nearby_game_dirs(game_dir):
+        hit = _detect_game_engine_exact(cand)
+        if hit:
+            return hit[0], hit[1], cand
+
+    archives = _has_unextracted_archives(game_dir)
+    if archives:
+        raise RuntimeError(
+            f"目录中检测到未解压的压缩包（{', '.join(archives[:3])}），请先解压后再选择解压后的游戏根目录。"
+        )
+
     raise RuntimeError(
         f"未能自动识别游戏引擎目录: {game_dir}\n"
         "支持引擎：Ren'Py、NW.js（RPGM MV/MZ/Tyrano/HTML5）、独立 Twine HTML、Unity（XUnity）、Kirikiri、RPGM XP/VX/VX Ace、Wolf RPG。"
     )
+
+
+def detect_game_engine(game_dir: str) -> Tuple[str, str]:
+    """检测目标游戏目录引擎，返回 (engine, entry_detail)。"""
+    eng, detail, _root = resolve_game_engine(game_dir)
+    return eng, detail
+
+
+def find_running_game_exes(game_dir: str) -> List[str]:
+    """检测目标游戏目录下的主程序 .exe 当前是否正在运行（防文件被锁导致半残补丁）。"""
+    if sys.platform != "win32":
+        return []
+    base = os.path.abspath(game_dir)
+    probe_dirs = [base]
+    if os.path.basename(base).lower() in ("data", "bin", "www", "game"):
+        parent = os.path.dirname(base)
+        if parent and parent != base:
+            probe_dirs.append(parent)
+
+    exe_names: Dict[str, str] = {}
+    for d in probe_dirs:
+        if not os.path.isdir(d):
+            continue
+        try:
+            for fn in os.listdir(d):
+                low = fn.lower()
+                if (
+                    low.endswith(".exe")
+                    and not low.startswith(("unins", "unitycrashhandler", "gametranslator", "setup", "redist"))
+                    and os.path.isfile(os.path.join(d, fn))
+                ):
+                    exe_names[low] = fn
+        except OSError:
+            continue
+    if not exe_names:
+        return []
+
+    try:
+        kwargs = {"creationflags": getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)}
+        out = subprocess.check_output(
+            ["tasklist", "/FO", "CSV", "/NH"],
+            stderr=subprocess.DEVNULL,
+            timeout=5,
+            **kwargs,
+        ).decode("mbcs", errors="ignore")
+    except Exception:
+        return []
+
+    running: List[str] = []
+    for line in out.splitlines():
+        line = line.strip()
+        if not line.startswith('"'):
+            continue
+        end_q = line.find('"', 1)
+        if end_q <= 1:
+            continue
+        proc_name = line[1:end_q].lower()
+        if proc_name in exe_names and exe_names[proc_name] not in running:
+            running.append(exe_names[proc_name])
+    return running
+
+
+def _norm_match_tokens(name: str) -> set[str]:
+    s = re.sub(r"(_extracted|\.zh|\.json)+$", "", name.lower())
+    toks = re.findall(r"[a-z0-9]{2,}|[\u4e00-\u9fff\u3040-\u30ff]{2,}", s)
+    stop = {"win", "windows", "x64", "x86", "pc", "game", "data", "bin", "www", "demo", "ver", "version", "full", "eng", "jp", "cn", "zh", "manualtransfile"}
+    return {t for t in toks if t not in stop and not re.match(r"^v?\d+$", t)}
+
+
+def check_translation_match_and_completeness(
+    json_path: str,
+    game_dir: str,
+    logs_dir: Optional[str] = None,
+) -> Dict[str, Any]:
+    """检查待安装译文是否与目标游戏匹配，以及是否为中途暂停的半成品译文。"""
+    stem = os.path.basename(json_path)
+    for suf in (".zh.json", ".json"):
+        if stem.lower().endswith(suf):
+            stem = stem[: -len(suf)]
+            break
+
+    # MTool 默认通用文件名不做名称失配误报
+    is_generic = stem.lower() in ("manualtransfile", "manualtransfile_extracted", "translations", "output")
+    resolved_dir = os.path.abspath(game_dir)
+    try:
+        _e, _d, resolved_dir = resolve_game_engine(resolved_dir)
+    except Exception:
+        pass
+
+    game_names = [os.path.basename(resolved_dir)]
+    parent_dir = os.path.dirname(resolved_dir)
+    if parent_dir and parent_dir != resolved_dir:
+        game_names.append(os.path.basename(parent_dir))
+
+    json_toks = _norm_match_tokens(stem)
+    game_toks = set()
+    for gn in game_names:
+        game_toks |= _norm_match_tokens(gn)
+
+    name_mismatch = False
+    if not is_generic and json_toks and game_toks and json_toks.isdisjoint(game_toks):
+        name_mismatch = True
+
+    # 检查对应翻译报告是否标记为中途暂停（completed == False）
+    incomplete = False
+    translated_total = 0
+    total_entries = 0
+    ldir = logs_dir or LOGS_DIR
+    report_path = os.path.join(ldir, f"{stem}_report.json")
+    if os.path.isfile(report_path):
+        try:
+            with open(report_path, "r", encoding="utf-8") as rf:
+                rep = json.load(rf)
+            if rep.get("completed") is False:
+                incomplete = True
+            translated_total = int(rep.get("translated_total") or 0)
+            total_entries = int(rep.get("total_entries") or 0)
+        except Exception:
+            pass
+
+    return {
+        "name_mismatch": name_mismatch,
+        "incomplete": incomplete,
+        "json_name": os.path.basename(json_path),
+        "game_label": game_names[1] if (game_names[0].lower() in ("data", "bin", "www", "game") and len(game_names) > 1) else game_names[0],
+        "translated_total": translated_total,
+        "total_entries": total_entries,
+    }
 
 
 def inject_script_into_html(
@@ -1720,18 +1893,28 @@ def install_patch_to_game(
         raise RuntimeError(f"译文文件中没有可注入的已翻译条目: {json_path}")
 
     if forced_engine == "auto":
-        engine, target = detect_game_engine(game_dir)
+        engine, target, resolved_root = resolve_game_engine(game_dir)
     elif forced_engine == "renpy":
-        sub_game = os.path.join(os.path.abspath(game_dir), "game")
-        target = sub_game if os.path.isdir(sub_game) else os.path.abspath(game_dir)
+        resolved_root = os.path.abspath(game_dir)
+        sub_game = os.path.join(resolved_root, "game")
+        target = sub_game if os.path.isdir(sub_game) else resolved_root
         engine = "renpy"
     elif forced_engine in ("nwjs", "twine", "unity", "kirikiri", "rpgm_ruby", "wolf"):
-        det_eng, target = detect_game_engine(game_dir)
+        det_eng, target, resolved_root = resolve_game_engine(game_dir)
         engine = forced_engine if forced_engine != "nwjs" or det_eng != "twine" else "twine"
     else:
         raise ValueError(f"不支持的引擎类型: {forced_engine}")
 
-    game_root = os.path.dirname(target) if engine == "renpy" and os.path.basename(target).lower() == "game" else os.path.abspath(game_dir)
+    game_root = os.path.dirname(target) if engine == "renpy" and os.path.basename(target).lower() == "game" else resolved_root
+    if log_cb and os.path.normcase(game_root) != os.path.normcase(os.path.abspath(game_dir)):
+        log_cb(f"[自动寻根] 已自动定位实际游戏目录: {game_root}")
+
+    running_exes = find_running_game_exes(game_root)
+    if running_exes:
+        raise RuntimeError(
+            f"检测到游戏主程序正在运行（{', '.join(running_exes)}），文件处于占用状态。\n"
+            "请先完全关闭游戏窗口，再点击「安装中文补丁」。"
+        )
 
     if engine == "renpy":
         os.makedirs(target, exist_ok=True)
@@ -1864,17 +2047,35 @@ def install_patch_to_game(
                 indent=2,
             )
 
+        # 生成与软件「卸载补丁」完全等价的完整清单卸载 .bat（删除全部新增文件 + 还原备份 + 仅清理空目录）
+        empty_dirs_rel: List[str] = []
+        seen_d = set()
+        for cf in created_files:
+            cur_d = os.path.dirname(cf)
+            while cur_d and cur_d not in (".", "\\", "/"):
+                k = os.path.normcase(cur_d)
+                if k not in seen_d:
+                    seen_d.add(k)
+                    empty_dirs_rel.append(cur_d)
+                nxt = os.path.dirname(cur_d)
+                if nxt == cur_d:
+                    break
+                cur_d = nxt
+        empty_dirs_rel.sort(key=lambda d: (d.count(os.sep) + d.count("/"), len(d)), reverse=True)
+
+        bat_deletes = list(dict.fromkeys(list(created_files) + [rel_dict, "zh_patch_manifest.json"]))
         uninst = os.path.join(game_root, "uninstall_zh_patch.bat")
         _write_uninstall_bat(
             uninst,
-            rel_deletes=[rel_dict, "zh_patch_manifest.json"],
-            rel_restore_pair=backups_u[0] if backups_u else None,
-            done_msg="Unity XUnity Chinese dictionary removed (for full runtime removal, use Uninstall Patch in GameTranslator).",
+            rel_deletes=bat_deletes,
+            rel_restore_pairs=backups_u,
+            rel_rm_empty_dirs=empty_dirs_rel,
+            done_msg="Unity Chinese patch (dictionary + installed BepInEx/XUnity runtime) removed cleanly.",
         )
         note_str = f"（{'；'.join(runtime_notes)}）" if runtime_notes else ""
         return (
             "unity",
-            f"已安装 Unity 中文补丁到 {game_root}（词典 {len(changed):,} 条{rt_desc}）{note_str}，支持在主界面一键无损卸载。",
+            f"已安装 Unity 中文补丁到 {game_root}（词典 {len(changed):,} 条{rt_desc}）{note_str}，支持一键无损卸载。",
         )
 
     if engine == "kirikiri":
@@ -2009,13 +2210,19 @@ def apply_unity_demosaic_to_game(
     cancel_event: Optional[Any] = None,
 ) -> str:
     """单独对 Unity 游戏安装、热切换或移除可选去码插件，并同步维护 zh_patch_manifest.json 以支持无损卸载。"""
-    eng, _ = detect_game_engine(game_dir)
+    eng, _detail, resolved_root = resolve_game_engine(game_dir)
     if eng != "unity":
         raise RuntimeError(f"当前目录识别为 {eng}，并非 Unity 游戏，无法应用 Unity 去码插件。")
 
+    running_exes = find_running_game_exes(resolved_root)
+    if running_exes:
+        raise RuntimeError(
+            f"检测到游戏主程序正在运行（{', '.join(running_exes)}），请先关闭游戏后再切换或移除去码插件。"
+        )
+
     from .unity_runtime import apply_unity_demosaic_plugin
 
-    game_root = os.path.abspath(game_dir)
+    game_root = resolved_root
     installed_dlls, created_rel, removed_rel, notes = apply_unity_demosaic_plugin(
         game_root,
         mode=mode,
@@ -2064,13 +2271,19 @@ def apply_unity_demosaic_to_game(
 
 
 def uninstall_patch_from_game(game_dir: str) -> Tuple[str, str]:
-    """纯 Python 安全卸载游戏目录中的中文补丁（绝不执行外部 .bat，完整支持非 ASCII 路径）。"""
-    engine, target = detect_game_engine(game_dir)
+    """纯 Python 安全卸载游戏目录中的中文补丁（绝不执行外部 .bat，完整支持非 ASCII 路径与上下层自动寻根）。"""
+    engine, target, resolved_root = resolve_game_engine(game_dir)
     game_root = (
         os.path.dirname(target)
         if engine == "renpy" and os.path.basename(target).lower() == "game"
-        else os.path.abspath(game_dir)
+        else resolved_root
     )
+    running_exes = find_running_game_exes(game_root)
+    if running_exes:
+        raise RuntimeError(
+            f"检测到游戏主程序正在运行（{', '.join(running_exes)}），文件处于占用状态。\n"
+            "请先完全关闭游戏窗口，再点击「卸载补丁」。"
+        )
     removed: List[str] = []
 
     def _safe_rm(p: str):

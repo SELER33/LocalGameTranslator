@@ -33,6 +33,7 @@ from .config import (
 from .deployer import (
     MODEL_CATALOG,
     HardwareInfo,
+    check_deploy_location_safety,
     check_ready,
     cleanup_workspace_files,
     deploy_base,
@@ -44,15 +45,17 @@ from .deployer import (
     pack_workspace_zip,
 )
 from .detector import scan_entries
-from .extractor import detect_extractable_engine, extract_from_game_dir
+from .extractor import detect_extractable_engine, extract_from_game_dir, resolve_extractable_game_dir
 from .glossary import Glossary, LANG_DISPLAY_ZH
 from .memory import load_translation_memory, parse_memory_paths
 from .patcher import (
     apply_unity_demosaic_to_game,
     build_patches_for_output,
+    check_translation_match_and_completeness,
     detect_game_engine,
     install_patch_to_game,
     pick_latest_translated_json,
+    resolve_game_engine,
     uninstall_patch_from_game,
 )
 from .proofreader import open_proofreader_window
@@ -478,11 +481,12 @@ class TranslatorApp:
         self.btn_install_patch.pack(side=tk.LEFT, padx=(0, 6))
         ttk.Button(p_row1, text="卸载补丁", command=self._uninstall_patch).pack(side=tk.LEFT)
         self.unity_auto_rt_var = tk.BooleanVar(value=True)
-        ttk.Checkbutton(
+        self.chk_unity_auto_rt = ttk.Checkbutton(
             p_row1,
             text="Unity 自动部署 BepInEx+XUnity（黑体锚定）",
             variable=self.unity_auto_rt_var,
-        ).pack(side=tk.RIGHT)
+        )
+        self.chk_unity_auto_rt.pack(side=tk.RIGHT)
 
         p_row2 = ttk.Frame(c3)
         p_row2.pack(fill=tk.X, pady=(5, 0))
@@ -554,7 +558,10 @@ class TranslatorApp:
             self.btn_oneclick_all.configure(state=st)
             self.btn_extract.configure(state=st)
             self.btn_install_patch.configure(state=st)
-            self.btn_apply_demosaic.configure(state=st)
+            if busy:
+                self.btn_apply_demosaic.configure(state=tk.DISABLED)
+            else:
+                self._refresh_unity_controls_state()
             self.btn_api_cfg.configure(state=st)
             self.btn_manage_base.configure(state=st)
             self.btn_cancel_deploy.configure(state=tk.NORMAL if (busy and mode == "deploy") else tk.DISABLED)
@@ -990,28 +997,47 @@ class TranslatorApp:
         btn_uninst.pack(side=tk.LEFT)
         ttk.Button(u_btns, text="关闭", command=win.destroy).pack(side=tk.RIGHT)
         self._fit_dialog_window(win, min_w=720, min_h=520)
-        ttk.Button(u_btns, text="关闭", command=win.destroy).pack(side=tk.RIGHT)
 
     def _browse_game_dir(self):
         d = filedialog.askdirectory(title="选择游戏根目录")
         if d:
             self.game_dir_var.set(d)
 
+    def _set_unity_controls_enabled(self, enabled: bool):
+        self._unity_controls_enabled = enabled
+        if self.is_busy:
+            return
+        try:
+            self.chk_unity_auto_rt.configure(state=tk.NORMAL if enabled else tk.DISABLED)
+            self.unity_demosaic_cb.configure(state="readonly" if enabled else tk.DISABLED)
+            self.btn_apply_demosaic.configure(state=tk.NORMAL if enabled else tk.DISABLED)
+        except Exception:
+            pass
+
+    def _refresh_unity_controls_state(self):
+        self._set_unity_controls_enabled(getattr(self, "_unity_controls_enabled", True))
+
     def _on_game_dir_changed(self, *_args):
         d = self.game_dir_var.get().strip()
         if not d or not os.path.isdir(d):
+            self._set_unity_controls_enabled(True)
             self.engine_hint_var.set("支持 Ren'Py / RPGM MV&MZ&Ace / Kirikiri / Tyrano / Twine / Wolf / Unity(XUnity)")
             return
-        ext_eng = None
+        ext_eng, ext_root, ext_err = None, d, ""
         try:
-            ext_eng = detect_extractable_engine(d)
-        except Exception:
-            pass
-        patch_eng, target = None, ""
+            ext_eng, ext_root = resolve_extractable_game_dir(d)
+        except Exception as e:
+            ext_err = str(e)
+        patch_eng, target, patch_root, patch_err = None, "", d, ""
         try:
-            patch_eng, target = detect_game_engine(d)
-        except Exception:
-            pass
+            patch_eng, target, patch_root = resolve_game_engine(d)
+        except Exception as e:
+            patch_err = str(e)
+
+        resolved_dir = patch_root if patch_eng else ext_root
+        auto_note = ""
+        if os.path.normcase(os.path.abspath(resolved_dir)) != os.path.normcase(os.path.abspath(d)):
+            auto_note = f"（已自动定位: {os.path.basename(resolved_dir)}）"
 
         eng_labels = {
             "renpy": "Ren'Py",
@@ -1024,30 +1050,48 @@ class TranslatorApp:
             "unity": "Unity (BepInEx + XUnity)",
         }
         if ext_eng == "unity" or patch_eng == "unity":
+            self._set_unity_controls_enabled(True)
             try:
-                up = inspect_unity_game(d)
+                up = inspect_unity_game(resolved_dir)
                 ver_tag = f"Unity {up.unity_version}" if up.unity_version else "Unity"
                 rt_state = "BepInEx+XUnity 已就绪" if (up.has_bepinex and up.has_xunity) else "打补丁时将自动部署 BepInEx+XUnity"
-                dm_dlls = detect_installed_demosaic_dlls(d)
+                dm_dlls = detect_installed_demosaic_dlls(resolved_dir)
                 dm_state = f" | 已装去码: {', '.join(dm_dlls)}" if dm_dlls else ""
                 self.engine_hint_var.set(
-                    f"已识别: {ver_tag} ({up.backend.upper()}/{up.arch}) — {rt_state}（黑体锚定）{dm_state}"
+                    f"已识别: {ver_tag} ({up.backend.upper()}/{up.arch}){auto_note} — {rt_state}（黑体锚定）{dm_state}"
                 )
                 return
             except Exception:
                 pass
         if ext_eng and patch_eng:
-            self.engine_hint_var.set(f"已识别: {eng_labels.get(ext_eng, ext_eng)} — 支持一条龙（原文提取 + 翻译 + 无损补丁）")
+            self._set_unity_controls_enabled(False)
+            self.engine_hint_var.set(
+                f"已识别: {eng_labels.get(ext_eng, ext_eng)}{auto_note} — 支持一条龙（原文提取 + 翻译 + 无损补丁）"
+            )
         elif patch_eng:
-            rel = os.path.relpath(target, d) if os.path.isfile(target) else os.path.basename(target)
-            self.engine_hint_var.set(f"已识别: {eng_labels.get(patch_eng, patch_eng.upper())} ({rel}) — 支持无损打补丁（兼容导入 MTool JSON 翻译）")
+            self._set_unity_controls_enabled(False)
+            rel = os.path.relpath(target, resolved_dir) if os.path.isfile(target) else os.path.basename(target)
+            self.engine_hint_var.set(
+                f"已识别: {eng_labels.get(patch_eng, patch_eng.upper())} ({rel}){auto_note} — 支持无损打补丁（兼容导入 MTool JSON 翻译）"
+            )
         else:
-            self.engine_hint_var.set("未识别为已知引擎目录，请确认选择了游戏根目录")
+            self._set_unity_controls_enabled(True)
+            if "未解压的压缩包" in (ext_err + patch_err):
+                self.engine_hint_var.set("提示：检测到目录内含未解压的压缩包（.zip/.rar/.7z），请先解压后再选择游戏根目录")
+            else:
+                self.engine_hint_var.set("未识别为已知引擎目录，请确认选择了游戏根目录")
 
     # -------------------- 动作 1：基地车展开部署 --------------------
     def _start_deploy(self):
         if self.is_busy:
             return
+        writable, loc_msg = check_deploy_location_safety(ROOT)
+        if not writable:
+            messagebox.showerror("当前目录不可部署", loc_msg)
+            return
+        if loc_msg:
+            if not messagebox.askyesno("部署位置提醒", loc_msg):
+                return
         backend = self.backend_var.get()
         quant = self.quant_var.get()
         self.cancel_event.clear()
@@ -1406,6 +1450,7 @@ class TranslatorApp:
                     "translated_this_run": run_stats["done"],
                     "micro_batch_aligned": f"{run_stats['batch_aligned']}/{run_stats['batch_total']}",
                     "failed_or_fallback": run_stats["failed"],
+                    "completed": not self.cancel_event.is_set(),
                     "elapsed_s": elapsed,
                 }
                 with open(report_path, "w", encoding="utf-8") as f:
@@ -1429,13 +1474,19 @@ class TranslatorApp:
                     )
                     self._log(f"[一条龙完成:{eng}] {pmsg}")
                     self._set_progress(100.0, f"一条龙汉化完成！已翻译 {changed:,} 条并打好补丁，可直接启动游戏！")
+                    il2cpp_tip = (
+                        "\n\n【重要提示 — Unity IL2CPP 首次启动】\n"
+                        "本游戏为 IL2CPP 架构，首次启动需等待 10~30 秒初始化代理程序集，期间黑屏/无响应属正常现象，请耐心等待切勿中途强关！"
+                        if ("IL2CPP" in pmsg and "已安装 BepInEx" in pmsg)
+                        else ""
+                    )
                     self.root.after(
                         0,
-                        lambda: messagebox.showinfo(
+                        lambda tip=il2cpp_tip: messagebox.showinfo(
                             "一条龙汉化完成",
                             f"一条龙本地汉化完成！\n\n"
                             f"• 已翻译：{changed:,} 条（耗时 {elapsed:.1f} 秒）\n"
-                            f"• {pmsg}\n\n现在直接双击游戏主程序即可玩中文版！",
+                            f"• {pmsg}{tip}\n\n现在直接双击游戏主程序即可玩中文版！",
                         ),
                     )
                 else:
@@ -1477,6 +1528,39 @@ class TranslatorApp:
             messagebox.showerror("补丁安装失败", str(e))
             return
 
+        # 防张冠李戴与半成品提醒
+        chk = check_translation_match_and_completeness(json_path, game_dir)
+        if chk["name_mismatch"]:
+            ans = messagebox.askyesnocancel(
+                "译文与游戏名可能不匹配",
+                f"当前最新译文文件为：{chk['json_name']}\n"
+                f"目标游戏目录为：{chk['game_label']}\n\n"
+                "两者名称不一致，可能是上一款游戏的译文！\n"
+                "• 点击「是」：仍使用该译文继续安装\n"
+                "• 点击「否」：手动选择正确的 .zh.json 文件\n"
+                "• 点击「取消」：中止安装",
+            )
+            if ans is None:
+                return
+            if ans is False:
+                picked = filedialog.askopenfilename(
+                    title="选择该游戏对应的译文 .zh.json",
+                    initialdir=OUTPUT_DIR if os.path.isdir(OUTPUT_DIR) else ROOT,
+                    filetypes=[("JSON 译文文件", "*.json"), ("所有文件", "*.*")],
+                )
+                if not picked:
+                    return
+                json_path = picked
+                chk = check_translation_match_and_completeness(json_path, game_dir)
+
+        if chk["incomplete"]:
+            if not messagebox.askyesno(
+                "检测到半成品译文",
+                f"译文文件 {chk['json_name']} 上次是中途暂停的（已翻 {chk['translated_total']:,} / 总条目 {chk['total_entries']:,}）。\n\n"
+                "建议先点「开始翻译」续跑翻完；确定现在就安装这份半成品补丁吗？",
+            ):
+                return
+
         install_unity_rt = self.unity_auto_rt_var.get()
         dm_mode = DEMOSAIC_KEY_BY_LABEL.get(self.unity_demosaic_var.get(), "none")
         self.cancel_event.clear()
@@ -1498,7 +1582,18 @@ class TranslatorApp:
                 self._log(f"[安装补丁:{eng}] {msg}")
                 self._set_progress(100.0, f"补丁安装成功 ({eng})")
                 self.root.after(0, lambda: self._on_game_dir_changed())
-                self.root.after(0, lambda m=msg: messagebox.showinfo("补丁安装成功", f"{m}\n\n直接启动游戏即可体验中文版！"))
+                il2cpp_tip = (
+                    "\n\n【重要提示 — Unity IL2CPP 首次启动】\n"
+                    "本游戏为 IL2CPP 架构，首次启动需等待 10~30 秒初始化代理程序集，期间黑屏/无响应属正常现象，请耐心等待切勿中途强关！"
+                    if ("IL2CPP" in msg and "已安装 BepInEx" in msg)
+                    else ""
+                )
+                self.root.after(
+                    0,
+                    lambda m=msg, tip=il2cpp_tip: messagebox.showinfo(
+                        "补丁安装成功", f"{m}{tip}\n\n直接启动游戏即可体验中文版！"
+                    ),
+                )
             except Exception as e:
                 self._log(f"[安装补丁失败] {e}")
                 self._set_progress(0.0, f"补丁安装失败: {e}")

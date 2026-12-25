@@ -3,7 +3,7 @@
 
 用法：
   pip install -r requirements.txt nuitka zstandard ordered-set
-  python build_exe.py --version 1.9.0
+  python build_exe.py --version 1.9.1
 """
 from __future__ import annotations
 
@@ -30,7 +30,7 @@ def sha256_file(path: str) -> str:
 
 
 def _to_pe_4part_version(version: str) -> str:
-    """将三段语义化版本（如 1.9.0）自动补齐为 Windows PE 所需的四段格式（1.9.0.0）。"""
+    """将三段语义化版本（如 1.9.1）自动补齐为 Windows PE 所需的四段格式（1.9.1.0）。"""
     v = version.strip().lstrip("vV")
     parts = [p for p in v.split(".") if p.isdigit()]
     while len(parts) < 4:
@@ -38,7 +38,7 @@ def _to_pe_4part_version(version: str) -> str:
     return ".".join(parts[:4])
 
 
-def build(version: str = "1.9.0", jobs: int = 0, compiler: str = "mingw64", keep_tmp: bool = False) -> str:
+def build(version: str = "1.9.1", jobs: int = 0, compiler: str = "mingw64", keep_tmp: bool = False) -> str:
     pe_version = _to_pe_4part_version(version)
     tmp_root = os.path.join(ROOT, "20_env", "tmp")
     stage = os.path.join(tmp_root, "build_stage")
@@ -125,7 +125,7 @@ def build(version: str = "1.9.0", jobs: int = 0, compiler: str = "mingw64", keep
 
 def main():
     ap = argparse.ArgumentParser(description="Reproducible Nuitka build script for GameTranslator.exe")
-    ap.add_argument("--version", default="1.9.0", help="Semver version (3-part, e.g. 1.9.0)")
+    ap.add_argument("--version", default="1.9.1", help="Semver version (3-part, e.g. 1.9.1)")
     ap.add_argument("--jobs", type=int, default=0, help="Parallel C compile jobs (0=auto)")
     ap.add_argument("--compiler", choices=("mingw64", "msvc"), default="mingw64")
     ap.add_argument("--keep-tmp", action="store_true", help="Keep intermediate Nuitka build dirs")

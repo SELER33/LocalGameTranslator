@@ -362,6 +362,64 @@ class TestUnityNativeExtractor(unittest.TestCase):
         self.assertIn("Please select a save slot to continue.", found)
         self.assertNotIn("Failed to open save file.", found)
 
+    def test_dotnet_rich_text_and_ui_labels_preserved(self):
+        # 校验代码堆富文本字符串与普通首字母大写冒号标签不再被误过滤，同时仍拦截日志/空标签
+        self.assertTrue(
+            unity_extractor.is_unity_translatable_text(
+                "<color=yellow>Role</color>: Explorer (starts with map)", strict_code_strings=True
+            )
+        )
+        self.assertTrue(
+            unity_extractor.is_unity_translatable_text(
+                "<color=yellow>Recommended for beginners</color>", strict_code_strings=True
+            )
+        )
+        self.assertTrue(unity_extractor.is_unity_translatable_text("Bonus: +500g", strict_code_strings=True))
+        self.assertTrue(unity_extractor.is_unity_translatable_text("Growth:", strict_code_strings=True))
+        self.assertFalse(unity_extractor.is_unity_translatable_text("</color>", strict_code_strings=True))
+        self.assertFalse(unity_extractor.is_unity_translatable_text("<color=yellow>", strict_code_strings=True))
+        self.assertFalse(unity_extractor.is_unity_translatable_text("AudioManager: clip missing", strict_code_strings=True))
+        self.assertFalse(unity_extractor.is_unity_translatable_text("save_path: /tmp/a", strict_code_strings=True))
+        self.assertFalse(unity_extractor.is_unity_translatable_text("Failed to load asset", strict_code_strings=True))
+
+        # 构造多行富文本 #US 条目，验证整块与拆行都会被抽出
+        multi = "<color=yellow>Role</color>: Explorer\nStarts with an ancient map.\n<color=yellow>Recommended for beginners</color>"
+        us_stream = bytearray(b"\x00")
+        u16 = multi.encode("utf-16-le") + b"\x00"
+        us_stream.append(0x80 | (len(u16) >> 8))
+        us_stream.append(len(u16) & 0xFF)
+        us_stream.extend(u16)
+        bsjb = bytearray(b"BSJB")
+        bsjb.extend(struct.pack("<HHI", 1, 1, 0))
+        ver_str = b"v4.0.30319\x00\x00"
+        bsjb.extend(struct.pack("<I", len(ver_str)) + ver_str + struct.pack("<HH", 0, 1))
+        shp = len(bsjb)
+        bsjb.extend(struct.pack("<II", 0, len(us_stream)) + b"#US\x00")
+        struct.pack_into("<I", bsjb, shp, len(bsjb))
+        bsjb.extend(us_stream)
+        cli_hdr = bytearray(72)
+        struct.pack_into("<IHHII", cli_hdr, 0, 72, 2, 5, 0x2000, len(bsjb))
+        pe = bytearray(0xA00 + len(bsjb))
+        pe[0:2] = b"MZ"
+        struct.pack_into("<I", pe, 0x3C, 0x80)
+        pe[0x80:0x84] = b"PE\x00\x00"
+        struct.pack_into("<H", pe, 0x86, 1)
+        struct.pack_into("<H", pe, 0x94, 224)
+        struct.pack_into("<H", pe, 0x98, 0x10B)
+        struct.pack_into("<II", pe, 0x98 + 96 + 14 * 8, 0x1800, 72)
+        pe[0x98 + 224 : 0x98 + 232] = b".text\x00\x00\x00"
+        struct.pack_into("<IIII", pe, 0x98 + 232, 0x2000, 0x1800, 0x2000, 0x200)
+        pe[0x200 : 0x200 + len(cli_hdr)] = cli_hdr
+        pe[0xA00 : 0xA00 + len(bsjb)] = bsjb
+        dll_path = os.path.join(self.tmp, "RichText.dll")
+        with open(dll_path, "wb") as f:
+            f.write(pe)
+        found = []
+        unity_extractor.extract_dotnet_us_strings(dll_path, found.append)
+        self.assertIn(multi, found)
+        self.assertIn("Starts with an ancient map.", found)
+        self.assertIn("<color=yellow>Recommended for beginners</color>", found)
+
     def test_monobehaviour_string_array_multiline_block_extraction(self):
         # 构造 MonoBehaviour：包含 1 个合法的多行日记 string[]（含空行 ""）+ 1 个混杂 UUID 的非文本数组
         diary_lines = [

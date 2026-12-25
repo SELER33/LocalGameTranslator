@@ -32,13 +32,18 @@ PLACEHOLDER_RE = re.compile(
 _COSMETIC_INLINE_TAGS = frozenset({"i", "b", "u", "s"})
 _COSMETIC_TAG_TOKEN_RE = re.compile(r"^\{(/?)(i|b|u|s)\}$", re.I)
 
-# 外层成对 Ren'Py 样式标签剥离（如 {size=-8}...{/size}、{font=...}...{/font}）
+# 外层成对 Ren'Py `{tag}...{/tag}` 与 Unity 富文本 `<tag>...</tag>` 样式标签剥离
 _OUTER_OPEN_TAG_RE = re.compile(r"^(\{([A-Za-z]+)(?:=[^{}\n]{1,96})?\})(.*)$", re.S)
+_OUTER_XML_OPEN_TAG_RE = re.compile(r"^(<([A-Za-z]+)(?:=[^<>\n]{1,48})?>)(.*)$", re.S)
+_OUTER_XML_STYLE_TAGS = frozenset({
+    "color", "b", "i", "u", "s", "size", "align", "style", "font", "alpha", "mark",
+    "lowercase", "uppercase", "smallcaps",
+})
 
 
 def strip_outer_style_tags(text: str) -> Tuple[str, str, str]:
-    """安全剥离包裹整句的平衡外层 Ren'Py 样式标签，返回 (prefix, inner, suffix)。
-    若同类闭合标签出现在句中（如 {i}A{/i} and {i}B{/i}），则绝不错误剥离。
+    """安全剥离包裹整句的平衡外层 Ren'Py `{tag}...{/tag}` 或 Unity `<tag>...</tag>` 样式标签，返回 (prefix, inner, suffix)。
+    若同类闭合标签出现在句中（如 {i}A{/i} and {i}B{/i} 或 <b>A</b> and <b>B</b>），则绝不错误剥离。
     """
     if not isinstance(text, str) or not text:
         return ("", text, "")
@@ -48,24 +53,45 @@ def strip_outer_style_tags(text: str) -> Tuple[str, str, str]:
     prefixes: List[str] = []
     suffixes: List[str] = []
 
-    while core.startswith("{") and core.endswith("}") and not core.startswith("{{"):
-        m = _OUTER_OPEN_TAG_RE.match(core)
-        if not m:
+    while True:
+        if core.startswith("{") and core.endswith("}") and not core.startswith("{{"):
+            m = _OUTER_OPEN_TAG_RE.match(core)
+            if not m:
+                break
+            open_tag = m.group(1)
+            tag_name = m.group(2)
+            close_tag = "{/" + tag_name + "}"
+            if not core.lower().endswith(close_tag.lower()):
+                break
+            actual_close = core[-len(close_tag) :]
+            inner = core[len(open_tag) : -len(close_tag)]
+            low_inner = inner.lower()
+            if close_tag.lower() in low_inner or ("{" + tag_name.lower() + "}") in low_inner or ("{" + tag_name.lower() + "=") in low_inner:
+                break
+            prefixes.append(open_tag)
+            suffixes.insert(0, actual_close)
+            core = inner
+        elif core.startswith("<") and core.endswith(">"):
+            m = _OUTER_XML_OPEN_TAG_RE.match(core)
+            if not m:
+                break
+            open_tag = m.group(1)
+            tag_name = m.group(2)
+            if tag_name.lower() not in _OUTER_XML_STYLE_TAGS:
+                break
+            close_tag = "</" + tag_name + ">"
+            if not core.lower().endswith(close_tag.lower()):
+                break
+            actual_close = core[-len(close_tag) :]
+            inner = core[len(open_tag) : -len(close_tag)]
+            low_inner = inner.lower()
+            if close_tag.lower() in low_inner or ("<" + tag_name.lower() + ">") in low_inner or ("<" + tag_name.lower() + "=") in low_inner:
+                break
+            prefixes.append(open_tag)
+            suffixes.insert(0, actual_close)
+            core = inner
+        else:
             break
-        open_tag = m.group(1)
-        tag_name = m.group(2)
-        close_tag = "{/" + tag_name + "}"
-        if not core.lower().endswith(close_tag.lower()):
-            break
-        actual_close = core[-len(close_tag) :]
-        inner = core[len(open_tag) : -len(close_tag)]
-        # 确认该标签在 inner 中未再次开闭（避免拆分 {i}A{/i} and {i}B{/i}）
-        low_inner = inner.lower()
-        if close_tag.lower() in low_inner or ("{" + tag_name.lower() + "}") in low_inner or ("{" + tag_name.lower() + "=") in low_inner:
-            break
-        prefixes.append(open_tag)
-        suffixes.insert(0, actual_close)
-        core = inner
 
     if not prefixes:
         return ("", text, "")

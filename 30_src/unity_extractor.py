@@ -71,14 +71,26 @@ _UNITY_NOISE_RE = re.compile(
 )
 
 # 明显是开发者日志/序列化调试/引擎异常的特征（用于严格过滤代码常量池）
+# 前缀规则仅拦截 camelCase / PascalCase / snake_case / ALL_CAPS 日志标签（如 AudioManager: / my_var: / DEBUG:），
+# 避免误伤正常的英文 UI 单词标题（如 Gender: / Bonus: / Growth: / Difficulty:）
 _CODE_LOG_NOISE_RE = re.compile(
     r"(?:"
     r"^[❌🔸🔹🚀🟢🔴🟡⚠️✅]"
     r"|\b(?:Inspector|GameObject|MonoBehaviour|ScriptableObject|GetComponent|Coroutine|UI Toolkit|GUILayout|Deserialize|Deserialized|Serialize|Int32|Int64|UInt32|NullReference|ArgumentNull|IndexOutOfRange|InvalidOperation|NotImplemented|StackOverflow|OutOfMemory|Binding path|destIndex|lower bounds)\b"
-    r"|^[A-Za-z_][A-Za-z0-9_]{3,40}:\s"
+    r"|^(?:[a-z]+[A-Z][A-Za-z0-9_]*|[A-Z][a-z0-9]+(?:[A-Z][A-Za-z0-9]*)+|[A-Za-z0-9]*_[A-Za-z0-9_]*|[A-Z0-9_]{3,}):\s"
     r"|^\[(?:UI Toolkit|Unity|Debug|Error|Warn|Warning|Info|Log|检测|SS\d+LV\d+)\]"
     r")",
 )
+
+# Unity / TextMeshPro 富文本标签（用于判断代码堆文本真实可读内容，避免 <color=yellow> 被误判成代码符号噪音）
+_UNITY_RICH_TAG_RE = re.compile(
+    r"</?(?:color|b|i|u|s|size|material|quad|sprite|link|align|indent|margin|mspace|nobr|noparse|page|pos|rotate|space|style|sub|sup|voffset|width|alpha|cspace|font|line-height|line-indent|lowercase|uppercase|smallcaps|br)(?:=[^>\n]{0,40})?>",
+    re.I,
+)
+
+_SKIP_SINGLE_CODE_LABELS = frozenset({
+    "error:", "debug:", "warning:", "info:", "trace:", "fatal:", "assert:", "exception:", "null:", "none:",
+})
 
 # 跳过显然不含对白的巨型 MonoBehaviour（字体字形表、后处理配置、输入映射等）
 _SKIP_MONOBEHAVIOUR_NAME_RE = re.compile(
@@ -131,38 +143,49 @@ def is_unity_translatable_text(text: str, strict_code_strings: bool = False) -> 
     if "\ufffd" in s:
         return False
 
-    if _NON_LATIN_HUMAN_RE.search(s):
+    # 剥离 Unity / TMP 富文本标签后再判定自然语言特征（避免 <color=yellow> 被误判为代码符号，也拦截纯 "</color>" 空标签）
+    plain_s = _UNITY_RICH_TAG_RE.sub("", s).strip()
+    if not plain_s:
+        return False
+
+    if _NON_LATIN_HUMAN_RE.search(plain_s):
         # 排除含未分配码位（如 \u3040）或 .NET CharUnicodeInfo 2 字符 Unicode 区块范围对（如 ゠\u3100、䷀一、一ꀀ、가ힰ）
-        if any(unicodedata.category(ch) == "Cn" for ch in s):
+        if any(unicodedata.category(ch) == "Cn" for ch in plain_s):
             return False
         if strict_code_strings:
-            if len(s) == 2 and (ord(s[0]) % 0x10 == 0 and ord(s[1]) % 0x10 == 0 and ord(s[1]) - ord(s[0]) >= 0x40):
+            if len(plain_s) == 2 and (ord(plain_s[0]) % 0x10 == 0 and ord(plain_s[1]) % 0x10 == 0 and ord(plain_s[1]) - ord(plain_s[0]) >= 0x40):
                 return False
-            if _CODE_LOG_NOISE_RE.search(s):
+            if _CODE_LOG_NOISE_RE.search(plain_s):
                 return False
         # 含中日韩/俄文字符：排除明显单字垃圾
-        return len(s) >= 2
+        return len(plain_s) >= 2
 
     # 纯拉丁字母文本
-    if _CODE_IDENT_RE.match(s):
+    if _CODE_IDENT_RE.match(plain_s):
         return False
-    words = _LATIN_WORD_RE.findall(s)
+    words = _LATIN_WORD_RE.findall(plain_s)
     if not words:
         return False
 
     if strict_code_strings:
         # C# 代码堆（Assembly-CSharp / global-metadata）噪音极高，要求至少 2 个英文单词且像人话
+        # （额外放行极短的首字母大写冒号 UI 标签，如 "Growth:", "Gender:", "Difficulty:"）
         if len(words) < 2:
+            if (
+                re.match(r"^[A-Z][a-z]{2,18}:(?:\s*[+\-]?\d[\d.,%a-zA-Z]{0,6})?$", plain_s)
+                and plain_s.split(":", 1)[0].lower() + ":" not in _SKIP_SINGLE_CODE_LABELS
+            ):
+                return True
             return False
-        if re.search(r"^[a-z0-9_.\-/]+$", s):
+        if re.search(r"^[a-z0-9_.\-/]+$", plain_s):
             return False
-        if _CODE_LOG_NOISE_RE.search(s):
+        if _CODE_LOG_NOISE_RE.search(plain_s):
             return False
         # 排除典型引擎异常/日志消息
-        if re.match(r"^(?:Failed to|Cannot |Can't |Could not |Invalid |Error:|Warning:|Unable to |NullReference|Argument|IndexOutOfRange|NotImplemented|Assertion|Debug|Log|Valid range|Length of |Length \+|Empty path|Object of type|Multiple members|Specify |Precondition |Player save )", s):
+        if re.match(r"^(?:Failed to|Cannot |Can't |Could not |Invalid |Error:|Warning:|Unable to |NullReference|Argument|IndexOutOfRange|NotImplemented|Assertion|Debug|Log|Valid range|Length of |Length \+|Empty path|Object of type|Multiple members|Specify |Precondition |Player save )", plain_s):
             return False
-        # 排除含大量代码符号的表达式
-        if sum(s.count(c) for c in "{}[]<>\\|=;^~`") >= 4:
+        # 排除含大量代码符号的表达式（基于去富文本标签后的 plain_s 统计）
+        if sum(plain_s.count(c) for c in "{}[]<>\\|=;^~`") >= 4:
             return False
         return True
 
@@ -785,6 +808,20 @@ def _rva_to_offset(rva: int, sections: List[Tuple[int, int, int, int]]) -> int |
     return None
 
 
+def _emit_code_string(s: str, add_fn: Callable[[str], None]) -> int:
+    """将代码堆中通过校验的字符串及其按行拆分的独立子行一并写入词典源（兼容运行时拼接文本）。"""
+    add_fn(s)
+    st = s.strip()
+    if st and st != s and is_unity_translatable_text(st, strict_code_strings=True):
+        add_fn(st)
+    if "\n" in s:
+        for ln in s.replace("\r\n", "\n").split("\n"):
+            lns = ln.strip()
+            if lns and lns != s and lns != st and is_unity_translatable_text(lns, strict_code_strings=True):
+                add_fn(lns)
+    return 1
+
+
 def extract_dotnet_us_strings(dll_path: str, add_fn: Callable[[str], None]) -> int:
     """只读解析 .NET PE 的 CLI 元数据 #US 堆，提取编译在 C# 代码里的自然语言字符串常量。"""
     with open(dll_path, "rb") as f:
@@ -870,8 +907,7 @@ def extract_dotnet_us_strings(dll_path: str, add_fn: Callable[[str], None]) -> i
             except UnicodeDecodeError:
                 s = None
             if s and is_unity_translatable_text(s, strict_code_strings=True):
-                add_fn(s)
-                count += 1
+                count += _emit_code_string(s, add_fn)
         p += slen
     return count
 
@@ -918,8 +954,7 @@ def extract_il2cpp_string_literals(meta_path: str, add_fn: Callable[[str], None]
         except UnicodeDecodeError:
             continue
         if is_unity_translatable_text(s, strict_code_strings=True):
-            add_fn(s)
-            count += 1
+            count += _emit_code_string(s, add_fn)
     return count
 
 

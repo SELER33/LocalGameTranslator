@@ -232,6 +232,24 @@ class TestUnityRuntimeAndHeitiFonts(unittest.TestCase):
             self.assertEqual(f.read(), orig_ini)
         self.assertTrue(os.path.isfile(os.path.join(game_dir, "winhttp.dll")))
 
+    def test_xunity_dict_rich_text_regex_splitters_and_ini_recursion(self):
+        ini = unity_runtime.build_offline_xunity_ini(from_lang="en")
+        self.assertIn("MaxTextParserRecursion=15", ini)
+        self.assertIn("CacheRegexLookups=True", ini)
+        self.assertIn("CacheRegexPatternResults=True", ini)
+
+        txt = patcher.format_xunity_dict({
+            "<color=yellow>Recommended for beginners</color>": "<color=yellow>推荐新手使用</color>",
+            "Title Line\nSecond Line": "标题行\n第二行",
+            "Highest score: ": "最高得分：",
+        })
+        self.assertIn("Recommended for beginners=推荐新手使用", txt)
+        self.assertIn("Title Line=标题行", txt)
+        self.assertIn("Second Line=第二行", txt)
+        self.assertIn(r'r:"^Highest score:\s*([^\n]+)$"=最高得分：$1', txt)
+        self.assertIn(r'sr:"^([^\n]+)\n\n([\s\S]+)$"=$1\n\n$2', txt)
+        self.assertIn(r'sr:"^([^\n]+)\n([\s\S]+)$"=$1\n$2', txt)
+
     def test_safe_extract_zip_blocks_zip_slip(self):
         bad_zip = os.path.join(self.tmp, "evil.zip")
         _make_zip(bad_zip, {"../escaped.dll": b"BAD"})

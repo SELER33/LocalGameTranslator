@@ -52,11 +52,17 @@ class TestQualityAndGlossary(unittest.TestCase):
         ok_long_miss, _ = qual.validate_translation(long_src, "{font=gui/fonts/NotoSansSC-VariableFont_wght.ttf}得分：无{/font}", "en")
         self.assertFalse(ok_long_miss)
 
-        # Outer style tag stripping helper
+        # Outer style tag stripping helper (Ren'Py {tag} & Unity <tag>)
         pre, inner, suf = qual.strip_outer_style_tags("{size=-8}{color=#ff0}Whispered line.{/color}{/size}")
         self.assertEqual((pre, inner, suf), ("{size=-8}{color=#ff0}", "Whispered line.", "{/color}{/size}"))
+        self.assertEqual(
+            qual.strip_outer_style_tags("<color=yellow>Recommended for beginners</color>"),
+            ("<color=yellow>", "Recommended for beginners", "</color>"),
+        )
+        self.assertEqual(qual.strip_outer_style_tags("<b>Title</b>"), ("<b>", "Title", "</b>"))
         # Must NOT strip non-wrapping sibling tags
         self.assertEqual(qual.strip_outer_style_tags("{i}One{/i} and {i}Two{/i}"), ("", "{i}One{/i} and {i}Two{/i}", ""))
+        self.assertEqual(qual.strip_outer_style_tags("<b>One</b> and <b>Two</b>"), ("", "<b>One</b> and <b>Two</b>", ""))
 
         # Leading structural bracket tag stripping ([stage1][text] / [ch1]「台詞」)
         self.assertEqual(

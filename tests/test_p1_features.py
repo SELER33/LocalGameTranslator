@@ -61,6 +61,8 @@ class _MockOpenAIHandler(http.server.BaseHTTPRequestHandler):
             out = "你好，%s！"
         elif "Open the ancient door." in prompt:
             out = "打开古老的大门。"
+        elif "古い塔の記録" in prompt:
+            out = "古老高塔的记录"
         else:
             out = "测试译文输出。"
         resp = json.dumps({
@@ -452,6 +454,50 @@ process.exit(0);
             f.write(harness)
         res = subprocess.run(["node", hp, js_path], capture_output=True, text=True, timeout=10)
         self.assertEqual(res.returncode, 0, f"Tyrano/Inline Node test failed:\n{res.stdout}\n{res.stderr}")
+
+    def test_proofreader_auto_retranslate_and_lang_detection(self):
+        # 1. 自动识别日语主语言（不再硬编码成 en）
+        ja_data = {
+            "[stage1][古い塔の記録]": "[stage1][古い塔の記録]",
+            "北の遺跡には古い扉が眠っている。": "北方的遗迹中沉睡着古老的门。",
+            "鍵は塔の最上階に隠されている。": "钥匙藏在高塔的顶层。",
+        }
+        detected = proofreader.detect_proofread_primary_lang(None, ja_data)
+        self.assertEqual(detected, "ja")
+
+        rmap = {"[stage1][古い塔の記録]": "missing_placeholder:[stage1]"}
+        entries = proofreader.analyze_translations(ja_data, primary_lang="ja", review_map=rmap)
+        flagged = proofreader.filter_entries(entries, "issues")
+        self.assertEqual(len(flagged), 1)
+        self.assertEqual(flagged[0].src, "[stage1][古い塔の記録]")
+
+        # 2. 校对器调用自动翻译（通过本地 Mock OpenAI 外部 API 模式），验证前导 [stage1] 标签自动保护并清除异常标记
+        httpd = socketserver.TCPServer(("127.0.0.1", 0), _MockOpenAIHandler)
+        port = httpd.server_address[1]
+        th = threading.Thread(target=httpd.serve_forever, daemon=True)
+        th.start()
+        try:
+            cfg = config_mod.AppConfig(
+                api_mode="external",
+                external_api_base_url=f"http://127.0.0.1:{port}/v1",
+                external_api_key="sk-proof-test",
+                external_api_model="demo-model",
+                external_api_concurrency=1,
+            )
+            ok_cnt, fail_cnt, errs = proofreader.auto_retranslate_entries(
+                flagged,
+                primary_lang="ja",
+                cfg=cfg,
+                glossary=glossary_mod.Glossary(),
+                review_map=rmap,
+            )
+            self.assertEqual((ok_cnt, fail_cnt, errs), (1, 0, []))
+            self.assertEqual(flagged[0].tgt, "[stage1][古老高塔的记录]")
+            self.assertEqual(flagged[0].flags, [])
+            self.assertNotIn("[stage1][古い塔の記録]", rmap)
+        finally:
+            httpd.shutdown()
+            httpd.server_close()
 
 
 if __name__ == "__main__":

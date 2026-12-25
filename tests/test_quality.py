@@ -58,6 +58,23 @@ class TestQualityAndGlossary(unittest.TestCase):
         # Must NOT strip non-wrapping sibling tags
         self.assertEqual(qual.strip_outer_style_tags("{i}One{/i} and {i}Two{/i}"), ("", "{i}One{/i} and {i}Two{/i}", ""))
 
+        # Leading structural bracket tag stripping ([stage1][text] / [ch1]「台詞」)
+        self.assertEqual(
+            qual.strip_leading_bracket_tags("[stage1][古い塔の記録]"),
+            ("[stage1][", "古い塔の記録", "]"),
+        )
+        self.assertEqual(
+            qual.strip_leading_bracket_tags("[ch02]「おはようございます」"),
+            ("[ch02]", "「おはようございます」", ""),
+        )
+        # Must NOT strip grammatical subject placeholders like "[hero] is here!"
+        self.assertEqual(
+            qual.strip_leading_bracket_tags("[hero] is here!"),
+            ("", "[hero] is here!", ""),
+        )
+        # Must NOT strip bare single ASCII placeholder
+        self.assertEqual(qual.strip_leading_bracket_tags("[stage1]"), ("", "[stage1]", ""))
+
         ok_ref, reason = qual.validate_translation("Some adult line", "抱歉，我无法翻译此类内容。", "en")
         self.assertFalse(ok_ref)
         self.assertEqual(reason, "refusal")

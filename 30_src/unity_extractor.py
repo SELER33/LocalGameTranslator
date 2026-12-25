@@ -471,12 +471,95 @@ def _walk_unity_json(obj: Any, add_fn: Callable[[str], None], key_hint: str = ""
             add_fn(obj)
 
 
+_UNITY_ARRAY_DECOR_LINE_RE = re.compile(r"^[\s\-_=~*・。、…！？!?.0-9０-９()（）\[\]【】]+$")
+
+
+def _try_read_unity_string_array(
+    buf: memoryview,
+    arr_pos: int,
+    endian: str,
+) -> Tuple[List[str] | None, int]:
+    """检测并解析 MonoBehaviour 中连续存储的 Unity `string[]` / `List<string>` 多行文本块。
+
+    许多 Unity 游戏把日记、告示牌、书页、说明文本存为 Inspector `string[]`（允许含空字符串 `""` 充当空行），
+    运行时再以 `\\n` 拼成整块赋给单个 `UI.Text` / `TMP_Text`。同时提取单行与整块多行文本，
+    可确保 XUnity.AutoTranslator 完整命中整页多行文本而不漏翻。
+    """
+    n = len(buf)
+    if arr_pos + 12 > n:
+        return None, arr_pos
+    unpack_u32 = struct.Struct(endian + "I").unpack_from
+    cnt = unpack_u32(buf, arr_pos)[0]
+    if not (2 <= cnt <= 64):
+        return None, arr_pos
+    # 快速预筛第 1 个元素的字节长度，过滤掉 99.9% 的普通字段
+    first_len = unpack_u32(buf, arr_pos + 4)[0]
+    if first_len > 2000:
+        return None, arr_pos
+
+    cur = arr_pos + 4
+    items: List[str] = []
+    valid_cnt = 0
+    total_chars = 0
+    for _ in range(cnt):
+        if cur + 4 > n:
+            return None, arr_pos
+        slen = unpack_u32(buf, cur)[0]
+        if slen > 2000 or cur + 4 + slen > n:
+            return None, arr_pos
+        str_start = cur + 4
+        str_end = str_start + slen
+        pad_end = _align4(str_end)
+        if pad_end > n:
+            return None, arr_pos
+        for p in range(str_end, pad_end):
+            if buf[p] != 0:
+                return None, arr_pos
+        if slen == 0:
+            items.append("")
+            cur = pad_end
+            continue
+        raw = bytes(buf[str_start:str_end])
+        if b"\x00" in raw:
+            return None, arr_pos
+        try:
+            s = raw.decode("utf-8")
+        except UnicodeDecodeError:
+            return None, arr_pos
+        if any(ord(c) < 32 and c not in "\r\n\t" for c in s):
+            return None, arr_pos
+        if is_unity_translatable_text(s):
+            valid_cnt += 1
+        elif len(s.strip()) <= 10 and _UNITY_ARRAY_DECOR_LINE_RE.match(s):
+            pass  # 允许极短的分隔符/纯标点/序号行（如 "---" / "・・・"）
+        else:
+            # 只要数组里夹杂 GUID、路径或技术标识符，就不是多行文本块
+            return None, arr_pos
+        items.append(s)
+        total_chars += len(s) + 1
+        if total_chars > 4000:
+            return None, arr_pos
+        cur = pad_end
+
+    if valid_cnt < 2:
+        return None, arr_pos
+    return items, cur
+
+
 def _scan_unity_aligned_strings(buf: memoryview, start_pos: int, endian: str, add_fn: Callable[[str], None]):
-    """在 MonoBehaviour 二进制体中高速扫描 4 字节对齐的 Unity 字符串（u32 len + UTF-8 + pad4）。"""
+    """在 MonoBehaviour 二进制体中高速扫描 4 字节对齐的 Unity 字符串（u32 len + UTF-8 + pad4）及 `string[]` 多行块。"""
     n = len(buf)
     pos = _align4(start_pos)
     if pos + 8 > n:
         return
+
+    def _emit_string_array(items: List[str]):
+        for s in items:
+            if s and is_unity_translatable_text(s):
+                add_fn(s)
+        joined = "\n".join(items).strip("\r\n")
+        if "\n" in joined and len(joined) <= 4000 and is_unity_translatable_text(joined):
+            add_fn(joined)
 
     # 小端 PC 平台用 memoryview.cast('I') 实现近似 C 速度的 uint32 长度预筛
     if endian == "<":
@@ -485,7 +568,15 @@ def _scan_unity_aligned_strings(buf: memoryview, start_pos: int, endian: str, ad
         u_len = len(u32)
         idx = 0
         while idx + 1 < u_len:
-            slen = u32[idx]
+            val = u32[idx]
+            # 优先识别 string[] / List<string> 多行文本块（u32 count 在 2~64 且下一项为合理字符串长度）
+            if 2 <= val <= 64 and idx + 2 < u_len and u32[idx + 1] <= 2000:
+                arr_items, arr_end = _try_read_unity_string_array(buf, pos + idx * 4, "<")
+                if arr_items is not None:
+                    _emit_string_array(arr_items)
+                    idx = (arr_end - pos) >> 2
+                    continue
+            slen = val
             if 2 <= slen <= 3000:
                 str_start = pos + (idx + 1) * 4
                 str_end = str_start + slen
@@ -515,7 +606,14 @@ def _scan_unity_aligned_strings(buf: memoryview, start_pos: int, endian: str, ad
     # 大端回退路径
     unpack_u32 = struct.Struct(">I").unpack_from
     while pos + 8 <= n:
-        slen = unpack_u32(buf, pos)[0]
+        val = unpack_u32(buf, pos)[0]
+        if 2 <= val <= 64 and pos + 12 <= n and unpack_u32(buf, pos + 4)[0] <= 2000:
+            arr_items, arr_end = _try_read_unity_string_array(buf, pos, ">")
+            if arr_items is not None:
+                _emit_string_array(arr_items)
+                pos = arr_end
+                continue
+        slen = val
         if 2 <= slen <= 3000 and pos + 4 + slen <= n:
             end_str = pos + 4 + slen
             pad_end = _align4(end_str)

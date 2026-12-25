@@ -2,20 +2,25 @@
 """轻量化译文校对器与一键热更新模块。
 
 功能：
-- 加载已翻译 .zh.json（兼容 MTool ManualTransFile.json）及对应 60_logs/*_review.txt；
-- 自动检测并按「占位符警告 / 重试失败 / 译文长度异常 / 疑似未翻 / 关键字 / 本次已改」快速筛选；
+- 加载已翻译 .zh.json（兼容 MTool ManualTransFile.json）及对应 60_logs/*_review.txt / *_report.json；
+- 自动识别源语言并按「占位符警告 / 重试失败 / 译文长度异常 / 疑似未翻 / 关键字 / 本次已改」快速筛选；
+- 内置「自动翻译当前条 / 自动翻译全部异常条」（复用本地 HY-MT1.5 或已配置的外部 API，单条精翻 + 标签保护）；
 - 界面内直接编辑译文并原子保存，支持一键热更新到已打补丁的游戏目录，无需重新翻译。
 """
 from __future__ import annotations
 
+import asyncio
+import copy
 import json
 import os
 import re
+import threading
 from dataclasses import dataclass, field
 from typing import Callable, Dict, List, Tuple
 
-from .config import LOGS_DIR, OUTPUT_DIR, ROOT
-from .detector import is_code_or_non_text
+from .config import AppConfig, LOGS_DIR, OUTPUT_DIR, ROOT, load_config
+from .detector import is_code_or_non_text, scan_entries
+from .glossary import Glossary
 from .patcher import install_patch_to_game, pick_latest_translated_json
 from .quality import extract_placeholders, validate_translation
 
@@ -80,6 +85,186 @@ def guess_review_path(json_path: str) -> str | None:
     safe_stem = re.sub(r"[^\w\-]+", "_", base).strip("_")
     cand = os.path.join(LOGS_DIR, f"{safe_stem}_review.txt")
     return cand if os.path.isfile(cand) else None
+
+
+def guess_report_path(json_path: str) -> str | None:
+    if not json_path:
+        return None
+    base = os.path.basename(json_path)
+    for suf in (".zh.json", ".json"):
+        if base.lower().endswith(suf):
+            base = base[: -len(suf)]
+            break
+    safe_stem = re.sub(r"[^\w\-]+", "_", base).strip("_")
+    cand = os.path.join(LOGS_DIR, f"{safe_stem}_report.json")
+    return cand if os.path.isfile(cand) else None
+
+
+def detect_proofread_primary_lang(json_path: str | None, data: Dict[str, str]) -> str:
+    """优先从 60_logs/*_report.json 读取真实主语言；若无报告则抽样原文自动识别，避免日语游戏被误按英语校验。"""
+    rep = guess_report_path(json_path or "")
+    if rep and os.path.isfile(rep):
+        try:
+            with open(rep, "r", encoding="utf-8", errors="replace") as f:
+                obj = json.load(f)
+            pl = str(obj.get("primary_lang") or "").strip().lower()
+            if pl and pl != "auto":
+                return pl
+        except Exception:
+            pass
+
+    sample_keys = [
+        k for k in data.keys()
+        if isinstance(k, str) and not k.startswith("MTool_Meta_DO_NOT_REMOVE")
+    ][:1500]
+    if sample_keys:
+        try:
+            scan = scan_entries(sample_keys, forced_lang="auto", skip_secondary=True)
+            if scan.primary_lang:
+                return scan.primary_lang
+        except Exception:
+            pass
+    return "en"
+
+
+def auto_retranslate_entries(
+    entries: List[ProofreadEntry],
+    primary_lang: str = "en",
+    cfg: AppConfig | None = None,
+    glossary: Glossary | None = None,
+    review_map: Dict[str, str] | None = None,
+    progress_cb: Callable[[int, int, str], None] | None = None,
+    log_cb: Callable[[str], None] | None = None,
+    cancel_event: threading.Event | None = None,
+) -> Tuple[int, int, List[str]]:
+    """使用本地模型或已配置的外部 API 自动重译指定校对条目，并原地更新译文与异常标记。
+
+    返回 (成功条数, 仍异常条数, 失败摘要列表)。
+    """
+    if not entries:
+        return 0, 0, []
+
+    from .server import LlamaServer
+    from .translator import (
+        refine_failed_with_external_api,
+        resolve_external_api_key,
+        run_batch_async,
+        text_hash,
+    )
+
+    base_cfg = cfg or load_config()
+    run_cfg = copy.copy(base_cfg)
+    # 校对重译固定单条精翻（关闭短句微打包），吃满外层/前导标签剥离与针对性重试
+    run_cfg.micro_batch_size = 1
+    gl = glossary or Glossary.load(run_cfg.glossary_abs_path)
+
+    seen: Dict[str, str] = {}
+    todo_items: List[Tuple[str, str]] = []
+    for e in entries:
+        h = text_hash(e.src)
+        if h not in seen:
+            seen[h] = e.src
+            todo_items.append((h, e.src))
+
+    api_mode = (run_cfg.api_mode or "local").strip().lower()
+    if api_mode not in ("local", "hybrid", "external"):
+        api_mode = "local"
+
+    def _pcb(done: int, total: int, _epm: float, _tps: float, _rem: int, line: str):
+        if progress_cb:
+            progress_cb(done, total, line)
+
+    res_map: Dict[str, str] = {}
+    failed_reviews: List[Tuple[str, str, str]] = []
+
+    if api_mode == "external":
+        if not (run_cfg.external_api_base_url or "").strip() or not (run_cfg.external_api_model or "").strip():
+            raise ValueError("当前为外部 API 模式，请先在主界面「外部 API 设置」中填写 Base URL 与模型名称。")
+        conc = max(1, min(int(run_cfg.external_api_concurrency or 4), len(todo_items), 8))
+        if progress_cb:
+            progress_cb(0, len(todo_items), f"正在调用外部 API ({run_cfg.external_api_model}) 自动翻译 {len(todo_items)} 条...")
+        res_map, failed_reviews, _stats = asyncio.run(
+            run_batch_async(
+                run_cfg.external_api_base_url,
+                todo_items,
+                primary_lang,
+                gl,
+                run_cfg,
+                None,
+                conc,
+                progress_cb=_pcb,
+                log_cb=log_cb,
+                cancel_event=cancel_event,
+                is_external=True,
+                api_key=resolve_external_api_key(run_cfg),
+                model_name=run_cfg.external_api_model,
+            )
+        )
+    else:
+        if not os.path.isfile(run_cfg.llama_server_abs_path) or not os.path.isfile(run_cfg.model_abs_path):
+            raise FileNotFoundError(
+                "未检测到本地翻译模型或加速引擎。\n"
+                "请先在主界面点击「一键部署」完成模型部署，或在「外部 API 设置」中切换到外部 API 模式。"
+            )
+        if progress_cb:
+            progress_cb(0, len(todo_items), f"正在启动本地模型引擎（准备翻译 {len(todo_items)} 条）...")
+        with LlamaServer(run_cfg) as srv:
+            if cancel_event and cancel_event.is_set():
+                return 0, 0, []
+            eff = srv.effective_parallel()
+            conc = run_cfg.concurrency if run_cfg.concurrency > 0 else eff
+            conc = max(1, min(conc, eff, len(todo_items), 8))
+            if progress_cb:
+                progress_cb(0, len(todo_items), f"本地模型已就绪，正在自动翻译 {len(todo_items)} 条...")
+            res_map, failed_reviews, _stats = asyncio.run(
+                run_batch_async(
+                    srv.base_url,
+                    todo_items,
+                    primary_lang,
+                    gl,
+                    run_cfg,
+                    None,
+                    conc,
+                    progress_cb=_pcb,
+                    log_cb=log_cb,
+                    cancel_event=cancel_event,
+                )
+            )
+        if api_mode == "hybrid" and failed_reviews and not (cancel_event and cancel_event.is_set()):
+            refined, failed_reviews, _ref_ok = asyncio.run(
+                refine_failed_with_external_api(
+                    failed_reviews,
+                    primary_lang,
+                    gl,
+                    run_cfg,
+                    log_cb=log_cb,
+                    cancel_event=cancel_event,
+                )
+            )
+            res_map.update(refined)
+
+    rmap = review_map if review_map is not None else {}
+    failed_reason_by_src = {src: reason for src, _zh, reason in failed_reviews}
+    ok_cnt = 0
+    fail_cnt = 0
+    errors: List[str] = []
+
+    for ent in entries:
+        h = text_hash(ent.src)
+        if h not in res_map:
+            continue
+        ent.tgt = res_map[h]
+        v_ok, v_reason = validate_translation(ent.src, ent.tgt, primary_lang=primary_lang)
+        if v_ok and ent.src not in failed_reason_by_src:
+            rmap.pop(ent.src, None)
+            ok_cnt += 1
+        else:
+            fail_cnt += 1
+            err_reason = failed_reason_by_src.get(ent.src) or v_reason
+            errors.append(f"{ent.src[:36]} -> {err_reason}")
+        _recompute_flags(ent, primary_lang, rmap)
+
+    return ok_cnt, fail_cnt, errors
 
 
 def _recompute_flags(entry: ProofreadEntry, primary_lang: str, review_map: Dict[str, str]):
@@ -211,8 +396,8 @@ def open_proofreader_window(
 
     win = tk.Toplevel(parent)
     win.title("译文校对器与一键热更新 — LocalGameTranslator")
-    win.geometry("1040x720")
-    win.minsize(900, 620)
+    win.geometry("1080x760")
+    win.minsize(960, 680)
     win.transient(parent)
 
     PAGE_SIZE = 500
@@ -225,6 +410,8 @@ def open_proofreader_window(
         "page": 0,
         "selected": None,
         "primary_lang": "en",
+        "auto_busy": False,
+        "cancel_event": threading.Event(),
     }
 
     main = ttk.Frame(win, padding=10)
@@ -238,6 +425,8 @@ def open_proofreader_window(
     ttk.Entry(top1, textvariable=json_var).pack(side=tk.LEFT, fill=tk.X, expand=True, padx=6)
 
     def _browse_json():
+        if state["auto_busy"]:
+            return
         p = filedialog.askopenfilename(
             parent=win,
             title="选择已翻译 .zh.json 文件",
@@ -248,8 +437,10 @@ def open_proofreader_window(
             json_var.set(p)
             _load_file(p)
 
-    ttk.Button(top1, text="打开文件...", command=_browse_json).pack(side=tk.LEFT, padx=(0, 6))
-    ttk.Button(top1, text="重新加载", command=lambda: _load_file(json_var.get().strip())).pack(side=tk.LEFT)
+    btn_open_json = ttk.Button(top1, text="打开文件...", command=_browse_json)
+    btn_open_json.pack(side=tk.LEFT, padx=(0, 6))
+    btn_reload_json = ttk.Button(top1, text="重新加载", command=lambda: _load_file(json_var.get().strip()))
+    btn_reload_json.pack(side=tk.LEFT)
 
     top2 = ttk.Frame(main)
     top2.pack(fill=tk.X, pady=(0, 6))
@@ -279,12 +470,28 @@ def open_proofreader_window(
     ]
     label_to_mode = {lbl: m for lbl, m in mode_labels}
     mode_var = tk.StringVar(value="全部异常/警告")
-    mode_cb = ttk.Combobox(flt, textvariable=mode_var, values=[lbl for lbl, _ in mode_labels], width=15, state="readonly")
-    mode_cb.pack(side=tk.LEFT, padx=(4, 10))
+    mode_cb = ttk.Combobox(flt, textvariable=mode_var, values=[lbl for lbl, _ in mode_labels], width=14, state="readonly")
+    mode_cb.pack(side=tk.LEFT, padx=(4, 8))
+
+    ttk.Label(flt, text="源语言:").pack(side=tk.LEFT)
+    lang_choices = [
+        ("英语 (en)", "en"),
+        ("日语 (ja)", "ja"),
+        ("韩语 (ko)", "ko"),
+        ("俄语 (ru)", "ru"),
+        ("法语 (fr)", "fr"),
+        ("德语 (de)", "de"),
+        ("西语 (es)", "es"),
+    ]
+    lang_lbl_to_code = {lbl: c for lbl, c in lang_choices}
+    lang_code_to_lbl = {c: lbl for lbl, c in lang_choices}
+    lang_var = tk.StringVar(value="英语 (en)")
+    lang_cb = ttk.Combobox(flt, textvariable=lang_var, values=[lbl for lbl, _ in lang_choices], width=10, state="readonly")
+    lang_cb.pack(side=tk.LEFT, padx=(4, 8))
 
     ttk.Label(flt, text="关键字:").pack(side=tk.LEFT)
     kw_var = tk.StringVar(value="")
-    kw_entry = ttk.Entry(flt, textvariable=kw_var, width=26)
+    kw_entry = ttk.Entry(flt, textvariable=kw_var, width=20)
     kw_entry.pack(side=tk.LEFT, padx=(4, 6))
 
     stats_var = tk.StringVar(value="请打开 50_output\\*.zh.json 开始校对")
@@ -340,6 +547,9 @@ def open_proofreader_window(
 
     btn_bar = ttk.Frame(ed)
     btn_bar.pack(fill=tk.X, pady=(8, 0))
+    btn_bar2 = ttk.Frame(ed)
+    btn_bar2.pack(fill=tk.X, pady=(6, 0))
+    auto_status_var = tk.StringVar(value="提示：可点击上方「自动翻译当前条 / 自动翻译全部异常条」调用本地模型或外部 API 补译，完成后点击右侧热更新生效。")
 
     def _one_line(s: str) -> str:
         return s.replace("\r\n", " ⏎ ").replace("\n", " ⏎ ")[:160]
@@ -372,6 +582,13 @@ def open_proofreader_window(
         state["page"] = 0
         _render_page()
 
+    def _on_lang_changed(*_args):
+        code = lang_lbl_to_code.get(lang_var.get(), "en")
+        state["primary_lang"] = code
+        for e in state["all_entries"]:
+            _recompute_flags(e, code, state["review_map"])
+        _apply_filter()
+
     def _on_select(_ev=None):
         sel = tree.selection()
         if not sel:
@@ -389,6 +606,8 @@ def open_proofreader_window(
             reason_var.set(f"诊断: {ent.reason}" if ent.reason else "诊断: 校验通过")
 
     def _apply_edit(_ev=None):
+        if state["auto_busy"]:
+            return "break"
         sel = state["selected"]
         if not sel:
             return "break"
@@ -404,6 +623,8 @@ def open_proofreader_window(
         return "break"
 
     def _revert_edit():
+        if state["auto_busy"]:
+            return
         sel = state["selected"]
         if not sel:
             return
@@ -417,7 +638,155 @@ def open_proofreader_window(
             tree.item(str(flt_idx), values=(ent.index, ent.badge, _one_line(ent.src), _one_line(ent.tgt)))
         _update_stats()
 
+    def _set_auto_busy(busy: bool):
+        state["auto_busy"] = busy
+        st = tk.DISABLED if busy else tk.NORMAL
+        for b in (
+            btn_open_json,
+            btn_reload_json,
+            btn_apply_edit,
+            btn_revert_edit,
+            btn_auto_one,
+            btn_auto_batch,
+            btn_save_only,
+            btn_save_hot,
+        ):
+            try:
+                b.configure(state=st)
+            except Exception:
+                pass
+        try:
+            btn_auto_stop.configure(state=tk.NORMAL if busy else tk.DISABLED)
+        except Exception:
+            pass
+
+    def _run_auto_translate(targets: List[ProofreadEntry], label: str, show_done_dialog: bool):
+        if state["auto_busy"]:
+            return
+        if not targets:
+            messagebox.showinfo("提示", "没有可自动翻译的条目。", parent=win)
+            return
+
+        cfg_now = load_config()
+        mode_zh = {
+            "external": f"外部 API ({cfg_now.external_api_model or '未配置'})",
+            "hybrid": f"本地模型 + 外部 API 混合",
+        }.get((cfg_now.api_mode or "local").lower(), "本地模型 (HY-MT1.5)")
+
+        if len(targets) > 30:
+            if not messagebox.askyesno(
+                "确认批量自动翻译",
+                f"即将使用【{mode_zh}】自动翻译 {len(targets):,} 条文本（源语言: {state['primary_lang']}）。\n"
+                "翻译期间可随时点击「停止翻译」中止，是否继续？",
+                parent=win,
+            ):
+                return
+
+        state["cancel_event"].clear()
+        _set_auto_busy(True)
+        auto_status_var.set(f"正在准备自动翻译（{label}，共 {len(targets)} 条，通道：{mode_zh}）...")
+
+        def _safe_ui(fn):
+            try:
+                if win.winfo_exists():
+                    win.after(0, fn)
+            except Exception:
+                pass
+
+        def _worker():
+            try:
+                def _pcb(done: int, total: int, msg: str):
+                    _safe_ui(lambda d=done, t=total, m=msg: auto_status_var.set(f"[{d}/{t}] {m}"))
+
+                ok_cnt, fail_cnt, errs = auto_retranslate_entries(
+                    targets,
+                    primary_lang=state["primary_lang"],
+                    cfg=cfg_now,
+                    review_map=state["review_map"],
+                    progress_cb=_pcb,
+                    log_cb=log_cb,
+                    cancel_event=state["cancel_event"],
+                )
+
+                def _finish_ok():
+                    for ent in targets:
+                        state["raw_data"][ent.src] = ent.tgt
+                    # 保留当前选中项编辑框同步更新
+                    sel = state["selected"]
+                    if sel is not None:
+                        _flt_idx, sel_ent = sel
+                        tgt_box.delete("1.0", tk.END)
+                        tgt_box.insert("1.0", sel_ent.tgt)
+                        reason_var.set(f"诊断: {sel_ent.reason}" if sel_ent.reason else "诊断: 校验通过")
+                    _render_page()
+                    cancelled = state["cancel_event"].is_set()
+                    if cancelled:
+                        summary = f"已手动停止：已完成 {ok_cnt} 条通过，{fail_cnt} 条仍异常。"
+                    else:
+                        summary = f"自动翻译完成：通过 {ok_cnt}/{len(targets)} 条" + (
+                            f"，仍异常 {fail_cnt} 条" if fail_cnt else "（全部通过，请点击右侧「保存并热更新」生效）"
+                        )
+                    auto_status_var.set(summary)
+                    if log_cb:
+                        log_cb(f"[校对自动翻译] {summary}")
+                    _set_auto_busy(False)
+                    if show_done_dialog and not cancelled:
+                        extra = ("\n\n未通过示例：\n" + "\n".join(errs[:5])) if errs else ""
+                        messagebox.showinfo("自动翻译完成", summary + extra, parent=win)
+
+                _safe_ui(_finish_ok)
+            except Exception as exc:
+                err_txt = str(exc)
+
+                def _finish_err():
+                    auto_status_var.set(f"自动翻译失败: {err_txt.splitlines()[0]}")
+                    if log_cb:
+                        log_cb(f"[校对自动翻译失败] {err_txt}")
+                    _set_auto_busy(False)
+                    messagebox.showerror("自动翻译失败", err_txt, parent=win)
+
+                _safe_ui(_finish_err)
+
+        threading.Thread(target=_worker, daemon=True).start()
+
+    def _auto_translate_current():
+        sel = state["selected"]
+        if not sel:
+            messagebox.showwarning("提示", "请先在上方表格中点击选中要翻译的条目。", parent=win)
+            return
+        _flt_idx, ent = sel
+        _run_auto_translate([ent], label=f"第 #{ent.index} 条", show_done_dialog=False)
+
+    def _auto_translate_batch():
+        flt_list = state["filtered"]
+        if not flt_list:
+            messagebox.showinfo("提示", "当前筛选结果为空，请切换筛选条件后再试。", parent=win)
+            return
+        flagged = [e for e in flt_list if e.flags]
+        if flagged:
+            _run_auto_translate(flagged, label=f"当前筛选异常 {len(flagged)} 条", show_done_dialog=True)
+            return
+        if messagebox.askyesno(
+            "确认重译筛选条目",
+            f"当前筛选视图中没有异常标记条目，是否对当前筛选出的全部 {len(flt_list):,} 条执行重新自动翻译？",
+            parent=win,
+        ):
+            _run_auto_translate(list(flt_list), label=f"当前筛选 {len(flt_list)} 条", show_done_dialog=True)
+
+    def _stop_auto_translate():
+        state["cancel_event"].set()
+        auto_status_var.set("正在安全停止自动翻译...")
+
+    def _on_win_close():
+        if state["auto_busy"]:
+            state["cancel_event"].set()
+        win.destroy()
+
+    win.protocol("WM_DELETE_WINDOW", _on_win_close)
+
     def _save(hot_patch: bool):
+        if state["auto_busy"]:
+            return
         jp = state["json_path"]
         if not jp:
             messagebox.showwarning("提示", "请先打开一个译文 .zh.json 文件。", parent=win)
@@ -444,6 +813,8 @@ def open_proofreader_window(
             messagebox.showerror("保存失败", str(e), parent=win)
 
     def _load_file(path: str):
+        if state["auto_busy"]:
+            return
         if not path or not os.path.isfile(path):
             return
         try:
@@ -453,24 +824,42 @@ def open_proofreader_window(
                 raise ValueError("JSON 顶层必须是 {原文: 译文} 对象。")
             rev_p = guess_review_path(path)
             rmap = load_review_reasons(rev_p)
+            pl = detect_proofread_primary_lang(path, raw)
             state["json_path"] = os.path.abspath(path)
             state["raw_data"] = raw
             state["review_map"] = rmap
             state["selected"] = None
-            state["all_entries"] = analyze_translations(raw, primary_lang="en", review_map=rmap)
+            state["primary_lang"] = pl
+            lang_var.set(lang_code_to_lbl.get(pl, "英语 (en)"))
+            state["all_entries"] = analyze_translations(raw, primary_lang=pl, review_map=rmap)
             _apply_filter()
             if log_cb:
-                log_cb(f"[校对器] 已加载 {os.path.basename(path)}（{len(state['all_entries']):,} 条，待复核记录 {len(rmap)} 条）")
+                log_cb(
+                    f"[校对器] 已加载 {os.path.basename(path)}（主语言={pl}，{len(state['all_entries']):,} 条，待复核记录 {len(rmap)} 条）"
+                )
         except Exception as e:
             messagebox.showerror("加载失败", str(e), parent=win)
 
-    ttk.Button(btn_bar, text="应用本条修改 (Ctrl+Enter)", command=_apply_edit).pack(side=tk.LEFT, padx=(0, 6))
-    ttk.Button(btn_bar, text="还原此条", command=_revert_edit).pack(side=tk.LEFT)
-    ttk.Button(btn_bar, text="保存并热更新到游戏目录", style="Primary.TButton", command=lambda: _save(True)).pack(side=tk.RIGHT)
-    ttk.Button(btn_bar, text="仅保存 JSON", command=lambda: _save(False)).pack(side=tk.RIGHT, padx=(0, 6))
+    btn_apply_edit = ttk.Button(btn_bar, text="应用本条修改 (Ctrl+Enter)", command=_apply_edit)
+    btn_apply_edit.pack(side=tk.LEFT, padx=(0, 6))
+    btn_revert_edit = ttk.Button(btn_bar, text="还原此条", command=_revert_edit)
+    btn_revert_edit.pack(side=tk.LEFT, padx=(0, 12))
+    btn_auto_one = ttk.Button(btn_bar, text="自动翻译当前条", command=_auto_translate_current)
+    btn_auto_one.pack(side=tk.LEFT, padx=(0, 6))
+    btn_auto_batch = ttk.Button(btn_bar, text="自动翻译全部异常条", command=_auto_translate_batch)
+    btn_auto_batch.pack(side=tk.LEFT, padx=(0, 6))
+    btn_auto_stop = ttk.Button(btn_bar, text="停止翻译", command=_stop_auto_translate, state=tk.DISABLED)
+    btn_auto_stop.pack(side=tk.LEFT)
+
+    ttk.Label(btn_bar2, textvariable=auto_status_var, foreground="#2B5B84").pack(side=tk.LEFT, fill=tk.X, expand=True, padx=(0, 8))
+    btn_save_hot = ttk.Button(btn_bar2, text="保存并热更新到游戏目录", style="Primary.TButton", command=lambda: _save(True))
+    btn_save_hot.pack(side=tk.RIGHT)
+    btn_save_only = ttk.Button(btn_bar2, text="仅保存 JSON", command=lambda: _save(False))
+    btn_save_only.pack(side=tk.RIGHT, padx=(0, 6))
     ttk.Button(flt, text="筛选", command=_apply_filter).pack(side=tk.LEFT)
 
     mode_cb.bind("<<ComboboxSelected>>", _apply_filter)
+    lang_cb.bind("<<ComboboxSelected>>", _on_lang_changed)
     kw_entry.bind("<Return>", _apply_filter)
     tree.bind("<<TreeviewSelect>>", _on_select)
     tgt_box.bind("<Control-Return>", _apply_edit)

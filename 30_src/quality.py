@@ -71,6 +71,53 @@ def strip_outer_style_tags(text: str) -> Tuple[str, str, str]:
         return ("", text, "")
     return (lead_ws + "".join(prefixes), core, "".join(suffixes) + trail_ws)
 
+
+# 结构化前导英文方括号标签（如 [stage1][古い塔の記録]、[ch01]「台词」、[tag]: Title）
+# 限定紧随 `[` / `【` / `「` / `『` / `《` / `(` / `（` / `:` / `：` 之前，避免误剥 `[hero] is here!` 这类句中主语变量
+_LEADING_STRUCT_BRACKET_RE = re.compile(
+    r"^((?:\[[A-Za-z_][A-Za-z0-9_.\-]{0,30}\])+)(?=\s*(?:\[|【|「|『|《|\(|（|:|：))"
+)
+
+
+def strip_leading_bracket_tags(text: str) -> Tuple[str, str, str]:
+    """安全剥离结构化前导英文标签（如 `[stage1][古い塔の記録]` -> `("[stage1][", "古い塔の記録", "]")`）。
+    模型仅翻译纯净正文，复原时按原样拼回前导标签，根治 `missing_placeholder:[stage1]` 导致的漏翻。
+    """
+    if not isinstance(text, str) or not text:
+        return ("", text, "")
+    lead_ws = text[: len(text) - len(text.lstrip(" \t"))]
+    trail_ws = text[len(text.rstrip(" \t")) :]
+    core = text.strip(" \t")
+
+    m = _LEADING_STRUCT_BRACKET_RE.match(core)
+    if not m:
+        return ("", text, "")
+
+    prefix = m.group(1)
+    rest = core[len(prefix) :]
+    mid_ws = rest[: len(rest) - len(rest.lstrip(" \t"))]
+    rest_core = rest[len(mid_ws) :]
+    if not rest_core:
+        return ("", text, "")
+
+    prefix_full = lead_ws + prefix + mid_ws
+    suffix_full = trail_ws
+
+    # 若剥离前导标签后剩余正文被一对非占位符的 `[...]` 完整包裹（且内部无嵌套方括号），一并剥离外框以稳定翻译
+    if (
+        len(rest_core) >= 3
+        and rest_core.startswith("[")
+        and rest_core.endswith("]")
+        and "[" not in rest_core[1:-1]
+        and "]" not in rest_core[1:-1]
+        and PLACEHOLDER_RE.fullmatch(rest_core) is None
+    ):
+        inner = rest_core[1:-1]
+        if inner.strip():
+            return (prefix_full + "[", inner, "]" + suffix_full)
+
+    return (prefix_full, rest_core, suffix_full)
+
 # 模型拒答特征
 REFUSAL_RE = re.compile(
     r"(?:"

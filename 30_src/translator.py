@@ -33,6 +33,7 @@ from .quality import (
     PLACEHOLDER_RE,
     clean_output,
     estimate_max_tokens,
+    strip_leading_bracket_tags,
     strip_outer_style_tags,
     validate_translation,
 )
@@ -310,6 +311,20 @@ async def translate_one(
         )
         return (outer_pre + inner_zh + outer_suf if ok else src), ok, reason, toks
 
+    # 结构化前导英文方括号标签（如 [stage1][古い塔の記録]）先剥离送翻再原样拼回，避免模型误翻 [stage1]
+    b_pre, b_inner, b_suf = strip_leading_bracket_tags(src)
+    if (b_pre or b_suf) and b_inner.strip():
+        inner_zh, ok, reason, toks = await translate_one(
+            client, api_url, b_inner, primary_lang, glossary, cfg,
+            context_lines=context_lines, speaker=speaker,
+            is_external=is_external, api_key=api_key, model_name=model_name,
+        )
+        if ok:
+            joined = b_pre + inner_zh + b_suf
+            v_ok, _ = validate_translation(src, joined, primary_lang)
+            if v_ok:
+                return joined, True, reason, toks
+
     total_toks = 0
     prompt = glossary.build_prompt(
         src,
@@ -365,7 +380,7 @@ async def translate_one(
         if j_ok and all_ok:
             return joined, True, "ok_multiline_retry", total_toks
 
-    # 第 2 次 B：占位符丢失 -> 掩码 [[P0]] 后重译并还原
+    # 第 2 次 B：占位符丢失 -> 掩码 [[P0]] 后重译并还原；若仍失败且含前导 [tag] 则剥离前导兜底
     if reason.startswith("missing_placeholder"):
         masked, phs = mask_placeholders(src)
         m_prompt = glossary.build_prompt(masked, cfg.target_lang, speaker=speaker)
@@ -383,6 +398,23 @@ async def translate_one(
                     return restored, True, "ok_ph_retry", total_toks
         except Exception:
             pass
+
+        m_lead = re.match(r"^(\s*(?:\[[A-Za-z_][A-Za-z0-9_.\-]{0,30}\]\s*)+)(.+)$", src, re.S)
+        if m_lead and m_lead.group(2).strip():
+            l_pre, l_body = m_lead.group(1), m_lead.group(2)
+            l_prompt = glossary.build_prompt(l_body, cfg.target_lang, speaker=speaker)
+            try:
+                l_raw, l_toks = await call_llm(
+                    client, api_url, l_prompt, max_toks, cfg,
+                    is_retry=True, is_external=is_external, api_key=api_key, model_name=model_name,
+                )
+                total_toks += l_toks
+                l_cand = l_pre + clean_output(l_raw, l_body)
+                v_ok, _ = validate_translation(src, l_cand, primary_lang)
+                if v_ok:
+                    return l_cand, True, "ok_ph_prefix_retry", total_toks
+            except Exception:
+                pass
 
     # 第 2 次 C：轻度采样 + 高重复惩罚脱困重试（摆脱贪婪循环，去掉上下文防止干扰）
     tgt_name = TARGET_DISPLAY_ZH.get(cfg.target_lang.lower(), "简体中文")

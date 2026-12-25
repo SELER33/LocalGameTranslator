@@ -362,6 +362,34 @@ class TestUnityNativeExtractor(unittest.TestCase):
         self.assertIn("Please select a save slot to continue.", found)
         self.assertNotIn("Failed to open save file.", found)
 
+    def test_monobehaviour_string_array_multiline_block_extraction(self):
+        # 构造 MonoBehaviour：包含 1 个合法的多行日记 string[]（含空行 ""）+ 1 个混杂 UUID 的非文本数组
+        diary_lines = [
+            "-冒険者の記録 第3項-",
+            "",
+            "北の遺跡には古い扉が眠っている。",
+            "鍵は塔の最上階に隠されている。",
+        ]
+        diary_arr = struct.pack("<I", len(diary_lines)) + b"".join(_unity_str_bytes(s) for s in diary_lines)
+        uuid_arr = (
+            struct.pack("<I", 2)
+            + _unity_str_bytes("設定項目")
+            + _unity_str_bytes("3c0e1fc7-752c-4176-b795-ea2acc2d8dbc")
+        )
+        mb_notes = b"\x00" * 28 + _unity_str_bytes("NoteBoard_01") + diary_arr + uuid_arr
+        sf_blob = _build_serialized_file_v22([(114, mb_notes)])
+
+        found = []
+        unity_extractor.extract_from_serialized_bytes(sf_blob, found.append)
+
+        expected_joined = "\n".join(diary_lines)
+        self.assertIn(expected_joined, found)
+        self.assertIn("-冒険者の記録 第3項-", found)
+        self.assertIn("北の遺跡には古い扉が眠っている。", found)
+        # 混杂 UUID 的数组不应拼出多行块，也不应提取 UUID 本身
+        self.assertNotIn("設定項目\n3c0e1fc7-752c-4176-b795-ea2acc2d8dbc", found)
+        self.assertNotIn("3c0e1fc7-752c-4176-b795-ea2acc2d8dbc", found)
+
 
 if __name__ == "__main__":
     unittest.main()

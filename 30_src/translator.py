@@ -28,7 +28,8 @@ from .detector import ScanResult, scan_entries
 from .extractor import extract_from_game_dir
 from .glossary import Glossary, LANG_DISPLAY_ZH, TARGET_DISPLAY_ZH, extract_speaker_hint
 from .memory import TranslationMemory, load_translation_memory, parse_memory_paths
-from .patcher import build_patches_for_output, install_patch_to_game
+from .apk_patcher import patch_apk_with_json
+from .patcher import build_patches_for_output, install_patch_to_game, pick_latest_translated_json
 from .quality import (
     PLACEHOLDER_RE,
     clean_output,
@@ -841,7 +842,20 @@ def main():
     ap.add_argument("--api-url", default=None, help="外部 OpenAI 兼容 API Base URL")
     ap.add_argument("--api-model", default=None, help="外部 OpenAI 兼容模型名")
     ap.add_argument("--api-key", default=None, help="外部 OpenAI 兼容 API Key（也可使用 OPENAI_API_KEY 环境变量）")
+    ap.add_argument("--patch-apk", default=None, help="将已翻译 .zh.json 注入并双签名到 Ren'Py / RPGM WebView APK（安卓系统默认字体）")
+    ap.add_argument("--apk-output", default=None, help="输出已签名 APK 路径（默认 <原名>_zh_signed.apk）")
     args = ap.parse_args()
+
+    if args.patch_apk:
+        zh_json = os.path.abspath(args.input) if args.input else pick_latest_translated_json()
+        _eng, out_apk, summary = patch_apk_with_json(
+            zh_json,
+            args.patch_apk,
+            out_apk_path=args.apk_output,
+            log_cb=lambda m: _safe_print(m),
+        )
+        _safe_print(summary)
+        return
 
     cfg = load_config(args.config)
     if args.model:

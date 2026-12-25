@@ -52,10 +52,23 @@ init -999 python:
         s = re.sub(r"[ \t]*\n[ \t]*", "\n", s)
         return s.strip()
 
+    _zh_raw_text = None
     if os.path.isfile(_zh_patch_path):
         try:
             with io.open(_zh_patch_path, "r", encoding="utf-8") as _f:
-                _zh_patch_map = json.load(_f)
+                _zh_raw_text = _f.read()
+        except Exception:
+            _zh_raw_text = None
+    elif renpy.loadable("zh_patch.json"):
+        try:
+            with renpy.file("zh_patch.json") as _rf:
+                _zh_raw_text = _rf.read().decode("utf-8")
+        except Exception:
+            _zh_raw_text = None
+
+    if _zh_raw_text:
+        try:
+            _zh_patch_map = json.loads(_zh_raw_text)
             for _k, _v in _zh_patch_map.items():
                 if isinstance(_k, type(u"")) and isinstance(_v, type(u"")) and _v and _v != _k:
                     _nk = _zh_norm_key(_k)
@@ -161,9 +174,77 @@ init 999 python:
 
     config.say_menu_text_filter = _zh_say_menu_filter_hook
 
-    # 仅在补丁字体存在时覆盖默认字体，避免英文游戏显示中文时出现方块乱码
-    _zh_font = "fonts/zh_font.ttf"
-    if renpy.loadable(_zh_font):
+    # 字体策略：PC 端优先使用补丁内置黑体（fonts/zh_font.ttf）；Android APK 改用设备系统默认中文字体（零外挂字库）
+    def _zh_pick_android_system_font():
+        try:
+            import xml.etree.ElementTree as _ET
+        except Exception:
+            _ET = None
+        _font_dirs = ("/system/fonts", "/product/fonts", "/system_ext/fonts")
+
+        def _find_font_file(fn):
+            if not fn:
+                return None
+            if os.path.isfile(fn):
+                return fn
+            for _d in _font_dirs:
+                _cand = os.path.join(_d, fn)
+                if os.path.isfile(_cand):
+                    return _cand
+            return None
+
+        if _ET is not None:
+            for _xml_p in ("/system/etc/fonts.xml", "/product/etc/fonts.xml", "/system/etc/fallback_fonts.xml"):
+                if not os.path.isfile(_xml_p):
+                    continue
+                try:
+                    _root = _ET.parse(_xml_p).getroot()
+                    for _fam in _root.findall(".//family"):
+                        _lang = (_fam.attrib.get("lang") or "").lower()
+                        if "zh-hans" in _lang or _lang.startswith("zh"):
+                            for _fe in _fam.findall("font"):
+                                _wt = _fe.attrib.get("weight", "400")
+                                _st = _fe.attrib.get("style", "normal")
+                                if _wt in ("400", "") and _st in ("normal", ""):
+                                    _hit = _find_font_file((_fe.text or "").strip())
+                                    if _hit:
+                                        return _hit
+                            for _fe in _fam.findall("font"):
+                                _hit = _find_font_file((_fe.text or "").strip())
+                                if _hit:
+                                    return _hit
+                except Exception:
+                    pass
+
+        for _fn in (
+            "NotoSansCJK-Regular.ttc",
+            "NotoSansSC-Regular.otf",
+            "DroidSansFallback.ttf",
+            "MiSans-Regular.ttf",
+            "HarmonyOS_Sans_SC_Regular.ttf",
+            "SysSans-Hans-Regular.ttf",
+            "Roboto-Regular.ttf",
+        ):
+            _hit = _find_font_file(_fn)
+            if _hit:
+                return _hit
+        return None
+
+    _zh_font = None
+    if renpy.loadable("fonts/zh_font.ttf"):
+        _zh_font = "fonts/zh_font.ttf"
+    elif getattr(renpy, "android", False):
+        _sys_font_path = _zh_pick_android_system_font()
+        if _sys_font_path:
+            _sys_font_dir = os.path.dirname(_sys_font_path)
+            try:
+                if _sys_font_dir not in config.searchpath:
+                    config.searchpath.append(_sys_font_dir)
+                _zh_font = os.path.basename(_sys_font_path)
+            except Exception:
+                _zh_font = _sys_font_path
+
+    if _zh_font:
         try:
             gui.text_font = _zh_font
             gui.name_text_font = _zh_font
@@ -712,11 +793,22 @@ NWJS_PATCH_JS = r'''/* 自动生成：NW.js 通用中文补丁（支持 RPG Make
       });
       wrapProto(Window_Base.prototype, "standardFontFace", function (orig) {
         return function () {
+          if (window.__ZH_PATCH_ANDROID_DEFAULT_FONT__) {
+            return "sans-serif";
+          }
           var f = orig.call(this) || "GameFont";
           if (f.indexOf("SimHei") < 0) {
             return '"SimHei", "Heiti SC", "Microsoft YaHei", ' + f + ", sans-serif";
           }
           return f;
+        };
+      });
+    }
+
+    if (window.__ZH_PATCH_ANDROID_DEFAULT_FONT__ && window.Game_System && Game_System.prototype) {
+      wrapProto(Game_System.prototype, "mainFontFace", function (_orig) {
+        return function () {
+          return "sans-serif";
         };
       });
     }
@@ -991,7 +1083,9 @@ NWJS_PATCH_JS = r'''/* 自动生成：NW.js 通用中文补丁（支持 RPG Make
       if (!document.head || document.getElementById("__zh_patch_font_css")) return;
       var st = document.createElement("style");
       st.id = "__zh_patch_font_css";
-      st.textContent = 'body { font-family: "SimHei", "Heiti SC", "Microsoft YaHei", inherit, sans-serif; }';
+      st.textContent = window.__ZH_PATCH_ANDROID_DEFAULT_FONT__
+        ? "body { font-family: system-ui, -apple-system, sans-serif; }"
+        : 'body { font-family: "SimHei", "Heiti SC", "Microsoft YaHei", inherit, sans-serif; }';
       document.head.appendChild(st);
     } catch (e) {}
   }

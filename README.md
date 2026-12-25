@@ -81,6 +81,7 @@
   - **极速打包转移包（`.zip`）**：以 0 压缩率 + ZIP64 在 5–10 秒内打成单个便携包，拷进 U 盘或换电脑解压即用；
   - **白名单安全卸载**：严格按白名单清理本工具文件，绝不误删桌面/下载区其他个人文件；默认保留 `50_output\` 译文与 `glossary.json` 术语表，也支持彻底清除。
 - **译文校对、自动补译与一键热更新**：内置轻量校对窗口，自动识别源语言，支持按「异常警告 / 占位符问题 / 疑似未翻 / 关键字」快速筛查，并支持一键**「自动翻译当前条 / 自动翻译全部异常条」**（调用本地 HY-MT1.5 或已配置的外部 API 单条精翻），改完一键热更新到目标目录，无需重新翻译全文。
+- **轻量化 APK 译文注入（一期：Ren'Py / RPGM WebView）**：支持将电脑端译好的 `.zh.json` 直接注入并重签名到 Ren'Py 与 RPG Maker MV/MZ / Tyrano / Twine HTML5 WebView APK。全程**纯 Python 零 Java / 零 Android SDK 依赖**，安卓端**自动使用手机系统默认字体**（不捆绑外挂字库），内置纯 Python `zipalign`（`.so` 4K 页对齐）与 **v1 + v2 双签名**（本机持久证书支持后续覆盖安装不丢存档）。
 - **版本升级增量翻译**：作品发布新版本时，在第 2 栏选入旧版 `.zh.json`，自动复用全部旧译文，仅翻译新增和改动句子，几秒完成升级。
 - **上下文增强模式**：可选开启「说话人 + 前文滑窗」模式，提升人物口吻、称谓与长剧情连贯性。
 - **自定义术语表**：在 `glossary.json` 中固定人名、地名与固定短语，保持全文称呼统一。
@@ -124,7 +125,7 @@ python -m unittest discover -s tests -v
 
 :: 从源码重现单文件 EXE（Nuitka 原生编译，无 UPX）
 pip install nuitka zstandard ordered-set
-python build_exe.py --version 1.8.1
+python build_exe.py --version 1.9.0
 ```
 
 ## 许可协议

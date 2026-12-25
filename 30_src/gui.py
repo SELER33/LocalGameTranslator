@@ -21,6 +21,7 @@ import time
 import tkinter as tk
 from tkinter import filedialog, messagebox, scrolledtext, ttk
 
+from .apk_patcher import inspect_apk, patch_apk_with_json
 from .config import (
     INPUT_DIR,
     LOGS_DIR,
@@ -491,6 +492,8 @@ class TranslatorApp:
         p_row2 = ttk.Frame(c3)
         p_row2.pack(fill=tk.X, pady=(5, 0))
         ttk.Button(p_row2, text="译文校对与热更新", command=self._open_proofreader).pack(side=tk.LEFT, padx=(0, 6))
+        self.btn_patch_apk = ttk.Button(p_row2, text="注入到 APK...", command=self._open_apk_patch_dialog)
+        self.btn_patch_apk.pack(side=tk.LEFT, padx=(0, 6))
         ttk.Button(p_row2, text="导出便携补丁包", command=self._export_patch_pkg).pack(side=tk.LEFT, padx=(0, 6))
         ttk.Button(p_row2, text="编辑术语表", command=lambda: _open_path(os.path.join(ROOT, "glossary.json"))).pack(
             side=tk.LEFT, padx=(0, 6)
@@ -558,6 +561,7 @@ class TranslatorApp:
             self.btn_oneclick_all.configure(state=st)
             self.btn_extract.configure(state=st)
             self.btn_install_patch.configure(state=st)
+            self.btn_patch_apk.configure(state=st)
             if busy:
                 self.btn_apply_demosaic.configure(state=tk.DISABLED)
             else:
@@ -1642,6 +1646,210 @@ class TranslatorApp:
                 self._set_busy(False)
 
         threading.Thread(target=_worker, daemon=True).start()
+
+    def _open_apk_patch_dialog(self):
+        """轻量化 APK 译文注入弹窗（一期：Ren'Py 与 RPG Maker MV/MZ / HTML5 WebView，安卓系统默认字体 + v1/v2 双签名）。"""
+        if self.is_busy:
+            return
+        win = tk.Toplevel(self.root)
+        win.title("注入译文到 APK（一期：Ren'Py / WebView）")
+        win.transient(self.root)
+        win.grab_set()
+
+        wrap_w = min(660, max(500, win.winfo_screenwidth() - 180))
+        frm = ttk.Frame(win, padding=14)
+        frm.pack(fill=tk.BOTH, expand=True)
+
+        # 1) 源 APK
+        apk_var = tk.StringVar(value="")
+        info_var = tk.StringVar(value="请选择目标游戏的 .apk 安装包（仅扫描清单，不解压原包）")
+        json_var = tk.StringVar(value="")
+        out_var = tk.StringVar(value="")
+        try:
+            json_var.set(pick_latest_translated_json())
+        except Exception:
+            pass
+
+        row1 = ttk.Frame(frm)
+        row1.pack(fill=tk.X, pady=(0, 4))
+        ttk.Label(row1, text="源 APK 文件:", width=12).pack(side=tk.LEFT)
+        ttk.Entry(row1, textvariable=apk_var).pack(side=tk.LEFT, fill=tk.X, expand=True, padx=6)
+
+        def _update_apk_info(path: str):
+            if not path or not os.path.isfile(path):
+                info_var.set("请选择有效的 .apk 文件")
+                return
+            try:
+                res = inspect_apk(path)
+                prefix = "[支持] " if res.engine != "unsupported" else "[暂不支持] "
+                info_var.set(prefix + res.summary)
+                if not out_var.get().strip():
+                    stem, ext = os.path.splitext(os.path.abspath(path))
+                    out_var.set(f"{stem}_zh_signed{ext or '.apk'}")
+            except Exception as exc:
+                info_var.set(f"[识别失败] {exc}")
+
+        def _browse_apk():
+            p = filedialog.askopenfilename(
+                parent=win,
+                title="选择要注入中文补丁的游戏 APK",
+                filetypes=[("Android 安装包", "*.apk"), ("所有文件", "*.*")],
+            )
+            if p:
+                apk_var.set(p)
+                stem, ext = os.path.splitext(os.path.abspath(p))
+                out_var.set(f"{stem}_zh_signed{ext or '.apk'}")
+                _update_apk_info(p)
+
+        btn_b_apk = ttk.Button(row1, text="浏览...", command=_browse_apk)
+        btn_b_apk.pack(side=tk.LEFT)
+
+        lbl_info = ttk.Label(frm, textvariable=info_var, style="Sub.TLabel", wraplength=wrap_w, justify=tk.LEFT)
+        lbl_info.pack(anchor=tk.W, pady=(0, 8))
+
+        # 2) 译文 JSON
+        row2 = ttk.Frame(frm)
+        row2.pack(fill=tk.X, pady=(0, 6))
+        ttk.Label(row2, text="译文 JSON:", width=12).pack(side=tk.LEFT)
+        ttk.Entry(row2, textvariable=json_var).pack(side=tk.LEFT, fill=tk.X, expand=True, padx=6)
+
+        def _browse_json():
+            p = filedialog.askopenfilename(
+                parent=win,
+                title="选择已翻译的 .zh.json 文件",
+                initialdir=OUTPUT_DIR if os.path.isdir(OUTPUT_DIR) else ROOT,
+                filetypes=[("JSON 文件", "*.json"), ("所有文件", "*.*")],
+            )
+            if p:
+                json_var.set(p)
+
+        btn_b_json = ttk.Button(row2, text="浏览...", command=_browse_json)
+        btn_b_json.pack(side=tk.LEFT)
+
+        # 3) 输出 APK
+        row3 = ttk.Frame(frm)
+        row3.pack(fill=tk.X, pady=(0, 8))
+        ttk.Label(row3, text="输出 APK:", width=12).pack(side=tk.LEFT)
+        ttk.Entry(row3, textvariable=out_var).pack(side=tk.LEFT, fill=tk.X, expand=True, padx=6)
+
+        def _browse_out():
+            cur = out_var.get().strip()
+            p = filedialog.asksaveasfilename(
+                parent=win,
+                title="保存已签名的中文 APK",
+                initialdir=os.path.dirname(cur) if cur else OUTPUT_DIR,
+                initialfile=os.path.basename(cur) if cur else "game_zh_signed.apk",
+                defaultextension=".apk",
+                filetypes=[("Android 安装包", "*.apk")],
+            )
+            if p:
+                out_var.set(p)
+
+        btn_b_out = ttk.Button(row3, text="另存为...", command=_browse_out)
+        btn_b_out.pack(side=tk.LEFT)
+
+        # 说明区
+        note_txt = (
+            "说明：一期支持 Ren'Py 与 RPG Maker MV/MZ / Tyrano / Twine HTML5 WebView APK；"
+            "安卓端自动使用手机系统默认字体（零外挂字库、零 Java 依赖），采用纯 Python 4K 对齐与 v1+v2 双签名。"
+            "首次安装请先卸载原版 APK（注意提前备份存档）；同一台电脑后续热更新重打可直接覆盖安装。"
+        )
+        ttk.Label(frm, text=note_txt, style="Sub.TLabel", wraplength=wrap_w, justify=tk.LEFT).pack(
+            anchor=tk.W, pady=(0, 10)
+        )
+
+        # 进度条
+        prog_var = tk.DoubleVar(value=0.0)
+        prog_bar = ttk.Progressbar(frm, variable=prog_var, maximum=100.0)
+        prog_bar.pack(fill=tk.X, pady=(0, 4))
+        st_var = tk.StringVar(value="就绪")
+        ttk.Label(frm, textvariable=st_var, style="Sub.TLabel", wraplength=wrap_w, justify=tk.LEFT).pack(
+            anchor=tk.W, pady=(0, 10)
+        )
+
+        dlg_state = {"busy": False}
+
+        def _safe_ui(fn):
+            try:
+                if win.winfo_exists():
+                    win.after(0, fn)
+            except Exception:
+                pass
+
+        def _start_patch():
+            if dlg_state["busy"]:
+                return
+            ap = apk_var.get().strip()
+            jp = json_var.get().strip()
+            op = out_var.get().strip()
+            if not ap or not os.path.isfile(ap):
+                messagebox.showwarning("提示", "请先选择有效的源 APK 文件。", parent=win)
+                return
+            if not jp or not os.path.isfile(jp):
+                messagebox.showwarning("提示", "请先选择有效的已翻译 .zh.json 文件。", parent=win)
+                return
+            _update_apk_info(ap)
+            dlg_state["busy"] = True
+            self.cancel_event.clear()
+            for b in (btn_run, btn_b_apk, btn_b_json, btn_b_out):
+                b.configure(state=tk.DISABLED)
+            prog_var.set(0.0)
+            st_var.set("正在准备注入并签名...")
+
+            def _worker():
+                try:
+                    _eng, saved_apk, msg = patch_apk_with_json(
+                        jp,
+                        ap,
+                        out_apk_path=op or None,
+                        log_cb=self._log,
+                        progress_cb=lambda frac, txt: _safe_ui(
+                            lambda f=frac, t=txt: (prog_var.set(f * 100.0), st_var.set(t))
+                        ),
+                        cancel_event=self.cancel_event,
+                    )
+
+                    def _done_ok():
+                        dlg_state["busy"] = False
+                        for b in (btn_run, btn_b_apk, btn_b_json, btn_b_out):
+                            b.configure(state=tk.NORMAL)
+                        prog_var.set(100.0)
+                        st_var.set(f"完成：{os.path.basename(saved_apk)}")
+                        messagebox.showinfo(
+                            "APK 注入与签名完成",
+                            msg + "\n\n【安装提示】\n• 首次安装需先卸载原版 APK（请提前备份存档）；\n• 后续在同一台电脑更新译文重打可直接覆盖安装不丢存档。",
+                            parent=win,
+                        )
+
+                    _safe_ui(_done_ok)
+                except Exception as exc:
+                    err_s = str(exc)
+                    self._log(f"[APK注入失败] {err_s}")
+
+                    def _done_err():
+                        dlg_state["busy"] = False
+                        for b in (btn_run, btn_b_apk, btn_b_json, btn_b_out):
+                            b.configure(state=tk.NORMAL)
+                        st_var.set(f"失败：{err_s.splitlines()[0]}")
+                        messagebox.showerror("APK 注入失败", err_s, parent=win)
+
+                    _safe_ui(_done_err)
+
+            threading.Thread(target=_worker, daemon=True).start()
+
+        def _close():
+            if dlg_state["busy"]:
+                self.cancel_event.set()
+            win.destroy()
+
+        win.protocol("WM_DELETE_WINDOW", _close)
+
+        btns = ttk.Frame(frm)
+        btns.pack(fill=tk.X)
+        btn_run = ttk.Button(btns, text="开始注入并签名", style="Primary.TButton", command=_start_patch)
+        btn_run.pack(side=tk.LEFT)
+        ttk.Button(btns, text="关闭", command=_close).pack(side=tk.RIGHT)
+        self._fit_dialog_window(win, min_w=680, min_h=380)
 
     def _export_patch_pkg(self):
         try:

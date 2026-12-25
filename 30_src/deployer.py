@@ -89,6 +89,7 @@ PORTABLE_DIRS = (
     "50_output",
     "60_logs",
     os.path.join("20_env", "llama"),
+    os.path.join("20_env", "tools"),
     os.path.join("20_env", "unity_runtime"),
     os.path.join("20_env", "fonts"),
 )
@@ -97,6 +98,7 @@ PORTABLE_DIRS = (
 WHITELIST_CLEAN_ENV_DIRS = (
     "10_model",
     os.path.join("20_env", "llama"),
+    os.path.join("20_env", "tools"),
     os.path.join("20_env", "unity_runtime"),
     os.path.join("20_env", "tmp"),
     os.path.join("20_env", "app_cache"),
@@ -595,6 +597,27 @@ def _download_verified_from_mirrors(
     expected = EXPECTED_SHA256.get(filename)
     if not expected:
         raise RuntimeError(f"拒绝下载未登记官方 SHA-256 哈希的文件: {filename}")
+
+    # 优先通过 33Turbo v1.5.2 静默多连接加速（多镜像测速回退 + 进度条联动 + SHA-256 双重校验）
+    try:
+        from .turbo_dl import download_with_33turbo
+
+        ok_33 = download_with_33turbo(
+            [url for _name, url in candidates],
+            dest,
+            expected_sha256=expected,
+            threads=32,
+            log_cb=log_cb,
+            progress_cb=progress_cb,
+            cancel_event=cancel_event,
+        )
+        if ok_33:
+            return
+    except Exception as e:
+        if cancel_event and cancel_event.is_set():
+            raise
+        if log_cb:
+            log_cb(f"  [33Turbo] 回退至内置多线程下载器 ({e})")
 
     ranked = rank_mirrors(candidates, log_cb=log_cb, cancel_event=cancel_event)
     last_err: Exception | None = None

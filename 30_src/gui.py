@@ -1424,6 +1424,8 @@ class TranslatorApp:
                         install_unity_runtime=self.unity_auto_rt_var.get(),
                         log_cb=self._log,
                         unity_demosaic_mode=dm_mode,
+                        progress_cb=lambda frac, txt: self._set_progress(frac * 100.0, txt),
+                        cancel_event=self.cancel_event,
                     )
                     self._log(f"[一条龙完成:{eng}] {pmsg}")
                     self._set_progress(100.0, f"一条龙汉化完成！已翻译 {changed:,} 条并打好补丁，可直接启动游戏！")
@@ -1477,8 +1479,9 @@ class TranslatorApp:
 
         install_unity_rt = self.unity_auto_rt_var.get()
         dm_mode = DEMOSAIC_KEY_BY_LABEL.get(self.unity_demosaic_var.get(), "none")
-        self._set_busy(True, "patch")
-        self._set_progress(0.0, "正在安装中文补丁（如为 Unity 首次安装会自动校验并拉取 BepInEx + XUnity）...")
+        self.cancel_event.clear()
+        self._set_busy(True, "deploy")
+        self._set_progress(0.0, "正在安装中文补丁（如为 Unity 首次安装会自动通过 33Turbo 静默拉取并校验 BepInEx + XUnity）...")
 
         def _worker():
             try:
@@ -1489,6 +1492,8 @@ class TranslatorApp:
                     install_unity_runtime=install_unity_rt,
                     log_cb=self._log,
                     unity_demosaic_mode=dm_mode,
+                    progress_cb=lambda frac, txt: self._set_progress(frac * 100.0, txt),
+                    cancel_event=self.cancel_event,
                 )
                 self._log(f"[安装补丁:{eng}] {msg}")
                 self._set_progress(100.0, f"补丁安装成功 ({eng})")
@@ -1497,7 +1502,8 @@ class TranslatorApp:
             except Exception as e:
                 self._log(f"[安装补丁失败] {e}")
                 self._set_progress(0.0, f"补丁安装失败: {e}")
-                self.root.after(0, lambda err=str(e): messagebox.showerror("补丁安装失败", err))
+                if not self.cancel_event.is_set():
+                    self.root.after(0, lambda err=str(e): messagebox.showerror("补丁安装失败", err))
             finally:
                 self._set_busy(False)
 
@@ -1514,8 +1520,9 @@ class TranslatorApp:
 
         dm_mode = DEMOSAIC_KEY_BY_LABEL.get(self.unity_demosaic_var.get(), "none")
         ensure_bep = self.unity_auto_rt_var.get()
-        self._set_busy(True, "patch")
-        self._set_progress(0.0, "正在应用 Unity 去码插件配置（按需从上游下载并校验 SHA-256）...")
+        self.cancel_event.clear()
+        self._set_busy(True, "deploy")
+        self._set_progress(0.0, "正在应用 Unity 去码插件配置（按需通过 33Turbo 静默下载并校验 SHA-256）...")
 
         def _worker():
             try:
@@ -1524,6 +1531,8 @@ class TranslatorApp:
                     mode=dm_mode,
                     ensure_bepinex=ensure_bep,
                     log_cb=self._log,
+                    progress_cb=lambda frac, txt: self._set_progress(frac * 100.0, txt),
+                    cancel_event=self.cancel_event,
                 )
                 self._log(f"[Unity去码] {msg}")
                 self._set_progress(100.0, "Unity 去码配置已更新")
@@ -1532,7 +1541,8 @@ class TranslatorApp:
             except Exception as e:
                 self._log(f"[Unity去码失败] {e}")
                 self._set_progress(0.0, f"去码配置失败: {e}")
-                self.root.after(0, lambda err=str(e): messagebox.showerror("Unity 去码配置失败", err))
+                if not self.cancel_event.is_set():
+                    self.root.after(0, lambda err=str(e): messagebox.showerror("Unity 去码配置失败", err))
             finally:
                 self._set_busy(False)
 

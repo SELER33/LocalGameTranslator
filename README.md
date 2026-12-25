@@ -90,7 +90,7 @@
 
 ## 安全与开源透明
 
-- **下载文件强校验**：展开部署时内置官方 `llama.cpp` 与 `HY-MT1.5` 的 SHA-256 校验白名单，任何文件校验不通过立即删除拒绝运行，解压全程防路径穿越。
+- **下载文件强校验与 33Turbo 无感加速**：所有下载阶段（模型与 `llama.cpp` 展开、Unity 运行库及可选插件拉取）均优先通过按需引导的 **`33Turbo v1.5.2`** 纯 CLI 静默加速引擎执行多连接多镜像下载并实时联动界面进度条（严禁弹黑窗、不写注册表、不驻留后台服务；不可用时自动无缝回退内置多线程下载器）。所有下载组件均强制通过内置官方 SHA-256 校验白名单，任何校验失败立即删除拒绝运行，解压全程防路径穿越。
 - **本机操作安全**：所有读写均限制在目标目录范围内；卸载补丁与卸载工作区均严格按白名单执行，完整支持中文/日文等非英文路径。
 - **云端公开可重现构建**：每次发布均由 GitHub Actions 从公开源码直接编译生成 `GameTranslator.exe` 并附带 `SHA256SUMS.txt` 与构建流水线溯源链接（无 UPX 加壳，显著减少杀毒软件误报）。
 
@@ -114,7 +114,7 @@ python -m unittest discover -s tests -v
 
 :: 从源码重现单文件 EXE（Nuitka 原生编译，无 UPX）
 pip install nuitka zstandard ordered-set
-python build_exe.py --version 1.6.0.0
+python build_exe.py --version 1.7.0.0
 ```
 
 ## 许可协议

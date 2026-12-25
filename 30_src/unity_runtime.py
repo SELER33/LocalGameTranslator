@@ -16,6 +16,7 @@ import os
 import re
 import shutil
 import struct
+import threading
 import zipfile
 from dataclasses import dataclass, field
 from typing import Callable, Dict, Iterable, List, Optional, Tuple
@@ -300,8 +301,10 @@ def ensure_runtime_zip(
     package_key: str,
     cache_dir: Optional[str] = None,
     log_cb: Optional[Callable[[str], None]] = None,
+    progress_cb: Optional[Callable[[float, str], None]] = None,
+    cancel_event: Optional[threading.Event] = None,
 ) -> str:
-    """确保指定官方运行包已通过 SHA-256 校验并缓存到本地目录，返回 zip 绝对路径。"""
+    """确保指定官方运行包已通过 SHA-256 校验并缓存到本地目录，优先走 33Turbo v1.5.2 静默加速并联动进度条。"""
     if package_key not in UNITY_RUNTIME_CATALOG:
         raise ValueError(f"未知的 Unity 运行包标识: {package_key}")
 
@@ -319,26 +322,60 @@ def ensure_runtime_zip(
         if _sha256_file(dest) == expected_sha:
             if log_cb:
                 log_cb(f"[Unity运行库] 复用本地已校验缓存: {label}")
+            if progress_cb:
+                progress_cb(1.0, f"复用本地缓存: {label}")
             return dest
         try:
             os.remove(dest)
         except OSError:
             pass
 
+    # 优先走 33Turbo v1.5.2 静默多连接加速（多镜像 + 进度条联动 + SHA-256 双重校验）
+    try:
+        from .turbo_dl import download_with_33turbo
+
+        if download_with_33turbo(
+            urls,
+            dest,
+            expected_sha256=expected_sha,
+            threads=16,
+            log_cb=log_cb,
+            progress_cb=progress_cb,
+            cancel_event=cancel_event,
+        ):
+            return dest
+    except Exception as e:
+        if cancel_event and cancel_event.is_set():
+            raise
+        if log_cb:
+            log_cb(f"[Unity运行库] 33Turbo 回退内置通道 ({e})")
+
     part = dest + ".part"
     last_err = ""
-    headers = {"User-Agent": "LocalGameTranslator/1.5"}
+    headers = {"User-Agent": "LocalGameTranslator/1.7"}
     for url in urls:
+        if cancel_event and cancel_event.is_set():
+            raise RuntimeError("用户取消下载")
         if log_cb:
             log_cb(f"[Unity运行库] 正在下载 {label}: {url}")
         try:
             with httpx.Client(follow_redirects=True, timeout=httpx.Timeout(30.0, read=120.0)) as client:
                 with client.stream("GET", url, headers=headers) as resp:
                     resp.raise_for_status()
+                    total = int(resp.headers.get("content-length") or 0)
+                    done = 0
                     with open(part, "wb") as wf:
                         for chunk in resp.iter_bytes(chunk_size=256 * 1024):
+                            if cancel_event and cancel_event.is_set():
+                                raise RuntimeError("用户取消下载")
                             if chunk:
                                 wf.write(chunk)
+                                done += len(chunk)
+                                if progress_cb and total > 0:
+                                    progress_cb(
+                                        min(0.98, done / total),
+                                        f"下载 {filename} {done/1048576:.1f}/{total/1048576:.1f} MB",
+                                    )
             actual_sha = _sha256_file(part)
             if actual_sha != expected_sha:
                 try:
@@ -350,6 +387,8 @@ def ensure_runtime_zip(
                     log_cb(f"[安全拦截] {filename} {last_err}，已删除并尝试下一源")
                 continue
             os.replace(part, dest)
+            if progress_cb:
+                progress_cb(1.0, f"{label} 下载校验通过")
             if log_cb:
                 log_cb(f"[Unity运行库] 下载并 SHA-256 校验通过: {label}")
             return dest
@@ -360,6 +399,8 @@ def ensure_runtime_zip(
                     os.remove(part)
                 except OSError:
                     pass
+            if cancel_event and cancel_event.is_set():
+                raise
             if log_cb:
                 log_cb(f"[Unity运行库] 源下载失败 ({e})，切换下一源...")
 
@@ -597,6 +638,8 @@ def install_unity_runtime_and_config(
     cache_dir: Optional[str] = None,
     fonts_dir: Optional[str] = None,
     log_cb: Optional[Callable[[str], None]] = None,
+    progress_cb: Optional[Callable[[float, str], None]] = None,
+    cancel_event: Optional[threading.Event] = None,
 ) -> UnityInstallReport:
     """自动识别并向 Unity 游戏无损部署 BepInEx + XUnity.AutoTranslator + 纯离线黑体配置。"""
     profile = inspect_unity_game(game_dir)
@@ -619,7 +662,9 @@ def install_unity_runtime_and_config(
         xun_key = f"xunity_{profile.backend}"
 
         if not profile.has_bepinex:
-            bep_zip = ensure_runtime_zip(bep_key, cache_dir=cache_dir, log_cb=log_cb)
+            bep_zip = ensure_runtime_zip(
+                bep_key, cache_dir=cache_dir, log_cb=log_cb, progress_cb=progress_cb, cancel_event=cancel_event
+            )
             new_bep = safe_extract_zip_tracked(bep_zip, profile.game_root, overwrite_existing=False)
             report.created_files.extend(new_bep)
             report.installed_bepinex = True
@@ -629,7 +674,9 @@ def install_unity_runtime_and_config(
             report.notes.append("检测到原有 BepInEx，已完整保留未覆盖")
 
         if not profile.has_xunity:
-            xun_zip = ensure_runtime_zip(xun_key, cache_dir=cache_dir, log_cb=log_cb)
+            xun_zip = ensure_runtime_zip(
+                xun_key, cache_dir=cache_dir, log_cb=log_cb, progress_cb=progress_cb, cancel_event=cancel_event
+            )
             new_xun = safe_extract_zip_tracked(xun_zip, profile.game_root, overwrite_existing=False)
             report.created_files.extend(new_xun)
             report.installed_xunity = True
@@ -727,6 +774,8 @@ def apply_unity_demosaic_plugin(
     ensure_bepinex: bool = True,
     cache_dir: Optional[str] = None,
     log_cb: Optional[Callable[[str], None]] = None,
+    progress_cb: Optional[Callable[[float, str], None]] = None,
+    cancel_event: Optional[threading.Event] = None,
 ) -> Tuple[List[str], List[str], List[str], List[str]]:
     """按所选模式在 Unity 游戏中安装、切换或移除 UniversalUnityDemosaics 插件。
 
@@ -766,7 +815,9 @@ def apply_unity_demosaic_plugin(
     # 需要安装去码插件时，若游戏尚无 BepInEx 框架则先自动无损补齐
     if ensure_bepinex and profile.is_full_game_dir and not profile.has_bepinex:
         bep_key = f"bepinex_{profile.backend}_{profile.arch}"
-        bep_zip = ensure_runtime_zip(bep_key, cache_dir=cache_dir, log_cb=log_cb)
+        bep_zip = ensure_runtime_zip(
+            bep_key, cache_dir=cache_dir, log_cb=log_cb, progress_cb=progress_cb, cancel_event=cancel_event
+        )
         new_bep = safe_extract_zip_tracked(bep_zip, game_root, overwrite_existing=False)
         created_rel.extend(new_bep)
         notes.append(f"已自动补齐 BepInEx ({profile.backend.upper()}/{profile.arch})")
@@ -781,7 +832,9 @@ def apply_unity_demosaic_plugin(
         pkg_key = "demosaic_mono"
         want_dlls = DEMOSAIC_MODE_BY_KEY[mode][1]
 
-    dm_zip = ensure_runtime_zip(pkg_key, cache_dir=cache_dir, log_cb=log_cb)
+    dm_zip = ensure_runtime_zip(
+        pkg_key, cache_dir=cache_dir, log_cb=log_cb, progress_cb=progress_cb, cancel_event=cancel_event
+    )
     want_set = set(want_dlls)
     with zipfile.ZipFile(dm_zip, "r") as zf:
         for info in zf.infolist():

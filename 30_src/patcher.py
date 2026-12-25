@@ -1709,6 +1709,8 @@ def install_patch_to_game(
     unity_cache_dir: Optional[str] = None,
     unity_fonts_dir: Optional[str] = None,
     unity_demosaic_mode: str = "none",
+    progress_cb: Optional[Callable[[float, str], None]] = None,
+    cancel_event: Optional[Any] = None,
 ) -> Tuple[str, str]:
     """直接将翻译 JSON 无损安装进指定游戏目录，并生成一键卸载脚本。"""
     with open(json_path, "r", encoding="utf-8") as f:
@@ -1787,6 +1789,8 @@ def install_patch_to_game(
                 cache_dir=unity_cache_dir,
                 fonts_dir=unity_fonts_dir,
                 log_cb=log_cb,
+                progress_cb=progress_cb,
+                cancel_event=cancel_event,
             )
             created_files.extend(rt_report.created_files)
             backups_u.extend(rt_report.backups)
@@ -1805,6 +1809,8 @@ def install_patch_to_game(
                     ensure_bepinex=want_runtime,
                     cache_dir=unity_cache_dir,
                     log_cb=log_cb,
+                    progress_cb=progress_cb,
+                    cancel_event=cancel_event,
                 )
                 created_files.extend(dm_created)
                 removed_demosaic_rels.extend(dm_removed)
@@ -1999,6 +2005,8 @@ def apply_unity_demosaic_to_game(
     ensure_bepinex: bool = True,
     log_cb: Optional[Callable[[str], None]] = None,
     unity_cache_dir: Optional[str] = None,
+    progress_cb: Optional[Callable[[float, str], None]] = None,
+    cancel_event: Optional[Any] = None,
 ) -> str:
     """单独对 Unity 游戏安装、热切换或移除可选去码插件，并同步维护 zh_patch_manifest.json 以支持无损卸载。"""
     eng, _ = detect_game_engine(game_dir)
@@ -2014,6 +2022,8 @@ def apply_unity_demosaic_to_game(
         ensure_bepinex=ensure_bepinex,
         cache_dir=unity_cache_dir,
         log_cb=log_cb,
+        progress_cb=progress_cb,
+        cancel_event=cancel_event,
     )
 
     manifest_path = os.path.join(game_root, "zh_patch_manifest.json")

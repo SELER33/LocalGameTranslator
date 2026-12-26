@@ -242,11 +242,17 @@ class TestUnityRuntimeAndHeitiFonts(unittest.TestCase):
             "<color=yellow>Recommended for beginners</color>": "<color=yellow>推荐新手使用</color>",
             "Title Line\nSecond Line": "标题行\n第二行",
             "Highest score: ": "最高得分：",
+            "Energy: 3/5\n+30%": "能量值：3/5\n+30%的能量值",
+            "4": "4.",
+            "Selected: <color=yellow>": "已选择：<color=yellow>",
         })
         self.assertIn("Recommended for beginners=推荐新手使用", txt)
         self.assertIn("Title Line=标题行", txt)
         self.assertIn("Second Line=第二行", txt)
+        self.assertNotIn("\n+30%=", txt)
+        self.assertNotIn("\n4=4.", txt)
         self.assertIn(r'r:"^Highest score:\s*([^\n]+)$"=最高得分：$1', txt)
+        self.assertIn(r'r:"^Selected:\s*([^\n]+)$"=已选择：$1', txt)
         self.assertIn(r'sr:"^([^\n]+)\n\n([\s\S]+)$"=$1\n\n$2', txt)
         self.assertIn(r'sr:"^([^\n]+)\n([\s\S]+)$"=$1\n$2', txt)
 

@@ -79,7 +79,7 @@ PY_FRAG_RE = re.compile(
     r"|\.<locals>\."
     r"|^[A-Za-z_][A-Za-z0-9_]*\.[A-Za-z_][A-Za-z0-9_.]*$"
     r"|^[A-Za-z_][A-Za-z0-9_]*=$"
-    r"|^(?:_[A-Za-z][A-Za-z0-9_]*|[A-Z][A-Za-z0-9_]+|defaultdict|OrderedDict|namedtuple)\s*\("
+    r"|^(?:_[A-Za-z][A-Za-z0-9_]*|[A-Z][a-z0-9]+(?:[A-Z][A-Za-z0-9]*)+|[A-Z][A-Za-z0-9]*_[A-Za-z0-9_]+|defaultdict|OrderedDict|namedtuple)\("
     r"|\n\s{4,}`[a-z_][a-z0-9_]*`\n\s{8,}"
 )
 # RPG Maker 资产标签 / 动画帧名（Name_0001 / 'pictures' / CharA - 3-1-Normal1）

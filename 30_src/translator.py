@@ -41,6 +41,8 @@ from .quality import (
 from .server import LlamaServer, query_gpu_vram_mb
 
 BATCH_LINE_RE = re.compile(r"^\[(\d+)\]\s*(.*)$")
+# 复合 PascalCase 枚举名（如 UniqueStarter / ElementalLock / SmallParty），送翻前拆词助译、落盘保留原键
+_PASCAL_ENUM_RE = re.compile(r"^[A-Z][a-z]{1,14}(?:[A-Z][a-z]{1,14}){1,2}$")
 
 
 def _safe_print(msg: str):
@@ -325,6 +327,18 @@ async def translate_one(
             v_ok, _ = validate_translation(src, joined, primary_lang)
             if v_ok:
                 return joined, True, reason, toks
+
+    # 复合 PascalCase 枚举名（如 UniqueStarter / ElementalLock）送翻前拆词为 "Unique Starter" 助译，保留原键供 XUnity 精确匹配
+    if primary_lang == "en" and _PASCAL_ENUM_RE.match(src):
+        spaced = re.sub(r"(?<=[a-z])(?=[A-Z])", " ", src)
+        if spaced != src:
+            zh, ok, reason, toks = await translate_one(
+                client, api_url, spaced, primary_lang, glossary, cfg,
+                context_lines=context_lines, speaker=speaker,
+                is_external=is_external, api_key=api_key, model_name=model_name,
+            )
+            if ok and zh.strip() and zh.strip() != spaced:
+                return zh, True, reason, toks
 
     total_toks = 0
     prompt = glossary.build_prompt(

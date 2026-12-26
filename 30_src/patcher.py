@@ -1713,6 +1713,8 @@ _XUNITY_RICH_TAG_RE = re.compile(
     r"</?(?:color|b|i|u|s|size|material|quad|sprite|link|align|indent|margin|mspace|nobr|noparse|page|pos|rotate|space|style|sub|sup|voffset|width|alpha|cspace|font|line-height|line-indent|lowercase|uppercase|smallcaps|br)(?:=[^>\n]{0,40})?>",
     re.I,
 )
+# 至少含 2 个连续英文字母或任一中日韩/俄文字符（严禁纯数字/符号如 "+30%" / "4" / "(" 写入全局替换表）
+_XUNITY_HAS_WORD_RE = re.compile(r"[\u3040-\u30ff\u4e00-\u9fff\uac00-\ud7af\u0400-\u04ff]|[A-Za-z]{2,}")
 
 
 def format_xunity_dict(changed_map: Dict[str, str]) -> str:
@@ -1729,6 +1731,9 @@ def format_xunity_dict(changed_map: Dict[str, str]) -> str:
     def _emit_pair(ek: str, ev: str):
         if ek in emitted_keys or not ek.strip() or not ev.strip() or ek == ev:
             return
+        plain_ek = _XUNITY_RICH_TAG_RE.sub("", ek).strip()
+        if not _XUNITY_HAS_WORD_RE.search(plain_ek):
+            return
         emitted_keys.add(ek)
         lines.append(f"{escape_xunity_str(ek)}={escape_xunity_str(ev)}")
 
@@ -1744,39 +1749,53 @@ def format_xunity_dict(changed_map: Dict[str, str]) -> str:
             if vi.strip() and vi.strip() != ki.strip():
                 extra_fallbacks.append((ki.strip(), vi.strip()))
 
-        # b) 多行块等行拆行兜底（配合末尾 sr: 分割器自动命中运行时拼接文本）
+        # b) 多行块等行拆行兜底（配合末尾 sr: 分割器自动命中运行时拼接文本；严禁纯数字/膨胀错行污染全局短键）
         if "\n" in k and "\n" in v:
             k_lines = k.replace("\r\n", "\n").split("\n")
             v_lines = v.replace("\r\n", "\n").split("\n")
             if len(k_lines) == len(v_lines) >= 2:
                 for kl, vl in zip(k_lines, v_lines):
                     kls, vls = kl.strip(), vl.strip()
-                    if kls and vls and kls != vls:
+                    if (
+                        kls
+                        and vls
+                        and kls != vls
+                        and _XUNITY_HAS_WORD_RE.search(_XUNITY_RICH_TAG_RE.sub("", kls))
+                        and len(vls) <= max(len(kls) * 3 + 12, 24)
+                    ):
                         extra_fallbacks.append((kls, vls))
 
-        # c) 短冒号标签动态正则兜底（如 "Highest score: " -> r:"^Highest score:\s*([^\n]+)$"=最高得分：$1）
-        if len(regex_rules) < 150 and "\n" not in k:
+        # c) 短冒号标签动态正则兜底（同时兼容 "Highest score: " 与末尾带富文本的 "Selected: <color=yellow>"）
+        if len(regex_rules) < 600 and "\n" not in k:
             k_s = k.strip()
             v_s = v.strip()
+            plain_k = _XUNITY_RICH_TAG_RE.sub("", k_s).strip()
+            plain_v = _XUNITY_RICH_TAG_RE.sub("", v_s).strip()
+            exact_colon = k_s.endswith(":") and not k_s.endswith("::") and (v_s.endswith(":") or v_s.endswith("："))
+            rich_colon = (
+                not exact_colon
+                and plain_k.endswith(":")
+                and not plain_k.endswith("::")
+                and (plain_v.endswith(":") or plain_v.endswith("："))
+            )
+            r_key = k_s if exact_colon else plain_k
+            r_val = v_s if exact_colon else plain_v
             if (
-                3 <= len(k_s) <= 44
-                and k_s.endswith(":")
-                and not k_s.endswith("::")
-                and not k_s.lower().startswith(("r:", "sr:"))
-                and (v_s.endswith(":") or v_s.endswith("："))
-                and k_s not in seen_regex_keys
+                (exact_colon or rich_colon)
+                and 3 <= len(r_key) <= 44
+                and not r_key.lower().startswith(("r:", "sr:"))
+                and r_key not in seen_regex_keys
             ):
-                plain_k = _XUNITY_RICH_TAG_RE.sub("", k_s).strip()
                 k_words = re.findall(r"[A-Za-z]{2,}", plain_k)
                 if 1 <= len(k_words) <= 5:
-                    pat = rf"^{re.escape(k_s).replace(chr(92) + ' ', ' ')}\s*([^\n]+)$"
+                    pat = rf"^{re.escape(r_key).replace(chr(92) + ' ', ' ')}\s*([^\n]+)$"
                     try:
                         re.compile(pat)
                     except re.error:
                         continue
-                    seen_regex_keys.add(k_s)
+                    seen_regex_keys.add(r_key)
                     pat_esc = pat.replace("=", "\\=").replace('"', '\\"').replace("\r", "\\r").replace("\n", "\\n")
-                    val_esc = escape_xunity_str(v_s)
+                    val_esc = escape_xunity_str(r_val)
                     regex_rules.append(f'r:"{pat_esc}"={val_esc}$1')
 
     for fk, fv in extra_fallbacks:

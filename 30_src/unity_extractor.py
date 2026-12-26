@@ -88,6 +88,40 @@ _UNITY_RICH_TAG_RE = re.compile(
     re.I,
 )
 
+# 双词首字母大写斜杠 UI 按钮（如 Confirm/Start、Combat/Arena、Yes/No），避免被误判为文件路径
+_SLASH_UI_LABEL_RE = re.compile(r"^[A-Z][a-z]{1,18}/[A-Z][a-z]{1,18}$")
+
+# .NET 枚举提取黑名单（引擎/第三方命名空间与明显技术枚举类型）
+_SKIP_ENUM_NS_PREFIXES = (
+    "UnityEngine", "UnityEditor", "TMPro", "System", "Microsoft", "Mono",
+    "Newtonsoft", "LitJson", "FMOD", "Spine", "Live2D", "DG.", "DOTween",
+    "ES3", "InControl", "Rewired", "Steamworks", "LeanTween", "Cysharp",
+    "UniTask", "Sirenix", "Odin",
+)
+_SKIP_ENUM_TYPE_RE = re.compile(
+    r"(?:^_|^<|Flags?$|Mask$|KeyCode|Input|Cursor|Mouse|Touch|Audio|Sound|"
+    r"Shader|Material|Render|Camera|Light|Mesh|Anim|Tween|Ease|Align|Anchor|"
+    r"Pivot|Layout|Canvas|LogLevel|Debug|ErrorCode|Format$|Encoding|Compression|"
+    r"Protocol|Packet|Blend|Stencil|Depth|Cull|WrapMode|FilterMode|TextureFormat|"
+    r"PixelFormat|Shadow|MipMap|BuildTarget|Platform|Runtime)",
+    re.I,
+)
+_ENUM_MEMBER_CLEAN_RE = re.compile(
+    r"^(?:[A-Z][a-z]{2,20}|[A-Z][a-z]{1,14}(?:[A-Z][a-z]{1,14}){1,2})$"
+)
+_ENUM_SENTINEL_SKIP = frozenset({
+    "none", "null", "empty", "default", "custom", "auto", "other", "unknown", "invalid",
+    "count", "total", "max", "min", "length", "size", "all", "any", "start", "end",
+    "last", "first", "left", "right", "up", "down", "top", "bottom", "center", "middle",
+    "north", "south", "east", "west", "true", "false", "yes", "no", "on", "off",
+    "open", "close", "init", "idle", "running", "paused", "stopped", "finished",
+    "error", "success", "failed", "normal", "debug", "info", "warning", "fatal",
+    "black", "white", "red", "green", "blue", "yellow", "orange", "purple", "pink",
+    "gray", "grey", "brown", "cyan", "magenta", "horizontal", "vertical", "linear",
+    "point", "loop", "once", "pingpong", "clamp", "repeat", "static", "dynamic",
+    "local", "global", "world", "screen", "overlay", "value",
+})
+
 _SKIP_SINGLE_CODE_LABELS = frozenset({
     "error:", "debug:", "warning:", "info:", "trace:", "fatal:", "assert:", "exception:", "null:", "none:",
 })
@@ -160,8 +194,9 @@ def is_unity_translatable_text(text: str, strict_code_strings: bool = False) -> 
         # 含中日韩/俄文字符：排除明显单字垃圾
         return len(plain_s) >= 2
 
-    # 纯拉丁字母文本
-    if _CODE_IDENT_RE.match(plain_s):
+    # 纯拉丁字母文本（豁免 Confirm/Start、Combat/Arena 等双词斜杠 UI 按钮）
+    is_slash_ui = bool(_SLASH_UI_LABEL_RE.match(plain_s))
+    if not is_slash_ui and _CODE_IDENT_RE.match(plain_s):
         return False
     words = _LATIN_WORD_RE.findall(plain_s)
     if not words:
@@ -189,13 +224,16 @@ def is_unity_translatable_text(text: str, strict_code_strings: bool = False) -> 
             return False
         return True
 
-    # MonoBehaviour / TextAsset 文本：允许单词 UI 标签（如 "Continue", "Settings"）或多词句
+    # MonoBehaviour / TextAsset 文本：允许单词 UI 标签（如 "Continue"）、双词斜杠按钮（"Confirm/Start"）、冒号数值或括号倍率标签（"Base: 100%" / "Death (x1.3)" / "IronMan (x1.3)"）
     if len(words) == 1:
-        # 单词要求只含字母/撇号/连字符/基础标点，且像正常英文词（首字母大写或带标点）
-        if not re.match(r"^[A-Z][a-z]{2,18}[.!?…:]*$", s):
+        if not re.match(
+            r"^[A-Z][A-Za-z]{2,20}(?:[.!?…:]*|:\s*[+\-]?\d[\d.,%a-zA-Z]{0,6}|\s*\([+\-x×*]?\d[\d.,%a-zA-Z]{0,8}\))$",
+            plain_s,
+        ):
             return False
+        base_word = plain_s.split("(", 1)[0].strip().rstrip(".!?…:").split(":", 1)[0].lower()
         # 排除极常见的 Unity 内部单词属性名 / Button AnimationTriggers / Font weights
-        if s.lower() in {
+        if base_word in {
             "default", "none", "null", "true", "false", "auto", "custom", "linear", "gamma",
             "clamp", "repeat", "mirror", "point", "bilinear", "trilinear", "opaque", "transparent",
             "fade", "cutout", "multiply", "additive", "alpha", "normal", "specular", "metallic",
@@ -912,6 +950,181 @@ def extract_dotnet_us_strings(dll_path: str, add_fn: Callable[[str], None]) -> i
     return count
 
 
+def _parse_dotnet_pe_streams(data: bytes) -> Tuple[int, Dict[str, Tuple[int, int]]] | None:
+    """解析 .NET PE 的 BSJB 元数据偏移与各流偏移字典。"""
+    if len(data) < 256 or data[:2] != b"MZ":
+        return None
+    pe_off = struct.unpack_from("<I", data, 0x3C)[0]
+    if pe_off + 24 > len(data) or data[pe_off : pe_off + 4] != b"PE\x00\x00":
+        return None
+    n_sec = struct.unpack_from("<H", data, pe_off + 6)[0]
+    opt_sz = struct.unpack_from("<H", data, pe_off + 20)[0]
+    opt_off = pe_off + 24
+    magic = struct.unpack_from("<H", data, opt_off)[0]
+    dd_off = opt_off + (112 if magic == 0x20B else 96)
+    if dd_off + 15 * 8 > len(data):
+        return None
+    cli_rva, cli_sz = struct.unpack_from("<II", data, dd_off + 14 * 8)
+    if cli_rva == 0 or cli_sz == 0:
+        return None
+    sec_off = opt_off + opt_sz
+    sections: List[Tuple[int, int, int, int]] = []
+    for i in range(n_sec):
+        so = sec_off + i * 40
+        if so + 40 > len(data):
+            break
+        v_sz, v_addr, r_sz, r_ptr = struct.unpack_from("<IIII", data, so + 8)
+        sections.append((v_addr, v_sz, r_ptr, r_sz))
+    cli_off = _rva_to_offset(cli_rva, sections)
+    if cli_off is None or cli_off + 16 > len(data):
+        return None
+    meta_rva, _meta_sz = struct.unpack_from("<II", data, cli_off + 8)
+    meta_off = _rva_to_offset(meta_rva, sections)
+    if meta_off is None or meta_off + 16 > len(data) or data[meta_off : meta_off + 4] != b"BSJB":
+        return None
+    ver_len = struct.unpack_from("<I", data, meta_off + 12)[0]
+    pos = _align4(meta_off + 16 + ver_len) + 2
+    if pos + 2 > len(data):
+        return None
+    n_streams = struct.unpack_from("<H", data, pos)[0]
+    pos += 2
+    streams: Dict[str, Tuple[int, int]] = {}
+    for _ in range(n_streams):
+        if pos + 8 > len(data):
+            break
+        s_off, s_sz = struct.unpack_from("<II", data, pos)
+        pos += 8
+        name, pos = _read_cstr_buf(data, pos)
+        pos = _align4(pos)
+        streams[name] = (meta_off + s_off, s_sz)
+    return meta_off, streams
+
+
+def extract_dotnet_enum_names(dll_path: str, add_fn: Callable[[str], None]) -> int:
+    """只读解析 .NET 程序集 #~ / #Strings 元数据，精准提取游戏自定义 System.Enum 成员名（用于 Enum.ToString() 动态按钮）。"""
+    with open(dll_path, "rb") as f:
+        data = f.read()
+    parsed = _parse_dotnet_pe_streams(data)
+    if not parsed:
+        return 0
+    _meta_off, streams = parsed
+    tbl_stream = streams.get("#~") or streams.get("#-")
+    str_stream = streams.get("#Strings")
+    if not tbl_stream or not str_stream:
+        return 0
+
+    t_off, t_sz = tbl_stream
+    s_off, s_sz = str_stream
+    if t_off + 24 > len(data) or s_off + s_sz > len(data):
+        return 0
+
+    heap_sizes = data[t_off + 6]
+    str_idx_sz = 4 if (heap_sizes & 0x01) else 2
+    guid_idx_sz = 4 if (heap_sizes & 0x02) else 2
+    blob_idx_sz = 4 if (heap_sizes & 0x04) else 2
+    valid_mask = struct.unpack_from("<Q", data, t_off + 8)[0]
+
+    p = t_off + 24
+    row_counts: Dict[int, int] = {}
+    for tid in range(64):
+        if (valid_mask >> tid) & 1:
+            if p + 4 > t_off + t_sz:
+                return 0
+            row_counts[tid] = struct.unpack_from("<I", data, p)[0]
+            p += 4
+
+    n_typeref = row_counts.get(1, 0)
+    n_typedef = row_counts.get(2, 0)
+    n_fields = row_counts.get(4, 0)
+    if not n_typeref or not n_typedef or not n_fields:
+        return 0
+
+    def _get_str(idx: int) -> str:
+        if idx <= 0 or idx >= s_sz:
+            return ""
+        end = data.find(b"\x00", s_off + idx, s_off + s_sz)
+        if end < 0:
+            end = s_off + s_sz
+        return data[s_off + idx : end].decode("utf-8", errors="ignore")
+
+    def _read_idx(pos: int, sz: int) -> int:
+        return struct.unpack_from("<I" if sz == 4 else "<H", data, pos)[0]
+
+    def _coded_sz(tag_bits: int, tids: Tuple[int, ...]) -> int:
+        m = max((row_counts.get(t, 0) for t in tids), default=0)
+        return 2 if m < (1 << (16 - tag_bits)) else 4
+
+    def _tid_sz(tid: int) -> int:
+        return 2 if row_counts.get(tid, 0) < 65536 else 4
+
+    res_sz = _coded_sz(2, (0, 0x1A, 0x23, 1))
+    ext_sz = _coded_sz(2, (2, 1, 0x1B))
+    fld_idx_sz = _tid_sz(4)
+    mtd_idx_sz = _tid_sz(6)
+
+    rs0 = 2 + str_idx_sz + guid_idx_sz * 3
+    rs1 = res_sz + str_idx_sz * 2
+    rs2 = 4 + str_idx_sz * 2 + ext_sz + fld_idx_sz + mtd_idx_sz
+    rs3 = fld_idx_sz
+    rs4 = 2 + str_idx_sz + blob_idx_sz
+
+    off0 = p
+    off1 = off0 + row_counts.get(0, 0) * rs0
+    off2 = off1 + n_typeref * rs1
+    off3 = off2 + n_typedef * rs2
+    off4 = off3 + row_counts.get(3, 0) * rs3
+    if off4 + n_fields * rs4 > t_off + t_sz:
+        return 0
+
+    enum_typeref = 0
+    for i in range(n_typeref):
+        q = off1 + i * rs1 + res_sz
+        nm = _get_str(_read_idx(q, str_idx_sz))
+        ns = _get_str(_read_idx(q + str_idx_sz, str_idx_sz))
+        if ns == "System" and nm == "Enum":
+            enum_typeref = i + 1
+            break
+    if not enum_typeref:
+        return 0
+
+    tdefs: List[Tuple[str, str, int, int]] = []
+    for i in range(n_typedef):
+        q = off2 + i * rs2 + 4
+        nm = _get_str(_read_idx(q, str_idx_sz))
+        q += str_idx_sz
+        ns = _get_str(_read_idx(q, str_idx_sz))
+        q += str_idx_sz
+        ext = _read_idx(q, ext_sz)
+        q += ext_sz
+        flist = _read_idx(q, fld_idx_sz)
+        tdefs.append((nm, ns, ext, flist))
+
+    count = 0
+    for i, (nm, ns, ext, flist) in enumerate(tdefs):
+        if (ext & 3) != 1 or (ext >> 2) != enum_typeref:
+            continue
+        if ns and any(ns == pfx or ns.startswith(pfx + ".") for pfx in _SKIP_ENUM_NS_PREFIXES):
+            continue
+        if _SKIP_ENUM_TYPE_RE.search(nm):
+            continue
+        f_end = tdefs[i + 1][3] if i + 1 < len(tdefs) else (n_fields + 1)
+        if flist < 1 or f_end < flist or f_end > n_fields + 1:
+            continue
+        for fi in range(flist, f_end):
+            fq = off4 + (fi - 1) * rs4
+            fflags = struct.unpack_from("<H", data, fq)[0]
+            if (fflags & 0x50) != 0x50:
+                continue
+            fnm = _get_str(_read_idx(fq + 2, str_idx_sz))
+            if not fnm or fnm.lower() in _ENUM_SENTINEL_SKIP:
+                continue
+            if not _ENUM_MEMBER_CLEAN_RE.match(fnm):
+                continue
+            add_fn(fnm)
+            count += 1
+    return count
+
+
 # ============================================================================
 # 5. IL2CPP global-metadata.dat (v24 ~ v31+) stringLiteral 读取
 # ============================================================================
@@ -1086,14 +1299,17 @@ def extract_unity_native(
                 except Exception as e:
                     warnings.append(f"解析 {fn} 失败: {e}")
 
-        # 4) Mono Assembly-CSharp.dll (#US 堆 —— 仅含游戏自身 C# 逻辑，高信噪比)
-        dll_path = os.path.join(dd, "Managed", "Assembly-CSharp.dll")
-        if os.path.isfile(dll_path):
+        # 4) Mono Assembly-CSharp.dll (#US 字符串堆 + 自定义 System.Enum 成员名)
+        for dll_name in ("Assembly-CSharp.dll", "Assembly-CSharp-firstpass.dll"):
+            dll_path = os.path.join(dd, "Managed", dll_name)
+            if not os.path.isfile(dll_path):
+                continue
             scanned += 1
             try:
                 extract_dotnet_us_strings(dll_path, tracked_add)
+                extract_dotnet_enum_names(dll_path, tracked_add)
             except Exception as e:
-                warnings.append(f"读取 Assembly-CSharp.dll 失败: {e}")
+                warnings.append(f"读取 {dll_name} 失败: {e}")
 
         # 5) IL2CPP global-metadata.dat (stringLiteral)
         # 注意：IL2CPP 会将 .NET BCL 与 UnityEngine 全部合并进 global-metadata.dat，

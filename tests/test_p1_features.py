@@ -63,6 +63,8 @@ class _MockOpenAIHandler(http.server.BaseHTTPRequestHandler):
             out = "打开古老的大门。"
         elif "古い塔の記録" in prompt:
             out = "古老高塔的记录"
+        elif "Unique Starter" in prompt:
+            out = "独特开局"
         else:
             out = "测试译文输出。"
         resp = json.dumps({
@@ -235,6 +237,7 @@ class TestP1Features(unittest.TestCase):
             todo = [
                 (translator.text_hash("Open the ancient door."), "Open the ancient door."),
                 (translator.text_hash("{size=-8}Open the ancient door.{/size}"), "{size=-8}Open the ancient door.{/size}"),
+                (translator.text_hash("UniqueStarter"), "UniqueStarter"),
             ]
             res_map, fails, _st = asyncio.run(
                 translator.run_batch_async(
@@ -245,6 +248,7 @@ class TestP1Features(unittest.TestCase):
             self.assertEqual(fails, [])
             self.assertEqual(res_map[todo[0][0]], "打开古老的大门。")
             self.assertEqual(res_map[todo[1][0]], "{size=-8}打开古老的大门。{/size}")
+            self.assertEqual(res_map[todo[2][0]], "独特开局")
         finally:
             httpd.shutdown()
             httpd.server_close()

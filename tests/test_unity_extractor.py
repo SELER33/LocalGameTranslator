@@ -420,6 +420,98 @@ class TestUnityNativeExtractor(unittest.TestCase):
         self.assertIn("Starts with an ancient map.", found)
         self.assertIn("<color=yellow>Recommended for beginners</color>", found)
 
+    def test_slash_ui_buttons_base_label_and_dotnet_enum_extraction(self):
+        # 1. 双词斜杠 UI 按钮 & 带冒号数值的富文本短标签放行，普通路径仍拦截
+        self.assertTrue(unity_extractor.is_unity_translatable_text("Confirm/Start", strict_code_strings=False))
+        self.assertTrue(unity_extractor.is_unity_translatable_text("Combat/Arena", strict_code_strings=False))
+        self.assertTrue(unity_extractor.is_unity_translatable_text("Base: <color=yellow>100%</color>", strict_code_strings=False))
+        self.assertTrue(unity_extractor.is_unity_translatable_text("Death (<color=yellow>x1.3</color>)", strict_code_strings=False))
+        self.assertTrue(unity_extractor.is_unity_translatable_text("IronMan (<color=yellow>x1.3</color>)", strict_code_strings=False))
+        self.assertFalse(unity_extractor.is_unity_translatable_text("Assets/UI/Panel.png", strict_code_strings=False))
+        self.assertFalse(unity_extractor.is_unity_translatable_text("ui/button", strict_code_strings=False))
+
+        # 2. 构造最小合法 PE32 + #~ (TypeRef/TypeDef/Field) + #Strings 堆，验证 Enum 成员精确提取
+        strings = bytearray(b"\x00")
+        str_idx = {}
+
+        def _add_str(s: str) -> int:
+            if s not in str_idx:
+                str_idx[s] = len(strings)
+                strings.extend(s.encode("utf-8") + b"\x00")
+            return str_idx[s]
+
+        # Pre-populate names
+        for nm in (
+            "System", "Enum", "Profession", "RenderMode", "GameMod",
+            "value__", "None", "Merchant", "Architect", "UniqueStarter", "ElementalLock", "Additive",
+        ):
+            _add_str(nm)
+
+        # #~ table stream header (24 bytes): valid_mask bits 1(TypeRef), 2(TypeDef), 4(Field)
+        valid_mask = (1 << 1) | (1 << 2) | (1 << 4)
+        tbl = bytearray(24)
+        struct.pack_into("<Q", tbl, 8, valid_mask)
+        # Row counts: TypeRef=1, TypeDef=2, Field=7
+        tbl.extend(struct.pack("<III", 1, 2, 7))
+        # TypeRef[0]: ResolutionScope(2)=0, Name="Enum", Namespace="System"
+        tbl.extend(struct.pack("<HHH", 0, _add_str("Enum"), _add_str("System")))
+        # System.Enum TypeRef coded index = (1 << 2) | 1 = 5
+        enum_ext = (1 << 2) | 1
+        # TypeDef[0]: Profession (fields 1..5 -> value__, None, Merchant, Architect, UniqueStarter, ElementalLock -> 6 fields)
+        tbl.extend(struct.pack("<IHHHHH", 0, _add_str("Profession"), 0, enum_ext, 1, 1))
+        # TypeDef[1]: RenderMode (skipped technical enum; field 7 -> Additive)
+        tbl.extend(struct.pack("<IHHHHH", 0, _add_str("RenderMode"), 0, enum_ext, 7, 1))
+        # Fields (flags=0x0050 Static|Literal for real members, 0x0006 for value__)
+        for fflags, fnm in (
+            (0x0006, "value__"),
+            (0x0050, "None"),
+            (0x0050, "Merchant"),
+            (0x0050, "Architect"),
+            (0x0050, "UniqueStarter"),
+            (0x0050, "ElementalLock"),
+            (0x0050, "Additive"),
+        ):
+            tbl.extend(struct.pack("<HHH", fflags, _add_str(fnm), 0))
+
+        # Assemble BSJB with #~ and #Strings streams
+        ver_str = b"v4.0.30319\x00\x00"
+        bsjb = bytearray(b"BSJB")
+        bsjb.extend(struct.pack("<HHI", 1, 1, 0) + struct.pack("<I", len(ver_str)) + ver_str + struct.pack("<HH", 0, 2))
+        hdr_tbl_pos = len(bsjb)
+        bsjb.extend(struct.pack("<II", 0, len(tbl)) + b"#~\x00\x00")
+        hdr_str_pos = len(bsjb)
+        bsjb.extend(struct.pack("<II", 0, len(strings)) + b"#Strings\x00\x00\x00\x00")
+        struct.pack_into("<I", bsjb, hdr_tbl_pos, len(bsjb))
+        bsjb.extend(tbl)
+        struct.pack_into("<I", bsjb, hdr_str_pos, len(bsjb))
+        bsjb.extend(strings)
+
+        cli_hdr = bytearray(72)
+        struct.pack_into("<IHHII", cli_hdr, 0, 72, 2, 5, 0x2000, len(bsjb))
+        pe = bytearray(0xA00 + len(bsjb))
+        pe[0:2] = b"MZ"
+        struct.pack_into("<I", pe, 0x3C, 0x80)
+        pe[0x80:0x84] = b"PE\x00\x00"
+        struct.pack_into("<H", pe, 0x86, 1)
+        struct.pack_into("<H", pe, 0x94, 224)
+        struct.pack_into("<H", pe, 0x98, 0x10B)
+        struct.pack_into("<II", pe, 0x98 + 96 + 14 * 8, 0x1800, 72)
+        pe[0x98 + 224 : 0x98 + 232] = b".text\x00\x00\x00"
+        struct.pack_into("<IIII", pe, 0x98 + 232, 0x2000, 0x1800, 0x2000, 0x200)
+        pe[0x200 : 0x200 + len(cli_hdr)] = cli_hdr
+        pe[0xA00 : 0xA00 + len(bsjb)] = bsjb
+
+        dll_path = os.path.join(self.tmp, "Enums.dll")
+        with open(dll_path, "wb") as f:
+            f.write(pe)
+
+        found = []
+        cnt = unity_extractor.extract_dotnet_enum_names(dll_path, found.append)
+        self.assertEqual(cnt, 4)
+        self.assertEqual(set(found), {"Merchant", "Architect", "UniqueStarter", "ElementalLock"})
+        self.assertNotIn("None", found)
+        self.assertNotIn("Additive", found)
+
     def test_monobehaviour_string_array_multiline_block_extraction(self):
         # 构造 MonoBehaviour：包含 1 个合法的多行日记 string[]（含空行 ""）+ 1 个混杂 UUID 的非文本数组
         diary_lines = [

@@ -1,0 +1,302 @@
+# -*- coding: utf-8 -*-
+"""第一梯队 Windows HTML5 游戏转 APK（实验性）单元测试。"""
+from __future__ import annotations
+
+import importlib
+import json
+import os
+import py_compile
+import shutil
+import struct
+import sys
+import tempfile
+import unittest
+import xml.etree.ElementTree as ET
+import zipfile
+
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+if ROOT not in sys.path:
+    sys.path.insert(0, ROOT)
+
+apk_patcher = importlib.import_module("30_src.apk_patcher")
+win_to_apk = importlib.import_module("30_src.win_to_apk")
+
+
+def _build_synthetic_axml(strings: list[str], utf8: bool = True, tail: bytes = b"\x02\x01\x10\x00\x24\x00\x00\x00") -> bytes:
+    flags = 0x0100 if utf8 else 0
+    offsets: list[int] = []
+    str_buf = bytearray()
+    for s in strings:
+        offsets.append(len(str_buf))
+        if utf8:
+            raw = s.encode("utf-8")
+            u16_len = len(s.encode("utf-16-le")) // 2
+            str_buf.extend(win_to_apk._encode_utf8_len(u16_len))
+            str_buf.extend(win_to_apk._encode_utf8_len(len(raw)))
+            str_buf.extend(raw)
+            str_buf.append(0)
+        else:
+            raw = s.encode("utf-16-le")
+            str_buf.extend(win_to_apk._encode_utf16_len(len(raw) // 2))
+            str_buf.extend(raw)
+            str_buf.extend(b"\x00\x00")
+    pad = (-len(str_buf)) % 4
+    if pad:
+        str_buf.extend(b"\x00" * pad)
+
+    str_start = 28 + len(offsets) * 4
+    pool_sz = str_start + len(str_buf)
+    total_sz = 8 + pool_sz + len(tail)
+    out = bytearray()
+    out.extend(struct.pack("<HHI", 0x0003, 8, total_sz))
+    out.extend(struct.pack("<HHIIIIII", 0x0001, 28, pool_sz, len(strings), 0, flags, str_start, 0))
+    for off in offsets:
+        out.extend(struct.pack("<I", off))
+    out.extend(str_buf)
+    out.extend(tail)
+    return bytes(out)
+
+
+def _make_fake_shell_apk(path: str, utf8: bool = True) -> None:
+    axml = _build_synthetic_axml(
+        [
+            "manifest",
+            "package",
+            win_to_apk.TEMPLATE_PACKAGE_NAME,
+            win_to_apk.TEMPLATE_APP_LABEL,
+            "com.lgt.shell.template.MainActivity",
+        ],
+        utf8=utf8,
+    )
+    with zipfile.ZipFile(path, "w") as zf:
+        zf.writestr("AndroidManifest.xml", axml)
+        zf.writestr("classes.dex", b"dex\n035\x00" + b"\x00" * 64)
+        zf.writestr("resources.arsc", b"\x02\x00\x0c\x00\x0c\x00\x00\x00\x00\x00\x00\x00")
+        zf.writestr("res/mipmap-xxxhdpi/ic_launcher.png", b"\x89PNG\r\n\x1a\nOLD")
+
+
+class TestWinToApk(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp(prefix="ut_w2a_")
+
+    def tearDown(self):
+        shutil.rmtree(self.tmp, ignore_errors=True)
+
+    def test_axml_patch_utf8_and_utf16_round_trip(self):
+        tail = b"\x02\x01\x10\x00" + b"\xAA\xBB\xCC\xDD" * 5
+        for utf8 in (True, False):
+            orig = _build_synthetic_axml(
+                [
+                    "android",
+                    win_to_apk.TEMPLATE_PACKAGE_NAME,
+                    win_to_apk.TEMPLATE_APP_LABEL,
+                    "com.lgt.shell.template.MainActivity",
+                    "hello",
+                ],
+                utf8=utf8,
+                tail=tail,
+            )
+            patched = win_to_apk.patch_axml_strings(
+                orig,
+                {
+                    win_to_apk.TEMPLATE_PACKAGE_NAME: "com.lgt.g_deadbeef12",
+                    win_to_apk.TEMPLATE_APP_LABEL: "测试冒险物语",
+                },
+            )
+            # 顶层与字符串池长度必须一致且按 4 字节对齐
+            xml_type, xml_hdr, xml_total = struct.unpack_from("<HHI", patched, 0)
+            self.assertEqual((xml_type, xml_hdr, xml_total), (0x0003, 8, len(patched)))
+            p_type, p_hdr, p_sz = struct.unpack_from("<HHI", patched, 8)
+            self.assertEqual((p_type, p_hdr), (0x0001, 28))
+            self.assertEqual(p_sz % 4, 0)
+            self.assertTrue(patched.endswith(tail))
+
+            strs = win_to_apk.read_axml_strings(patched)
+            self.assertIn("com.lgt.g_deadbeef12", strs)
+            self.assertIn("测试冒险物语", strs)
+            # 必须保留完整类路径，避免改包名后找不到 Activity
+            self.assertIn("com.lgt.shell.template.MainActivity", strs)
+            self.assertNotIn(win_to_apk.TEMPLATE_PACKAGE_NAME, strs)
+
+    def test_inspect_tier1_and_rejections(self):
+        # 1) RPG Maker MV
+        mv_dir = os.path.join(self.tmp, "DemoMV")
+        os.makedirs(os.path.join(mv_dir, "www", "js"))
+        os.makedirs(os.path.join(mv_dir, "www", "data"))
+        os.makedirs(os.path.join(mv_dir, "www", "audio"))
+        with open(os.path.join(mv_dir, "package.json"), "w", encoding="utf-8") as f:
+            json.dump({"main": "www/index.html", "name": "DemoMV"}, f)
+        with open(os.path.join(mv_dir, "www", "index.html"), "w", encoding="utf-8") as f:
+            f.write("<html><head></head><body></body></html>")
+        with open(os.path.join(mv_dir, "www", "js", "rpg_core.js"), "w", encoding="utf-8") as f:
+            f.write("// mv")
+        with open(os.path.join(mv_dir, "www", "data", "System.json"), "w", encoding="utf-8") as f:
+            json.dump({"gameTitle": "Star Harbor"}, f)
+        with open(os.path.join(mv_dir, "www", "audio", "bgm.ogg"), "wb") as f:
+            f.write(b"OggS" + b"\x00" * 16)
+        r_mv = win_to_apk.inspect_win_game_for_apk(mv_dir)
+        self.assertTrue(r_mv.supported)
+        self.assertEqual(r_mv.sub_engine, "rpgm_mv")
+        self.assertEqual(r_mv.default_app_name, "Star Harbor")
+        self.assertEqual(r_mv.ogg_count, 1)
+
+        # 2) RPG Maker MZ
+        mz_dir = os.path.join(self.tmp, "DemoMZ")
+        os.makedirs(os.path.join(mz_dir, "js"))
+        with open(os.path.join(mz_dir, "package.json"), "w", encoding="utf-8") as f:
+            json.dump({"main": "index.html"}, f)
+        with open(os.path.join(mz_dir, "index.html"), "w", encoding="utf-8") as f:
+            f.write("<html><head></head><body></body></html>")
+        with open(os.path.join(mz_dir, "js", "rmmz_core.js"), "w", encoding="utf-8") as f:
+            f.write("// mz")
+        r_mz = win_to_apk.inspect_win_game_for_apk(mz_dir)
+        self.assertTrue(r_mz.supported)
+        self.assertEqual(r_mz.sub_engine, "rpgm_mz")
+
+        # 3) TyranoBuilder
+        ty_dir = os.path.join(self.tmp, "DemoTyrano")
+        os.makedirs(os.path.join(ty_dir, "tyrano"))
+        with open(os.path.join(ty_dir, "package.json"), "w", encoding="utf-8") as f:
+            json.dump({"main": "index.html"}, f)
+        with open(os.path.join(ty_dir, "index.html"), "w", encoding="utf-8") as f:
+            f.write("<html><head></head><body></body></html>")
+        r_ty = win_to_apk.inspect_win_game_for_apk(ty_dir)
+        self.assertTrue(r_ty.supported)
+        self.assertEqual(r_ty.sub_engine, "tyrano")
+
+        # 4) Standalone Twine HTML
+        tw_dir = os.path.join(self.tmp, "DemoTwine")
+        os.makedirs(tw_dir)
+        with open(os.path.join(tw_dir, "story.html"), "w", encoding="utf-8") as f:
+            f.write("<html><body><tw-storydata name='T'></tw-storydata></body></html>")
+        r_tw = win_to_apk.inspect_win_game_for_apk(tw_dir)
+        self.assertTrue(r_tw.supported)
+        self.assertEqual(r_tw.sub_engine, "twine")
+
+        # 5) Ren'Py -> unsupported, must recommend uploading official Android APK for injection
+        rp_dir = os.path.join(self.tmp, "DemoRenpy")
+        os.makedirs(os.path.join(rp_dir, "game"))
+        os.makedirs(os.path.join(rp_dir, "renpy"))
+        with open(os.path.join(rp_dir, "game", "script.rpy"), "w", encoding="utf-8") as f:
+            f.write("label start:\n    'hi'\n")
+        r_rp = win_to_apk.inspect_win_game_for_apk(rp_dir)
+        self.assertFalse(r_rp.supported)
+        self.assertIn("注入到 APK", r_rp.summary)
+        self.assertIn("官方安卓 APK", r_rp.summary)
+
+        # 6) Unity -> unsupported
+        un_dir = os.path.join(self.tmp, "DemoUnity")
+        os.makedirs(os.path.join(un_dir, "DemoUnity_Data", "Managed"))
+        with open(os.path.join(un_dir, "UnityPlayer.dll"), "wb") as f:
+            f.write(b"MZ")
+        r_un = win_to_apk.inspect_win_game_for_apk(un_dir)
+        self.assertFalse(r_un.supported)
+        self.assertEqual(r_un.engine, "unity")
+
+    def test_end_to_end_build_apk_from_win_mv_game(self):
+        game_dir = os.path.join(self.tmp, "SampleMV")
+        os.makedirs(os.path.join(game_dir, "www", "js"))
+        os.makedirs(os.path.join(game_dir, "www", "img"))
+        os.makedirs(os.path.join(game_dir, "www", "audio"))
+        os.makedirs(os.path.join(game_dir, "www", "save"))
+        os.makedirs(os.path.join(game_dir, "www", "icon"))
+        # 桌面垃圾文件（必须被剔除）
+        with open(os.path.join(game_dir, "nw.exe"), "wb") as f:
+            f.write(b"MZ" * 10)
+        with open(os.path.join(game_dir, "www", "ffmpeg.dll"), "wb") as f:
+            f.write(b"DLL")
+        with open(os.path.join(game_dir, "www", "save", "file1.rpgsave"), "wb") as f:
+            f.write(b"SAVE")
+        with open(os.path.join(game_dir, "package.json"), "w", encoding="utf-8") as f:
+            json.dump({"main": "www/index.html"}, f)
+        with open(os.path.join(game_dir, "www", "index.html"), "w", encoding="utf-8") as f:
+            f.write("<html><head><title>Sample</title></head><body><script src='js/rpg_core.js'></script></body></html>")
+        with open(os.path.join(game_dir, "www", "js", "rpg_core.js"), "w", encoding="utf-8") as f:
+            f.write("// mv")
+        with open(os.path.join(game_dir, "www", "img", "Hero.png"), "wb") as f:
+            f.write(b"\x89PNG\r\n\x1a\nHERO")
+        with open(os.path.join(game_dir, "www", "icon", "icon.png"), "wb") as f:
+            f.write(b"\x89PNG\r\n\x1a\nNEWICON")
+        with open(os.path.join(game_dir, "www", "audio", "bgm.ogg"), "wb") as f:
+            f.write(b"OggS" + b"\x01" * 128)
+
+        zh_json = os.path.join(self.tmp, "sample.zh.json")
+        with open(zh_json, "w", encoding="utf-8") as f:
+            json.dump({"Start Game": "开始游戏", "Hero": "勇者"}, f, ensure_ascii=False)
+
+        shell_apk = os.path.join(self.tmp, "lgt_webview_shell.apk")
+        _make_fake_shell_apk(shell_apk, utf8=True)
+        out_apk = os.path.join(self.tmp, "out_exp.apk")
+        ks_dir = os.path.join(self.tmp, "ks")
+
+        sub_eng, saved_path, summary = win_to_apk.build_apk_from_win_game(
+            game_dir,
+            out_apk_path=out_apk,
+            json_path=zh_json,
+            app_name="星港传说",
+            template_apk_path=shell_apk,
+            keystore_dir=ks_dir,
+        )
+        self.assertEqual(sub_eng, "rpgm_mv")
+        self.assertEqual(os.path.abspath(saved_path), os.path.abspath(out_apk))
+        self.assertIn("星港传说", summary)
+
+        ok_v2, msg_v2 = apk_patcher.verify_apk_v2_signature(out_apk)
+        self.assertTrue(ok_v2, msg_v2)
+
+        with zipfile.ZipFile(out_apk, "r") as zf:
+            names = set(zf.namelist())
+            # 桌面垃圾不进包
+            self.assertNotIn("assets/www/ffmpeg.dll", names)
+            self.assertNotIn("assets/www/save/file1.rpgsave", names)
+            self.assertNotIn("assets/www/nw.exe", names)
+            # 核心资产与大小写索引进包
+            self.assertIn("assets/www/img/Hero.png", names)
+            self.assertIn("assets/www/_lgt_case_map.json", names)
+            cmap = json.loads(zf.read("assets/www/_lgt_case_map.json").decode("utf-8"))
+            self.assertEqual(cmap["entry"], "index.html")
+            self.assertEqual(cmap["map"]["img/hero.png"], "img/Hero.png")
+            # .ogg 必须 ZIP_STORED 便于 Range 流式播放
+            self.assertEqual(zf.getinfo("assets/www/audio/bgm.ogg").compress_type, zipfile.ZIP_STORED)
+            # 兼容垫片与安卓系统默认字体中文补丁已注入
+            html = zf.read("assets/www/index.html").decode("utf-8")
+            self.assertIn("LGT_ANDROID_SHIM_START", html)
+            self.assertIn("zh_patch_data.js", html)
+            self.assertIn("zh_patch_nwjs.js", html)
+            data_js = zf.read("assets/www/zh_patch_data.js").decode("utf-8")
+            self.assertIn("window.__ZH_PATCH_ANDROID_DEFAULT_FONT__=true", data_js)
+            self.assertIn("开始游戏", data_js)
+            # 自定义图标已替换
+            self.assertEqual(zf.read("res/mipmap-xxxhdpi/ic_launcher.png"), b"\x89PNG\r\n\x1a\nNEWICON")
+            # Manifest 已改写包名与应用名且保留 Activity 类路径
+            m_strs = win_to_apk.read_axml_strings(zf.read("AndroidManifest.xml"))
+            self.assertIn("星港传说", m_strs)
+            self.assertIn("com.lgt.shell.template.MainActivity", m_strs)
+            self.assertTrue(any(s.startswith("com.lgt.g_") for s in m_strs))
+
+    def test_android_shell_manifest_and_gui_experimental_notice(self):
+        manifest_path = os.path.join(ROOT, "android_shell", "AndroidManifest.xml")
+        tree = ET.parse(manifest_path)
+        root = tree.getroot()
+        self.assertEqual(root.attrib.get("package"), win_to_apk.TEMPLATE_PACKAGE_NAME)
+        ns = "{http://schemas.android.com/apk/res/android}"
+        act = root.find("./application/activity")
+        self.assertIsNotNone(act)
+        self.assertEqual(act.attrib.get(f"{ns}name"), "com.lgt.shell.template.MainActivity")
+
+        # 校验壳编译脚本语法
+        build_py = os.path.join(ROOT, "android_shell", "build_shell.py")
+        py_compile.compile(build_py, doraise=True)
+
+        # 校验 GUI 按钮及实验性弹窗提醒文案
+        with open(os.path.join(ROOT, "30_src", "gui.py"), "r", encoding="utf-8") as gf:
+            gui_src = gf.read()
+        self.assertIn("Win 版转 APK (实验性)...", gui_src)
+        self.assertIn("WIN_TO_APK_EXPERIMENTAL_NOTICE", gui_src)
+        self.assertIn("实验性功能", win_to_apk.WIN_TO_APK_EXPERIMENTAL_NOTICE)
+        self.assertIn("Ren'Py", win_to_apk.WIN_TO_APK_EXPERIMENTAL_NOTICE)
+        self.assertIn("注入到 APK", win_to_apk.WIN_TO_APK_EXPERIMENTAL_NOTICE)
+
+
+if __name__ == "__main__":
+    unittest.main()

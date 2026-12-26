@@ -29,6 +29,7 @@ from .extractor import extract_from_game_dir
 from .glossary import Glossary, LANG_DISPLAY_ZH, TARGET_DISPLAY_ZH, extract_speaker_hint
 from .memory import TranslationMemory, load_translation_memory, parse_memory_paths
 from .apk_patcher import patch_apk_with_json
+from .win_to_apk import build_apk_from_win_game
 from .patcher import build_patches_for_output, install_patch_to_game, pick_latest_translated_json
 from .quality import (
     PLACEHOLDER_RE,
@@ -884,8 +885,24 @@ def main():
     ap.add_argument("--api-model", default=None, help="外部 OpenAI 兼容模型名")
     ap.add_argument("--api-key", default=None, help="外部 OpenAI 兼容 API Key（也可使用 OPENAI_API_KEY 环境变量）")
     ap.add_argument("--patch-apk", default=None, help="将已翻译 .zh.json 注入并双签名到 Ren'Py / RPGM WebView APK（安卓系统默认字体）")
+    ap.add_argument("--win-to-apk", default=None, help="【实验性】将第一梯队 Windows HTML5 游戏打包为独立 APK（可选配合 --input 注入译文）")
+    ap.add_argument("--apk-name", default=None, help="Win 版转 APK 时的应用显示名（默认自动读取）")
+    ap.add_argument("--apk-template", default=None, help="可选：指定本地 lgt_webview_shell.apk 壳模板路径")
     ap.add_argument("--apk-output", default=None, help="输出已签名 APK 路径（默认 <原名>_zh_signed.apk）")
     args = ap.parse_args()
+
+    if args.win_to_apk:
+        zh_json = os.path.abspath(args.input) if args.input else None
+        _sub, out_apk, summary = build_apk_from_win_game(
+            args.win_to_apk,
+            out_apk_path=args.apk_output,
+            json_path=zh_json,
+            app_name=args.apk_name,
+            template_apk_path=args.apk_template,
+            log_cb=lambda m: _safe_print(m),
+        )
+        _safe_print(summary)
+        return
 
     if args.patch_apk:
         zh_json = os.path.abspath(args.input) if args.input else pick_latest_translated_json()

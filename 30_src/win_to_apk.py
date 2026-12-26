@@ -1,0 +1,853 @@
+# -*- coding: utf-8 -*-
+"""第一梯队 Windows HTML5 游戏一键转独立 Android APK 模块（实验性，纯 Python 零 Java/SDK 依赖）。
+
+当前支持（第一梯队）：
+- 独立 Twine HTML（SugarCube 等单文件 HTML5）
+- RPG Maker MV / MZ（NW.js）
+- TyranoBuilder
+- 通用 NW.js / HTML5 游戏
+
+核心能力：
+- 纯 Python 二进制 AXML（AndroidManifest.xml）字符串池无损重写：按游戏生成唯一包名与桌面显示名；
+- 自动生成大小写不敏感索引（_lgt_case_map.json），彻底解决 Windows → Android 资源 404 黑屏；
+- 自动注入 NW.js / WebView 兼容垫片（屏蔽桌面 fs/nw.gui 报错，自动走 WebView 本地存档模式）；
+- 可选同步注入已翻译 .zh.json（安卓端使用系统默认字体，不捆绑字库）；
+- 复用 apk_patcher.py 纯 Python 4K zipalign + RSA-2048 v1/v2 双签名与验签。
+"""
+from __future__ import annotations
+
+import base64
+import hashlib
+import json
+import os
+import re
+import struct
+import tempfile
+import zipfile
+from dataclasses import dataclass, field
+from typing import Any, Callable, Dict, List, Optional, Set, Tuple
+
+import httpx
+
+from .apk_patcher import (
+    _build_v1_signatures,
+    _write_aligned_zip_entry,
+    load_or_create_apk_signer,
+    sign_apk_v2,
+    verify_apk_v2_signature,
+)
+from .config import ROOT
+from .patcher import (
+    NWJS_PATCH_JS,
+    PATCH_TAG_END,
+    PATCH_TAG_START,
+    filter_changed_translations,
+    resolve_game_engine,
+)
+
+TEMPLATE_PACKAGE_NAME = "com.lgt.shell.template"
+TEMPLATE_APP_LABEL = "LGT WebView Game"
+SHELL_APK_FILENAME = "lgt_webview_shell.apk"
+SHELL_CACHE_DIR = os.path.join(ROOT, "20_env", "android_shell")
+
+SHELL_APK_URLS = (
+    f"https://github.com/SELER33/LocalGameTranslator/releases/latest/download/{SHELL_APK_FILENAME}",
+    f"https://gh-proxy.org/https://github.com/SELER33/LocalGameTranslator/releases/latest/download/{SHELL_APK_FILENAME}",
+    f"https://ghfast.top/https://github.com/SELER33/LocalGameTranslator/releases/latest/download/{SHELL_APK_FILENAME}",
+)
+
+SHIM_TAG_START = "<!-- LGT_ANDROID_SHIM_START -->"
+SHIM_TAG_END = "<!-- LGT_ANDROID_SHIM_END -->"
+
+ANDROID_WEBVIEW_SHIM_JS = r"""
+(function () {
+  "use strict";
+  window.__ZH_PATCH_ANDROID_DEFAULT_FONT__ = true;
+  // 防止 PC 端 RPG Maker / HTML5 插件直接调用 require('fs'|'path'|'nw.gui') 时抛错中断启动；
+  // 同时故意不伪造 process.versions.nw，使 RPG Maker MV/MZ 自动进入 Web/移动端存档模式（localStorage/IndexedDB）。
+  if (typeof window.require === "undefined") {
+    var noop = function () {};
+    var fsStub = {
+      existsSync: function () { return false; },
+      mkdirSync: noop,
+      writeFileSync: noop,
+      readFileSync: function () { return ""; },
+      unlinkSync: noop,
+      readdirSync: function () { return []; },
+      statSync: function () { return { isFile: function () { return false; }, isDirectory: function () { return false; } }; }
+    };
+    var pathStub = {
+      join: function () { return Array.prototype.slice.call(arguments).join("/").replace(/\/+/g, "/"); },
+      resolve: function () { return Array.prototype.slice.call(arguments).join("/").replace(/\/+/g, "/"); },
+      dirname: function (p) { var s = String(p || ""); var i = s.lastIndexOf("/"); return i >= 0 ? s.slice(0, i) : "."; },
+      basename: function (p) { var s = String(p || ""); var i = s.lastIndexOf("/"); return i >= 0 ? s.slice(i + 1) : s; }
+    };
+    var nwWinStub = {
+      showDevTools: noop,
+      close: noop,
+      focus: noop,
+      enterFullscreen: noop,
+      leaveFullscreen: noop,
+      resizeTo: noop,
+      moveTo: noop,
+      on: noop
+    };
+    var nwStub = {
+      Window: { get: function () { return nwWinStub; } },
+      App: { quit: noop, closeAllWindows: noop, argv: [], dataPath: "" }
+    };
+    window.require = function (mod) {
+      if (mod === "fs") return fsStub;
+      if (mod === "path") return pathStub;
+      if (mod === "nw.gui") return nwStub;
+      if (mod === "os") return { platform: function () { return "android"; }, homedir: function () { return "/"; } };
+      return {};
+    };
+  }
+})();
+""".strip()
+
+WIN_TO_APK_EXPERIMENTAL_NOTICE = (
+    "【实验性功能提示 — Win 版转 APK】\n\n"
+    "本功能目前为【实验性功能】，仅支持第一梯队 HTML5 系 Windows 游戏：\n"
+    "  • 独立 Twine HTML\n"
+    "  • RPG Maker MV / MZ（NW.js）\n"
+    "  • TyranoBuilder\n"
+    "  • 通用 NW.js / HTML5 游戏\n\n"
+    "暂不支持：Unity（Win 版）、Wolf RPG、Kirikiri、RPGM XP/VX/VX Ace。\n"
+    "★ 强烈建议：Ren'Py 游戏请直接获取官方安卓 APK 上传到电脑，使用主界面「注入到 APK...」注入译文，兼容性与触控体验最好。\n\n"
+    "可能出现的问题（简略）：\n"
+    "  • 依赖 Windows/Node 原生插件的游戏可能报错或黑屏；\n"
+    "  • 体积超过 2 GB 的游戏易出现打包或手机安装失败；\n"
+    "  • 纯鼠标悬停 / 复杂键盘操作在手机上可能受限（内置折叠虚拟键）；\n"
+    "  • 少数老旧手机 WebView 对 .ogg 音频解码兼容不佳。\n\n"
+    "是否继续打开「Win 版转 APK」转换窗口？"
+)
+
+_SKIP_DIR_NAMES = frozenset({
+    "locales",
+    "swiftshader",
+    "pnacl",
+    "save",
+    "saves",
+    "__pycache__",
+    ".git",
+    "crashpad",
+})
+
+_SKIP_FILE_EXTS = frozenset({
+    ".exe",
+    ".dll",
+    ".so",
+    ".dylib",
+    ".pak",
+    ".pdb",
+    ".bat",
+    ".cmd",
+    ".zh_bak",
+    ".dmp",
+})
+
+_SKIP_FILE_NAMES = frozenset({
+    "icudtl.dat",
+    "v8_context_snapshot.bin",
+    "natives_blob.bin",
+    "snapshot_blob.bin",
+    "debug.log",
+    "credits.html",
+    "thumbs.db",
+    ".ds_store",
+    "uninstall_zh_patch.bat",
+    "zh_patch_manifest.json",
+    "zh_patch_data.js",
+    "zh_patch_nwjs.js",
+    "zh_patch.json",
+    "_lgt_case_map.json",
+    "nwjs.json",
+    "d3dcompiler_47.dll",
+})
+
+_STORED_MEDIA_EXTS = frozenset({
+    ".ogg",
+    ".m4a",
+    ".mp3",
+    ".wav",
+    ".mp4",
+    ".webm",
+    ".rpgmvo",
+    ".rpgmvm",
+    ".ogg_",
+    ".m4a_",
+})
+
+
+@dataclass
+class WinToApkInspectResult:
+    supported: bool
+    engine: str
+    sub_engine: str
+    game_root: str = ""
+    web_root: str = ""
+    html_entry_rel: str = ""
+    default_app_name: str = ""
+    default_icon_path: str = ""
+    total_asset_bytes: int = 0
+    file_count: int = 0
+    ogg_count: int = 0
+    summary: str = ""
+    warnings: List[str] = field(default_factory=list)
+
+
+# ============================================================================
+# 1. 纯 Python 二进制 AndroidManifest.xml (AXML) 字符串池读写与改包名
+# ============================================================================
+_RES_XML_TYPE = 0x0003
+_RES_STRING_POOL_TYPE = 0x0001
+_UTF8_FLAG = 0x0100
+
+
+def _decode_utf8_len(buf: bytes, pos: int) -> Tuple[int, int]:
+    b = buf[pos]
+    if b & 0x80:
+        return ((b & 0x7F) << 8) | buf[pos + 1], pos + 2
+    return b, pos + 1
+
+
+def _encode_utf8_len(n: int) -> bytes:
+    if n < 0x80:
+        return bytes((n,))
+    return bytes((0x80 | ((n >> 8) & 0x7F), n & 0xFF))
+
+
+def _decode_utf16_len(buf: bytes, pos: int) -> Tuple[int, int]:
+    u = struct.unpack_from("<H", buf, pos)[0]
+    if u & 0x8000:
+        u2 = struct.unpack_from("<H", buf, pos + 2)[0]
+        return ((u & 0x7FFF) << 16) | u2, pos + 4
+    return u, pos + 2
+
+
+def _encode_utf16_len(n: int) -> bytes:
+    if n < 0x8000:
+        return struct.pack("<H", n)
+    return struct.pack("<HH", 0x8000 | ((n >> 16) & 0x7FFF), n & 0xFFFF)
+
+
+def _parse_axml_string_pool(axml_bytes: bytes) -> Dict[str, Any]:
+    if len(axml_bytes) < 36:
+        raise ValueError("AXML 数据过短，无法解析文件头。")
+    xml_type, xml_hdr_sz, _xml_total = struct.unpack_from("<HHI", axml_bytes, 0)
+    if xml_type != _RES_XML_TYPE or xml_hdr_sz < 8:
+        raise ValueError(f"非法 AXML 文件头类型: 0x{xml_type:04x}")
+
+    pool_off = xml_hdr_sz
+    p_type, p_hdr_sz, p_chunk_sz, str_cnt, sty_cnt, flags, str_start, sty_start = struct.unpack_from(
+        "<HHIIIIII", axml_bytes, pool_off
+    )
+    if p_type != _RES_STRING_POOL_TYPE or p_hdr_sz < 28 or pool_off + p_chunk_sz > len(axml_bytes):
+        raise ValueError(f"非法 AXML ResStringPool 头: type=0x{p_type:04x}, size={p_chunk_sz}")
+
+    is_utf8 = bool(flags & _UTF8_FLAG)
+    offsets_pos = pool_off + p_hdr_sz
+    offsets = [struct.unpack_from("<I", axml_bytes, offsets_pos + i * 4)[0] for i in range(str_cnt)]
+    sty_offsets_pos = offsets_pos + str_cnt * 4
+    sty_offsets_raw = axml_bytes[sty_offsets_pos : sty_offsets_pos + sty_cnt * 4]
+    strings_base = pool_off + str_start
+
+    strings: List[str] = []
+    for rel_off in offsets:
+        pos = strings_base + rel_off
+        if is_utf8:
+            _char_len, pos = _decode_utf8_len(axml_bytes, pos)
+            byte_len, pos = _decode_utf8_len(axml_bytes, pos)
+            raw = axml_bytes[pos : pos + byte_len]
+            strings.append(raw.decode("utf-8", errors="replace"))
+        else:
+            u16_len, pos = _decode_utf16_len(axml_bytes, pos)
+            raw = axml_bytes[pos : pos + u16_len * 2]
+            strings.append(raw.decode("utf-16-le", errors="replace"))
+
+    style_data = b""
+    if sty_cnt > 0 and sty_start > 0:
+        style_data = axml_bytes[pool_off + sty_start : pool_off + p_chunk_sz]
+
+    return {
+        "xml_hdr_sz": xml_hdr_sz,
+        "p_hdr_sz": p_hdr_sz,
+        "p_chunk_sz": p_chunk_sz,
+        "str_cnt": str_cnt,
+        "sty_cnt": sty_cnt,
+        "flags": flags,
+        "is_utf8": is_utf8,
+        "sty_offsets_raw": sty_offsets_raw,
+        "strings": strings,
+        "style_data": style_data,
+        "tail": axml_bytes[pool_off + p_chunk_sz :],
+    }
+
+
+def read_axml_strings(axml_bytes: bytes) -> List[str]:
+    """只读提取二进制 AndroidManifest.xml 字符串池中的所有字符串。"""
+    return list(_parse_axml_string_pool(axml_bytes)["strings"])
+
+
+def patch_axml_strings(axml_bytes: bytes, replacements: Dict[str, str]) -> bytes:
+    """无损替换二进制 AndroidManifest.xml 字符串池中的精确字符串，自动重算偏移、对齐与总长度。"""
+    if not replacements:
+        return axml_bytes
+    info = _parse_axml_string_pool(axml_bytes)
+    new_strings = [replacements.get(s, s) for s in info["strings"]]
+
+    is_utf8 = info["is_utf8"]
+    new_offsets: List[int] = []
+    str_buf = bytearray()
+    for s in new_strings:
+        new_offsets.append(len(str_buf))
+        if is_utf8:
+            raw = s.encode("utf-8")
+            u16_len = len(s.encode("utf-16-le")) // 2
+            str_buf.extend(_encode_utf8_len(u16_len))
+            str_buf.extend(_encode_utf8_len(len(raw)))
+            str_buf.extend(raw)
+            str_buf.append(0)
+        else:
+            raw = s.encode("utf-16-le")
+            u16_len = len(raw) // 2
+            str_buf.extend(_encode_utf16_len(u16_len))
+            str_buf.extend(raw)
+            str_buf.extend(b"\x00\x00")
+
+    pad = (-len(str_buf)) % 4
+    if pad:
+        str_buf.extend(b"\x00" * pad)
+
+    p_hdr_sz = info["p_hdr_sz"]
+    str_cnt = info["str_cnt"]
+    sty_cnt = info["sty_cnt"]
+    sty_offsets_raw = info["sty_offsets_raw"]
+    style_data = info["style_data"]
+
+    new_str_start = p_hdr_sz + str_cnt * 4 + len(sty_offsets_raw)
+    new_sty_start = (new_str_start + len(str_buf)) if (sty_cnt > 0 and style_data) else 0
+    new_pool_sz = new_str_start + len(str_buf) + len(style_data)
+
+    xml_hdr_sz = info["xml_hdr_sz"]
+    tail = info["tail"]
+    new_xml_total = xml_hdr_sz + new_pool_sz + len(tail)
+
+    out = bytearray()
+    out.extend(struct.pack("<HHI", _RES_XML_TYPE, xml_hdr_sz, new_xml_total))
+    if xml_hdr_sz > 8:
+        out.extend(axml_bytes[8:xml_hdr_sz])
+    out.extend(
+        struct.pack(
+            "<HHIIIIII",
+            _RES_STRING_POOL_TYPE,
+            p_hdr_sz,
+            new_pool_sz,
+            str_cnt,
+            sty_cnt,
+            info["flags"],
+            new_str_start,
+            new_sty_start,
+        )
+    )
+    if p_hdr_sz > 28:
+        out.extend(axml_bytes[xml_hdr_sz + 28 : xml_hdr_sz + p_hdr_sz])
+    for off in new_offsets:
+        out.extend(struct.pack("<I", off))
+    out.extend(sty_offsets_raw)
+    out.extend(str_buf)
+    out.extend(style_data)
+    out.extend(tail)
+    return bytes(out)
+
+
+# ============================================================================
+# 2. 第一梯队 Win 游戏检测与资源统计
+# ============================================================================
+def _should_skip_file(rel_posix: str) -> bool:
+    parts = [p for p in rel_posix.split("/") if p]
+    if not parts:
+        return True
+    for d in parts[:-1]:
+        if d.lower() in _SKIP_DIR_NAMES:
+            return True
+    fn_low = parts[-1].lower()
+    if fn_low in _SKIP_FILE_NAMES:
+        return True
+    _, ext = os.path.splitext(fn_low)
+    if ext in _SKIP_FILE_EXTS:
+        return True
+    return False
+
+
+def _guess_default_app_name(game_root: str, web_root: str) -> str:
+    # 优先读取 RPG Maker System.json 的 gameTitle
+    for rel in ("data/System.json", "www/data/System.json"):
+        p = os.path.join(web_root, rel)
+        if not os.path.isfile(p):
+            p = os.path.join(game_root, rel)
+        if os.path.isfile(p):
+            try:
+                with open(p, "r", encoding="utf-8-sig") as f:
+                    obj = json.load(f)
+                t = str(obj.get("gameTitle") or "").strip()
+                if t:
+                    return t
+            except Exception:
+                pass
+    # 其次读 package.json name
+    pkg = os.path.join(game_root, "package.json")
+    if os.path.isfile(pkg):
+        try:
+            with open(pkg, "r", encoding="utf-8-sig") as f:
+                obj = json.load(f)
+            nm = str(obj.get("name") or "").strip()
+            if nm and nm.lower() not in ("rmmz-game", "game", "nw"):
+                return nm
+        except Exception:
+            pass
+    return os.path.basename(os.path.abspath(game_root)) or "WebGame"
+
+
+def _find_default_icon(game_root: str, web_root: str) -> str:
+    for base in (web_root, game_root):
+        for rel in ("icon/icon.png", "icon.png", "app_icon.png"):
+            cand = os.path.join(base, rel)
+            if os.path.isfile(cand):
+                try:
+                    with open(cand, "rb") as f:
+                        if f.read(8) == b"\x89PNG\r\n\x1a\n":
+                            return cand
+                except OSError:
+                    pass
+    return ""
+
+
+def _make_unique_package_name(app_name: str, game_root: str) -> str:
+    basis = f"{os.path.abspath(game_root)}|{app_name}".encode("utf-8", errors="ignore")
+    digest = hashlib.sha256(basis).hexdigest()[:10]
+    return f"com.lgt.g_{digest}"
+
+
+def inspect_win_game_for_apk(game_dir: str) -> WinToApkInspectResult:
+    """检查目标 Windows 游戏目录是否属于第一梯队可转 APK 引擎并统计资源风险。"""
+    try:
+        engine, entry_path, resolved_root = resolve_game_engine(game_dir)
+    except Exception as exc:
+        return WinToApkInspectResult(
+            supported=False,
+            engine="unknown",
+            sub_engine="unknown",
+            summary=str(exc),
+        )
+
+    if engine == "renpy":
+        return WinToApkInspectResult(
+            supported=False,
+            engine="renpy",
+            sub_engine="renpy",
+            game_root=resolved_root,
+            summary=(
+                "检测到 Ren'Py 游戏。暂不支持将 Win 版 Ren'Py 直接转 APK；"
+                "强烈建议直接获取该游戏的官方安卓 APK 上传到电脑，使用主界面「注入到 APK...」注入译文，兼容性与触控体验最佳。"
+            ),
+        )
+
+    if engine not in ("nwjs", "twine"):
+        hints = {
+            "unity": "Windows 版 Unity（x64 PE / DXBC）无法在无原工程条件下转为 Android ARM64 APK。",
+            "wolf": "Wolf RPG Editor 为闭源 Windows 原生程序，无官方或可用开源安卓壳。",
+            "kirikiri": "Kirikiri PC 版依赖大量 Windows 原生 .dll 插件，建议直接使用 Kirikiroid2 模拟器运行。",
+            "rpgm_ruby": "RPGM XP/VX/VX Ace 依赖 Ruby RGSS，建议直接使用 JoiPlay 运行，暂不支持转 APK。",
+        }
+        return WinToApkInspectResult(
+            supported=False,
+            engine=engine,
+            sub_engine=engine,
+            game_root=resolved_root,
+            summary=f"暂不支持将 {engine} 游戏 Win 版转为 APK。{hints.get(engine, '')}",
+        )
+
+    web_root = os.path.dirname(os.path.abspath(entry_path))
+    html_entry_rel = os.path.relpath(os.path.abspath(entry_path), web_root).replace("\\", "/")
+
+    sub_engine = "html5"
+    if engine == "twine":
+        sub_engine = "twine"
+    elif os.path.isfile(os.path.join(web_root, "js", "rmmz_core.js")):
+        sub_engine = "rpgm_mz"
+    elif os.path.isfile(os.path.join(web_root, "js", "rpg_core.js")):
+        sub_engine = "rpgm_mv"
+    elif os.path.isdir(os.path.join(web_root, "tyrano")):
+        sub_engine = "tyrano"
+
+    total_bytes = 0
+    file_count = 0
+    ogg_count = 0
+    for cur_dir, dir_names, file_names in os.walk(web_root):
+        dir_names[:] = [d for d in sorted(dir_names) if d.lower() not in _SKIP_DIR_NAMES]
+        for fn in sorted(file_names):
+            full = os.path.join(cur_dir, fn)
+            rel_posix = os.path.relpath(full, web_root).replace("\\", "/")
+            if _should_skip_file(rel_posix):
+                continue
+            try:
+                total_bytes += os.path.getsize(full)
+                file_count += 1
+                if fn.lower().endswith(".ogg"):
+                    ogg_count += 1
+            except OSError:
+                continue
+
+    warnings: List[str] = []
+    size_mb = total_bytes / (1024 * 1024)
+    if total_bytes > 1800 * 1024 * 1024:
+        warnings.append(f"游戏资源总体积约 {size_mb:.0f} MB（接近或超过 2 GB），部分安卓设备可能安装失败。")
+    if ogg_count > 0:
+        warnings.append(f"检测到 {ogg_count} 个 .ogg 音频文件，极少数老旧手机 WebView 可能解码异常。")
+
+    app_name = _guess_default_app_name(resolved_root, web_root)
+    icon_path = _find_default_icon(resolved_root, web_root)
+    label_map = {
+        "twine": "独立 Twine HTML",
+        "rpgm_mv": "RPG Maker MV (NW.js)",
+        "rpgm_mz": "RPG Maker MZ (NW.js)",
+        "tyrano": "TyranoBuilder",
+        "html5": "通用 HTML5 (NW.js)",
+    }
+    summary = (
+        f"[实验性] 识别为第一梯队：{label_map.get(sub_engine, sub_engine)} | "
+        f"资源 {file_count:,} 个文件（约 {size_mb:.1f} MB）"
+    )
+    return WinToApkInspectResult(
+        supported=True,
+        engine=engine,
+        sub_engine=sub_engine,
+        game_root=resolved_root,
+        web_root=web_root,
+        html_entry_rel=html_entry_rel,
+        default_app_name=app_name,
+        default_icon_path=icon_path,
+        total_asset_bytes=total_bytes,
+        file_count=file_count,
+        ogg_count=ogg_count,
+        summary=summary,
+        warnings=warnings,
+    )
+
+
+# ============================================================================
+# 3. WebView 壳模板校验与按需缓存下载
+# ============================================================================
+def is_valid_shell_template(apk_path: str) -> bool:
+    """检查 APK 是否为合法的 LGT WebView 壳模板（含 AXML 占位包名与 classes.dex）。"""
+    if not apk_path or not os.path.isfile(apk_path) or not zipfile.is_zipfile(apk_path):
+        return False
+    try:
+        with zipfile.ZipFile(apk_path, "r") as zf:
+            names = set(zf.namelist())
+            if "AndroidManifest.xml" not in names or "classes.dex" not in names:
+                return False
+            strs = read_axml_strings(zf.read("AndroidManifest.xml"))
+            return TEMPLATE_PACKAGE_NAME in strs
+    except Exception:
+        return False
+
+
+def ensure_webview_shell_apk(
+    template_apk_path: Optional[str] = None,
+    cache_dir: Optional[str] = None,
+    log_cb: Optional[Callable[[str], None]] = None,
+    progress_cb: Optional[Callable[[float, str], None]] = None,
+    cancel_event: Optional[Any] = None,
+) -> str:
+    """定位或按需下载轻量化 MITNC WebView 壳模板 APK（缓存在 20_env/android_shell/）。"""
+    if template_apk_path:
+        cand = os.path.abspath(template_apk_path)
+        if not is_valid_shell_template(cand):
+            raise ValueError(f"指定的 WebView 壳模板 APK 无效或缺少 {TEMPLATE_PACKAGE_NAME}: {cand}")
+        return cand
+
+    cdir = os.path.abspath(cache_dir or SHELL_CACHE_DIR)
+    cached = os.path.join(cdir, SHELL_APK_FILENAME)
+    if is_valid_shell_template(cached):
+        return cached
+
+    os.makedirs(cdir, exist_ok=True)
+    last_err = ""
+    for url in SHELL_APK_URLS:
+        if cancel_event and cancel_event.is_set():
+            raise RuntimeError("用户已取消下载 WebView 壳模板。")
+        tmp_part = cached + ".part"
+        try:
+            if log_cb:
+                log_cb(f"[Win转APK] 正在按需下载轻量化 WebView 壳模板: {url}")
+            with httpx.Client(follow_redirects=True, timeout=httpx.Timeout(30.0, read=60.0)) as client:
+                with client.stream("GET", url) as resp:
+                    if resp.status_code != 200:
+                        raise RuntimeError(f"HTTP {resp.status_code}")
+                    total = int(resp.headers.get("Content-Length") or 0)
+                    done = 0
+                    with open(tmp_part, "wb") as out_f:
+                        for chunk in resp.iter_bytes(65536):
+                            if cancel_event and cancel_event.is_set():
+                                raise RuntimeError("用户已取消下载 WebView 壳模板。")
+                            out_f.write(chunk)
+                            done += len(chunk)
+                            if progress_cb and total > 0:
+                                progress_cb(0.05 + 0.1 * min(1.0, done / total), f"正在下载 WebView 壳模板 ({done // 1024} KB)...")
+            if not is_valid_shell_template(tmp_part):
+                raise RuntimeError("下载的壳模板校验失败")
+            os.replace(tmp_part, cached)
+            if log_cb:
+                log_cb(f"[Win转APK] 壳模板已缓存至: {cached}")
+            return cached
+        except Exception as exc:
+            last_err = str(exc)
+            if os.path.isfile(tmp_part):
+                try:
+                    os.remove(tmp_part)
+                except OSError:
+                    pass
+            if cancel_event and cancel_event.is_set():
+                raise
+    raise RuntimeError(
+        f"自动下载 WebView 壳模板失败（最后错误：{last_err}）。\n"
+        f"请确保最新 GitHub Release 已附带 {SHELL_APK_FILENAME}，或将其手动放入 {cdir} 后重试。"
+    )
+
+
+# ============================================================================
+# 4. HTML 垫片与中文补丁注入 + 主转换流程
+# ============================================================================
+def inject_android_shim_into_html(html_src: str, include_zh_patch: bool = False) -> str:
+    """幂等注入移动端 viewport 与 NW.js 兼容垫片（可选同步挂接安卓系统默认字体中文补丁）。"""
+    shim_re = re.compile(re.escape(SHIM_TAG_START) + r".*?" + re.escape(SHIM_TAG_END), re.S)
+    html_src = shim_re.sub("", html_src)
+
+    viewport_meta = ""
+    if not re.search(r'<meta[^>]+name=["\']viewport["\']', html_src, re.I):
+        viewport_meta = '<meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no,viewport-fit=cover">'
+
+    shim_block = f"{SHIM_TAG_START}{viewport_meta}<script>{ANDROID_WEBVIEW_SHIM_JS}</script>{SHIM_TAG_END}\n"
+    if re.search(r"<head[^>]*>", html_src, re.I):
+        html_src = re.sub(r"(<head[^>]*>)", lambda m: m.group(1) + "\n" + shim_block, html_src, count=1, flags=re.I)
+    else:
+        html_src = shim_block + html_src
+
+    patch_re = re.compile(re.escape(PATCH_TAG_START) + r".*?" + re.escape(PATCH_TAG_END), re.S)
+    html_src = patch_re.sub("", html_src)
+    if include_zh_patch:
+        tag = (
+            f"\n{PATCH_TAG_START}"
+            '<script src="zh_patch_data.js"></script>'
+            '<script src="zh_patch_nwjs.js"></script>'
+            f"{PATCH_TAG_END}\n"
+        )
+        if re.search(r"</body>", html_src, re.I):
+            html_src = re.sub(r"</body>", lambda _m: tag + "</body>", html_src, count=1, flags=re.I)
+        elif re.search(r"</html>", html_src, re.I):
+            html_src = re.sub(r"</html>", lambda _m: tag + "</html>", html_src, count=1, flags=re.I)
+        else:
+            html_src = html_src + tag
+    return html_src
+
+
+def build_apk_from_win_game(
+    game_dir: str,
+    out_apk_path: Optional[str] = None,
+    json_path: Optional[str] = None,
+    app_name: Optional[str] = None,
+    icon_png_path: Optional[str] = None,
+    template_apk_path: Optional[str] = None,
+    shell_cache_dir: Optional[str] = None,
+    keystore_dir: Optional[str] = None,
+    log_cb: Optional[Callable[[str], None]] = None,
+    progress_cb: Optional[Callable[[float, str], None]] = None,
+    cancel_event: Optional[Any] = None,
+) -> Tuple[str, str, str]:
+    """将第一梯队 Windows HTML5 游戏目录打包为独立可安装 APK（可选内置中文补丁）。
+
+    返回 (sub_engine, abs_out_apk, summary_msg)。
+    """
+    def _log(msg: str):
+        if log_cb:
+            log_cb(msg)
+
+    def _prog(frac: float, msg: str):
+        if progress_cb:
+            progress_cb(max(0.0, min(1.0, frac)), msg)
+
+    info = inspect_win_game_for_apk(game_dir)
+    if not info.supported:
+        raise RuntimeError(info.summary)
+
+    final_name = (app_name or info.default_app_name or "WebGame").strip()
+    pkg_name = _make_unique_package_name(final_name, info.game_root)
+
+    if not out_apk_path:
+        safe_stem = re.sub(r'[\\/:*?"<>|]+', "_", final_name).strip(" ._") or "webgame"
+        out_apk_path = os.path.join(os.path.dirname(info.game_root), f"{safe_stem}_android_exp.apk")
+    abs_out = os.path.abspath(out_apk_path)
+
+    _prog(0.03, "正在准备轻量化 Android WebView 壳模板...")
+    shell_apk = ensure_webview_shell_apk(
+        template_apk_path=template_apk_path,
+        cache_dir=shell_cache_dir,
+        log_cb=log_cb,
+        progress_cb=progress_cb,
+        cancel_event=cancel_event,
+    )
+
+    changed_dict: Optional[Dict[str, str]] = None
+    if json_path:
+        with open(json_path, "r", encoding="utf-8") as jf:
+            raw_dict = json.load(jf)
+        if not isinstance(raw_dict, dict):
+            raise ValueError("所选 JSON 文件顶层必须是 {原文: 译文} 字典对象。")
+        changed_dict = filter_changed_translations(raw_dict)
+        if not changed_dict:
+            raise ValueError("所选 JSON 文件中没有可用的已翻译条目。")
+
+    custom_icon_bytes: Optional[bytes] = None
+    chosen_icon = (icon_png_path or info.default_icon_path or "").strip()
+    if chosen_icon and os.path.isfile(chosen_icon):
+        with open(chosen_icon, "rb") as icf:
+            raw_ic = icf.read()
+        if raw_ic[:8] == b"\x89PNG\r\n\x1a\n":
+            custom_icon_bytes = raw_ic
+
+    _log(
+        f"[Win转APK] 开始打包（实验性）: {info.sub_engine} | 包名={pkg_name} | 名称={final_name} | "
+        f"内嵌译文={len(changed_dict) if changed_dict else 0:,} 条"
+    )
+
+    signer = load_or_create_apk_signer(keystore_dir=keystore_dir)
+    out_dir = os.path.dirname(abs_out)
+    if out_dir:
+        os.makedirs(out_dir, exist_ok=True)
+    fd, tmp_unsigned = tempfile.mkstemp(prefix="lgt_w2a_", suffix=".unsigned.apk", dir=out_dir or None)
+    os.close(fd)
+
+    try:
+        # 收集待写入的资产列表
+        asset_files: List[Tuple[str, str]] = []
+        case_map: Dict[str, str] = {}
+        for cur_dir, dir_names, file_names in os.walk(info.web_root):
+            dir_names[:] = [d for d in sorted(dir_names) if d.lower() not in _SKIP_DIR_NAMES]
+            for fn in sorted(file_names):
+                full = os.path.join(cur_dir, fn)
+                rel_posix = os.path.relpath(full, info.web_root).replace("\\", "/")
+                if _should_skip_file(rel_posix):
+                    continue
+                asset_files.append((full, rel_posix))
+                case_map[rel_posix.lower()] = rel_posix
+
+        entry_digests: List[Tuple[str, str]] = []
+
+        def _put_entry(zf: zipfile.ZipFile, name: str, data: bytes, comp: int):
+            _write_aligned_zip_entry(zf, name, data, comp)
+            entry_digests.append((name, base64.b64encode(hashlib.sha256(data).digest()).decode("ascii")))
+
+        with zipfile.ZipFile(shell_apk, "r") as src_shell, zipfile.ZipFile(tmp_unsigned, "w") as dst_zf:
+            # 1) 写入壳模板（改写 AXML 包名与桌面应用名 + 可选替换图标）
+            for zi in src_shell.infolist():
+                nm = zi.filename
+                if nm.endswith("/") or nm.startswith("META-INF/"):
+                    continue
+                if nm.startswith("assets/www/"):
+                    continue
+                raw = src_shell.read(zi)
+                if nm == "AndroidManifest.xml":
+                    raw = patch_axml_strings(
+                        raw,
+                        {
+                            TEMPLATE_PACKAGE_NAME: pkg_name,
+                            TEMPLATE_APP_LABEL: final_name,
+                        },
+                    )
+                    _put_entry(dst_zf, nm, raw, zipfile.ZIP_DEFLATED)
+                elif custom_icon_bytes is not None and re.match(r"^res/mipmap-[^/]+/ic_launcher\.png$", nm, re.I):
+                    _put_entry(dst_zf, nm, custom_icon_bytes, zipfile.ZIP_STORED)
+                else:
+                    _put_entry(dst_zf, nm, raw, zi.compress_type)
+
+            # 2) 写入游戏前端资源（媒体文件 ZIP_STORED 以支持 Range 流式拖动）
+            total_assets = max(1, len(asset_files))
+            entry_low = info.html_entry_rel.lower()
+            for idx, (full, rel_posix) in enumerate(asset_files):
+                if cancel_event and cancel_event.is_set():
+                    raise RuntimeError("用户已取消 Win 版转 APK 操作。")
+                arc_name = f"assets/www/{rel_posix}"
+                if rel_posix.lower() == entry_low:
+                    with open(full, "r", encoding="utf-8", errors="replace") as hf:
+                        patched_html = inject_android_shim_into_html(
+                            hf.read(),
+                            include_zh_patch=bool(changed_dict),
+                        ).encode("utf-8")
+                    _put_entry(dst_zf, arc_name, patched_html, zipfile.ZIP_DEFLATED)
+                else:
+                    _, ext = os.path.splitext(rel_posix.lower())
+                    comp = zipfile.ZIP_STORED if ext in _STORED_MEDIA_EXTS else zipfile.ZIP_DEFLATED
+                    with open(full, "rb") as af:
+                        raw = af.read()
+                    _put_entry(dst_zf, arc_name, raw, comp)
+                if idx % 100 == 0 or idx == total_assets - 1:
+                    _prog(0.18 + 0.56 * ((idx + 1) / total_assets), f"正在封装游戏资源 ({idx + 1}/{total_assets})...")
+
+            # 3) 写入大小写索引清单与可选中文补丁（安卓系统默认字体）
+            entry_dir = info.html_entry_rel.rsplit("/", 1)[0] + "/" if "/" in info.html_entry_rel else ""
+            if changed_dict:
+                dumped = json.dumps(changed_dict, ensure_ascii=False, separators=(",", ":")).replace("</", "<\\/")
+                data_js = (
+                    "window.__ZH_PATCH_ANDROID_DEFAULT_FONT__=true;"
+                    f"window.__ZH_PATCH_INLINE_DICT__={dumped};\n"
+                ).encode("utf-8")
+                data_js_rel = f"{entry_dir}zh_patch_data.js"
+                nwjs_js_rel = f"{entry_dir}zh_patch_nwjs.js"
+                _put_entry(dst_zf, f"assets/www/{data_js_rel}", data_js, zipfile.ZIP_DEFLATED)
+                _put_entry(dst_zf, f"assets/www/{nwjs_js_rel}", NWJS_PATCH_JS.encode("utf-8"), zipfile.ZIP_DEFLATED)
+                case_map[data_js_rel.lower()] = data_js_rel
+                case_map[nwjs_js_rel.lower()] = nwjs_js_rel
+
+            case_map_bytes = json.dumps(
+                {"entry": info.html_entry_rel, "map": case_map},
+                ensure_ascii=False,
+                separators=(",", ":"),
+            ).encode("utf-8")
+            _put_entry(dst_zf, "assets/www/_lgt_case_map.json", case_map_bytes, zipfile.ZIP_DEFLATED)
+
+            # 4) 写入 v1 JAR PKCS#7 签名
+            _prog(0.78, "正在写入 v1 JAR 签名...")
+            mf_bytes, sf_bytes, rsa_bytes = _build_v1_signatures(entry_digests, signer)
+            _write_aligned_zip_entry(dst_zf, "META-INF/MANIFEST.MF", mf_bytes, zipfile.ZIP_DEFLATED)
+            _write_aligned_zip_entry(dst_zf, "META-INF/CERT.SF", sf_bytes, zipfile.ZIP_DEFLATED)
+            _write_aligned_zip_entry(dst_zf, "META-INF/CERT.RSA", rsa_bytes, zipfile.ZIP_DEFLATED)
+
+        # 5) 写入 APK Signature Scheme v2 并验签
+        _prog(0.88, "正在写入 APK Signature Scheme v2 签名...")
+        sign_apk_v2(tmp_unsigned, abs_out, signer)
+        ok_sig, sig_msg = verify_apk_v2_signature(abs_out)
+        if not ok_sig:
+            raise RuntimeError(f"生成 APK 验签失败：{sig_msg}")
+        _prog(1.0, "转换与 v1+v2 双签名完成")
+
+        size_mb = os.path.getsize(abs_out) / (1024 * 1024)
+        summary = (
+            f"已将第一梯队游戏打包为独立 APK（实验性）并完成 4K 对齐 + v1/v2 双签名！\n"
+            f"引擎：{info.sub_engine} | 包名：{pkg_name}\n"
+            f"应用名：{final_name} | 译文：{len(changed_dict) if changed_dict else 0:,} 条\n"
+            f"输出：{abs_out}（{size_mb:.2f} MB）"
+        )
+        if info.warnings:
+            summary += "\n\n【注意事项】\n" + "\n".join(f"• {w}" for w in info.warnings)
+        _log(f"[Win转APK完成] {abs_out} ({size_mb:.2f} MB)")
+        return info.sub_engine, abs_out, summary
+    finally:
+        if os.path.exists(tmp_unsigned):
+            try:
+                os.remove(tmp_unsigned)
+            except OSError:
+                pass

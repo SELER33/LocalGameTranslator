@@ -62,6 +62,11 @@ from .patcher import (
 from .proofreader import open_proofreader_window
 from .server import LlamaServer, query_gpu_vram_mb
 from .ui_theme import apply_dark_theme, style_dark_text, style_dark_toplevel
+from .win_to_apk import (
+    WIN_TO_APK_EXPERIMENTAL_NOTICE,
+    build_apk_from_win_game,
+    inspect_win_game_for_apk,
+)
 from .translator import (
     build_context_map,
     load_checkpoint,
@@ -522,6 +527,10 @@ class TranslatorApp:
             p_row2, text="注入到 APK...", style="Secondary.TButton", command=self._open_apk_patch_dialog
         )
         self.btn_patch_apk.pack(side=tk.LEFT, padx=(0, 6))
+        self.btn_win_to_apk = ttk.Button(
+            p_row2, text="Win 版转 APK (实验性)...", style="Secondary.TButton", command=self._open_win_to_apk_dialog
+        )
+        self.btn_win_to_apk.pack(side=tk.LEFT, padx=(0, 6))
         ttk.Button(p_row2, text="导出便携补丁包", command=self._export_patch_pkg).pack(side=tk.LEFT, padx=(0, 6))
         ttk.Button(p_row2, text="编辑术语表", command=lambda: _open_path(os.path.join(ROOT, "glossary.json"))).pack(
             side=tk.LEFT, padx=(0, 6)
@@ -591,6 +600,7 @@ class TranslatorApp:
             self.btn_extract.configure(state=st)
             self.btn_install_patch.configure(state=st)
             self.btn_patch_apk.configure(state=st)
+            self.btn_win_to_apk.configure(state=st)
             if busy:
                 self.btn_apply_demosaic.configure(state=tk.DISABLED)
             else:
@@ -1886,6 +1896,276 @@ class TranslatorApp:
         btn_run.pack(side=tk.LEFT)
         ttk.Button(btns, text="关闭", command=_close).pack(side=tk.RIGHT)
         self._fit_dialog_window(win, min_w=680, min_h=380)
+
+    def _open_win_to_apk_dialog(self):
+        """实验性功能：第一梯队 Windows HTML5 游戏一键转换为独立 APK（可选同步内嵌中文补丁）。"""
+        if self.is_busy:
+            return
+        # 每次点入均明确提醒实验性状态、支持列表、潜在问题与 Ren'Py 注入推荐
+        if not messagebox.askokcancel(
+            "实验性功能提示 — Win 版转 APK",
+            WIN_TO_APK_EXPERIMENTAL_NOTICE,
+            parent=self.root,
+        ):
+            return
+
+        win = tk.Toplevel(self.root)
+        win.title("Win 版转 APK（实验性 · 仅第一梯队 HTML5 系）")
+        win.transient(self.root)
+        win.grab_set()
+        style_dark_toplevel(win)
+
+        wrap_w = min(680, max(520, win.winfo_screenwidth() - 180))
+        frm = ttk.Frame(win, padding=14)
+        frm.pack(fill=tk.BOTH, expand=True)
+
+        ttk.Label(
+            frm,
+            text=(
+                "【实验性】仅支持：独立 Twine / RPGM MV&MZ(NW.js) / Tyrano / 通用 HTML5。\n"
+                "暂不支持 Unity/Wolf/Kirikiri/RPGM XP-VX-Ace；Ren'Py 请上传官版安卓 APK 用「注入到 APK...」。"
+            ),
+            style="Warn.TLabel",
+            wraplength=wrap_w,
+            justify=tk.LEFT,
+        ).pack(anchor=tk.W, pady=(0, 10))
+
+        game_var = tk.StringVar(value=self.game_dir_var.get().strip())
+        info_var = tk.StringVar(value="请选择第一梯队 Windows 游戏根目录")
+        json_var = tk.StringVar(value="")
+        name_var = tk.StringVar(value="")
+        icon_var = tk.StringVar(value="")
+        out_var = tk.StringVar(value="")
+        tpl_var = tk.StringVar(value="")
+
+        def _update_game_info(gd: str):
+            gd = gd.strip()
+            if not gd or not os.path.isdir(gd):
+                info_var.set("请选择有效的 Windows 游戏根目录")
+                return
+            res = inspect_win_game_for_apk(gd)
+            msg = res.summary
+            if res.warnings:
+                msg += "\n" + "；".join(res.warnings)
+            info_var.set(msg)
+            if res.supported:
+                if not name_var.get().strip():
+                    name_var.set(res.default_app_name)
+                if not icon_var.get().strip() and res.default_icon_path:
+                    icon_var.set(res.default_icon_path)
+                if not out_var.get().strip():
+                    safe_nm = re.sub(r'[\\/:*?"<>|]+', "_", res.default_app_name).strip(" ._") or "webgame"
+                    out_var.set(os.path.join(os.path.dirname(res.game_root), f"{safe_nm}_android_exp.apk"))
+
+        # 1) PC 游戏目录
+        row1 = ttk.Frame(frm)
+        row1.pack(fill=tk.X, pady=(0, 4))
+        ttk.Label(row1, text="PC 游戏目录:", width=13).pack(side=tk.LEFT)
+        ttk.Entry(row1, textvariable=game_var).pack(side=tk.LEFT, fill=tk.X, expand=True, padx=6)
+
+        def _browse_game():
+            d = filedialog.askdirectory(parent=win, title="选择第一梯队 Windows 游戏根目录")
+            if d:
+                game_var.set(d)
+                name_var.set("")
+                icon_var.set("")
+                out_var.set("")
+                _update_game_info(d)
+
+        btn_b_game = ttk.Button(row1, text="浏览...", command=_browse_game)
+        btn_b_game.pack(side=tk.LEFT)
+
+        ttk.Label(frm, textvariable=info_var, style="Sub.TLabel", wraplength=wrap_w, justify=tk.LEFT).pack(
+            anchor=tk.W, pady=(0, 8)
+        )
+
+        # 2) 可选译文 .zh.json
+        row2 = ttk.Frame(frm)
+        row2.pack(fill=tk.X, pady=(0, 6))
+        ttk.Label(row2, text="内嵌译文(可选):", width=13).pack(side=tk.LEFT)
+        ttk.Entry(row2, textvariable=json_var).pack(side=tk.LEFT, fill=tk.X, expand=True, padx=6)
+
+        def _browse_json():
+            p = filedialog.askopenfilename(
+                parent=win,
+                title="选择可选的已翻译 .zh.json",
+                initialdir=OUTPUT_DIR if os.path.isdir(OUTPUT_DIR) else ROOT,
+                filetypes=[("译文 JSON", "*.json")],
+            )
+            if p:
+                json_var.set(p)
+
+        btn_b_json = ttk.Button(row2, text="浏览...", command=_browse_json)
+        btn_b_json.pack(side=tk.LEFT, padx=(0, 4))
+        btn_clr_json = ttk.Button(row2, text="清空", width=5, command=lambda: json_var.set(""))
+        btn_clr_json.pack(side=tk.LEFT)
+
+        # 3) 应用名称 & 图标
+        row3 = ttk.Frame(frm)
+        row3.pack(fill=tk.X, pady=(0, 6))
+        ttk.Label(row3, text="应用名称:", width=13).pack(side=tk.LEFT)
+        ttk.Entry(row3, textvariable=name_var, width=22).pack(side=tk.LEFT, padx=(6, 10))
+        ttk.Label(row3, text="图标(PNG):").pack(side=tk.LEFT)
+        ttk.Entry(row3, textvariable=icon_var).pack(side=tk.LEFT, fill=tk.X, expand=True, padx=6)
+
+        def _browse_icon():
+            p = filedialog.askopenfilename(
+                parent=win,
+                title="选择自定义图标 (PNG，可选)",
+                filetypes=[("PNG 图片", "*.png")],
+            )
+            if p:
+                icon_var.set(p)
+
+        btn_b_icon = ttk.Button(row3, text="浏览...", command=_browse_icon)
+        btn_b_icon.pack(side=tk.LEFT)
+
+        # 4) 输出 APK
+        row4 = ttk.Frame(frm)
+        row4.pack(fill=tk.X, pady=(0, 6))
+        ttk.Label(row4, text="输出 APK:", width=13).pack(side=tk.LEFT)
+        ttk.Entry(row4, textvariable=out_var).pack(side=tk.LEFT, fill=tk.X, expand=True, padx=6)
+
+        def _browse_out():
+            cur = out_var.get().strip()
+            p = filedialog.asksaveasfilename(
+                parent=win,
+                title="另存为独立 APK",
+                initialdir=os.path.dirname(cur) if cur and os.path.isdir(os.path.dirname(cur)) else OUTPUT_DIR,
+                initialfile=os.path.basename(cur) if cur else "webgame_android_exp.apk",
+                defaultextension=".apk",
+                filetypes=[("Android 安装包", "*.apk")],
+            )
+            if p:
+                out_var.set(p)
+
+        btn_b_out = ttk.Button(row4, text="另存为...", command=_browse_out)
+        btn_b_out.pack(side=tk.LEFT)
+
+        # 5) 高级：可选本地壳模板
+        row5 = ttk.Frame(frm)
+        row5.pack(fill=tk.X, pady=(0, 8))
+        ttk.Label(row5, text="壳模板(留空自动):", width=13).pack(side=tk.LEFT)
+        ttk.Entry(row5, textvariable=tpl_var).pack(side=tk.LEFT, fill=tk.X, expand=True, padx=6)
+
+        def _browse_tpl():
+            p = filedialog.askopenfilename(
+                parent=win,
+                title="选择本地 lgt_webview_shell.apk 模板（留空自动下载缓存）",
+                filetypes=[("壳模板 APK", "*.apk")],
+            )
+            if p:
+                tpl_var.set(p)
+
+        btn_b_tpl = ttk.Button(row5, text="浏览...", command=_browse_tpl)
+        btn_b_tpl.pack(side=tk.LEFT)
+
+        ttk.Label(
+            frm,
+            text=(
+                "提示：首次转换会自动下载轻量化开源 WebView 壳（缓存于 20_env\\android_shell\\），全程零 Java 依赖；"
+                "生成的 APK 已自动重写唯一包名、大小写索引、Web 模式存档垫片与 v1/v2 双签名。"
+            ),
+            style="Sub.TLabel",
+            wraplength=wrap_w,
+            justify=tk.LEFT,
+        ).pack(anchor=tk.W, pady=(0, 8))
+
+        prog_var = tk.DoubleVar(value=0.0)
+        ttk.Progressbar(frm, variable=prog_var, maximum=100.0).pack(fill=tk.X, pady=(0, 4))
+        st_var = tk.StringVar(value="就绪")
+        ttk.Label(frm, textvariable=st_var, style="Sub.TLabel", wraplength=wrap_w, justify=tk.LEFT).pack(
+            anchor=tk.W, pady=(0, 10)
+        )
+
+        dlg_state = {"busy": False}
+
+        def _safe_ui(fn):
+            try:
+                if win.winfo_exists():
+                    win.after(0, fn)
+            except Exception:
+                pass
+
+        def _start_convert():
+            if dlg_state["busy"]:
+                return
+            gd = game_var.get().strip()
+            if not gd or not os.path.isdir(gd):
+                messagebox.showwarning("提示", "请先选择有效的 Windows 游戏根目录。", parent=win)
+                return
+            check = inspect_win_game_for_apk(gd)
+            if not check.supported:
+                messagebox.showwarning("暂不支持", check.summary, parent=win)
+                return
+            dlg_state["busy"] = True
+            self.cancel_event.clear()
+            for b in (btn_run, btn_b_game, btn_b_json, btn_clr_json, btn_b_icon, btn_b_out, btn_b_tpl):
+                b.configure(state=tk.DISABLED)
+            prog_var.set(0.0)
+            st_var.set("正在准备转换...")
+
+            jp = json_var.get().strip() or None
+            nm = name_var.get().strip() or None
+            ic = icon_var.get().strip() or None
+            op = out_var.get().strip() or None
+            tp = tpl_var.get().strip() or None
+
+            def _worker():
+                try:
+                    _sub, saved_apk, msg = build_apk_from_win_game(
+                        gd,
+                        out_apk_path=op,
+                        json_path=jp,
+                        app_name=nm,
+                        icon_png_path=ic,
+                        template_apk_path=tp,
+                        log_cb=self._log,
+                        progress_cb=lambda frac, txt: _safe_ui(
+                            lambda f=frac, t=txt: (prog_var.set(f * 100.0), st_var.set(t))
+                        ),
+                        cancel_event=self.cancel_event,
+                    )
+
+                    def _ok():
+                        dlg_state["busy"] = False
+                        for b in (btn_run, btn_b_game, btn_b_json, btn_clr_json, btn_b_icon, btn_b_out, btn_b_tpl):
+                            b.configure(state=tk.NORMAL)
+                        prog_var.set(100.0)
+                        st_var.set(f"完成：{os.path.basename(saved_apk)}")
+                        messagebox.showinfo("转换完成（实验性）", msg, parent=win)
+
+                    _safe_ui(_ok)
+                except Exception as exc:
+                    err_s = str(exc)
+                    self._log(f"[Win转APK失败] {err_s}")
+
+                    def _err():
+                        dlg_state["busy"] = False
+                        for b in (btn_run, btn_b_game, btn_b_json, btn_clr_json, btn_b_icon, btn_b_out, btn_b_tpl):
+                            b.configure(state=tk.NORMAL)
+                        st_var.set(f"失败：{err_s.splitlines()[0]}")
+                        messagebox.showerror("转换失败", err_s, parent=win)
+
+                    _safe_ui(_err)
+
+            threading.Thread(target=_worker, daemon=True).start()
+
+        def _close():
+            if dlg_state["busy"]:
+                self.cancel_event.set()
+            win.destroy()
+
+        win.protocol("WM_DELETE_WINDOW", _close)
+
+        btns = ttk.Frame(frm)
+        btns.pack(fill=tk.X)
+        btn_run = ttk.Button(btns, text="开始转换并签名 APK", style="Primary.TButton", command=_start_convert)
+        btn_run.pack(side=tk.LEFT)
+        ttk.Button(btns, text="关闭", command=_close).pack(side=tk.RIGHT)
+        if game_var.get().strip():
+            _update_game_info(game_var.get())
+        self._fit_dialog_window(win, min_w=700, min_h=470)
 
     def _export_patch_pkg(self):
         try:

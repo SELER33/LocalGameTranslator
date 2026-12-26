@@ -80,7 +80,9 @@ class TestGuiDialogLayout(unittest.TestCase):
             root.destroy()
 
     def test_dark_theme_and_primary_color_button_weights(self):
+        import colorsys
         import tkinter as tk
+        from tkinter import font as tkfont
 
         ui_theme = __import__("gt_core.ui_theme", fromlist=["*"])
 
@@ -106,8 +108,12 @@ class TestGuiDialogLayout(unittest.TestCase):
             b_sec = style.lookup("Secondary.TButton", "background")
             b_dan = style.lookup("Danger.TButton", "background")
             b_neu = style.lookup("TButton", "background")
-            # 三原色（蓝/黄/红）与中性深灰互不重复
+            # 三原色（苏联冷钢蓝/旧铜黄/暗铁红）与中性深灰互不重复，且均保持低饱和度
             self.assertEqual(len({b_pri, b_sec, b_dan, b_neu}), 4)
+            for hex_c in (b_pri, b_sec, b_dan):
+                r, g, b = [int(hex_c[i : i + 2], 16) / 255.0 for i in (1, 3, 5)]
+                _h, s, _v = colorsys.rgb_to_hsv(r, g, b)
+                self.assertLessEqual(s, 0.65, f"Expected low-saturation Soviet color, got {hex_c} (S={s:.2f})")
             self.assertEqual(b_pri, ui_theme.DARK_PALETTE["primary_bg"])
             self.assertEqual(b_sec, ui_theme.DARK_PALETTE["secondary_bg"])
             self.assertEqual(b_dan, ui_theme.DARK_PALETTE["danger_bg"])
@@ -115,6 +121,18 @@ class TestGuiDialogLayout(unittest.TestCase):
             # Combobox readonly 状态必须保持深色底
             cb_ro_bg = style.lookup("TCombobox", "fieldbackground", state=("readonly",))
             self.assertEqual(cb_ro_bg, ui_theme.DARK_PALETTE["field"])
+            # 自定义勾选框 / 单选框指示器必须与中文字高匹配
+            self.assertIn("Soviet.Checkbutton.indicator", style.element_names())
+            self.assertIn("Soviet.Radiobutton.indicator", style.element_names())
+            self.assertIn("Soviet.Checkbutton.indicator", str(style.layout("TCheckbutton")))
+            self.assertIn("Soviet.Radiobutton.indicator", str(style.layout("TRadiobutton")))
+            line_px = int(tkfont.Font(root=root, family="Microsoft YaHei UI", size=9).metrics("linespace"))
+            ind_sz = root._theme_indicator_size
+            self.assertGreaterEqual(ind_sz, 16)
+            self.assertLessEqual(abs(ind_sz - line_px), 1)
+            self.assertEqual(len(root._theme_indicator_imgs), 8)
+            for img in root._theme_indicator_imgs:
+                self.assertEqual((img.width(), img.height()), (ind_sz, ind_sz))
         finally:
             root.destroy()
 

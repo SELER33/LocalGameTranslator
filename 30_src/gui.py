@@ -217,10 +217,34 @@ def compute_fitted_window_size(
     return int(fit_w), int(fit_h)
 
 
+def get_app_icon_path() -> str | None:
+    """定位随程序内置的 Windows 多分辨率应用图标（30_src/assets/app_icon.ico）。"""
+    cand = os.path.join(os.path.dirname(os.path.abspath(__file__)), "assets", "app_icon.ico")
+    return cand if os.path.isfile(cand) else None
+
+
+def _apply_app_icon(root: tk.Tk) -> bool:
+    """为主窗口及全部子弹窗应用应用图标，并绑定独立 Windows 任务栏 AppUserModelID。"""
+    if sys.platform == "win32":
+        try:
+            ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID("LocalGameTranslator.App")
+        except Exception:
+            pass
+    ico = get_app_icon_path()
+    if not ico:
+        return False
+    try:
+        root.iconbitmap(default=ico)
+        return True
+    except Exception:
+        return False
+
+
 class TranslatorApp:
     def __init__(self, root: tk.Tk):
         self.root = root
         self.root.title("LocalGameTranslator — 本地高速游戏翻译与补丁工具 (HY-MT1.5)")
+        _apply_app_icon(self.root)
         self.root.geometry("900x720")
         self.root.minsize(820, 650)
 

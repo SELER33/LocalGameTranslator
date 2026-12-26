@@ -3,7 +3,7 @@
 
 用法：
   pip install -r requirements.txt nuitka zstandard ordered-set
-  python build_exe.py --version 1.9.4
+  python build_exe.py --version 1.9.5
 """
 from __future__ import annotations
 
@@ -30,7 +30,7 @@ def sha256_file(path: str) -> str:
 
 
 def _to_pe_4part_version(version: str) -> str:
-    """将三段语义化版本（如 1.9.4）自动补齐为 Windows PE 所需的四段格式（1.9.4.0）。"""
+    """将三段语义化版本（如 1.9.5）自动补齐为 Windows PE 所需的四段格式（1.9.5.0）。"""
     v = version.strip().lstrip("vV")
     parts = [p for p in v.split(".") if p.isdigit()]
     while len(parts) < 4:
@@ -38,7 +38,7 @@ def _to_pe_4part_version(version: str) -> str:
     return ".".join(parts[:4])
 
 
-def build(version: str = "1.9.4", jobs: int = 0, compiler: str = "mingw64", keep_tmp: bool = False) -> str:
+def build(version: str = "1.9.5", jobs: int = 0, compiler: str = "mingw64", keep_tmp: bool = False) -> str:
     pe_version = _to_pe_4part_version(version)
     tmp_root = os.path.join(ROOT, "20_env", "tmp")
     stage = os.path.join(tmp_root, "build_stage")
@@ -55,6 +55,10 @@ def build(version: str = "1.9.4", jobs: int = 0, compiler: str = "mingw64", keep
     for fn in os.listdir(SRC_DIR):
         if fn.endswith(".py"):
             shutil.copy2(os.path.join(SRC_DIR, fn), os.path.join(stage, "gt_core", fn))
+    assets_src = os.path.join(SRC_DIR, "assets")
+    if os.path.isdir(assets_src):
+        shutil.copytree(assets_src, os.path.join(stage, "gt_core", "assets"), dirs_exist_ok=True)
+    icon_ico = os.path.join(assets_src, "app_icon.ico")
 
     entry_py = os.path.join(stage, "compiled_entry.py")
     with open(entry_py, "w", encoding="utf-8") as f:
@@ -92,6 +96,9 @@ def build(version: str = "1.9.4", jobs: int = 0, compiler: str = "mingw64", keep
         "--output-filename=GameTranslator.exe",
         "--assume-yes-for-downloads",
     ]
+    if os.path.isfile(icon_ico):
+        cmd.append(f"--windows-icon-from-ico={icon_ico}")
+        cmd.append(f"--include-data-files={icon_ico}=gt_core/assets/app_icon.ico")
     if compiler == "mingw64":
         cmd.append("--mingw64")
     elif compiler == "msvc":
@@ -125,7 +132,7 @@ def build(version: str = "1.9.4", jobs: int = 0, compiler: str = "mingw64", keep
 
 def main():
     ap = argparse.ArgumentParser(description="Reproducible Nuitka build script for GameTranslator.exe")
-    ap.add_argument("--version", default="1.9.4", help="Semver version (3-part, e.g. 1.9.4)")
+    ap.add_argument("--version", default="1.9.5", help="Semver version (3-part, e.g. 1.9.5)")
     ap.add_argument("--jobs", type=int, default=0, help="Parallel C compile jobs (0=auto)")
     ap.add_argument("--compiler", choices=("mingw64", "msvc"), default="mingw64")
     ap.add_argument("--keep-tmp", action="store_true", help="Keep intermediate Nuitka build dirs")

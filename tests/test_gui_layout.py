@@ -49,6 +49,36 @@ class TestGuiDialogLayout(unittest.TestCase):
         self.assertIn("self._fit_dialog_window(win, min_w=720, min_h=520)", gui_src)
         self.assertIn("self._fit_dialog_window(win, min_w=640, min_h=380)", gui_src)
 
+    def test_app_icon_asset_and_apply(self):
+        import struct
+        import tkinter as tk
+
+        ico_path = gui.get_app_icon_path()
+        self.assertIsNotNone(ico_path)
+        with open(ico_path, "rb") as f:
+            data = f.read()
+        self.assertEqual(data[:4], b"\x00\x00\x01\x00")
+        count = struct.unpack_from("<H", data, 4)[0]
+        self.assertGreaterEqual(count, 5)
+        sizes = set()
+        for i in range(count):
+            bw, bh = struct.unpack_from("<BB", data, 6 + 16 * i)
+            sizes.add((256 if bw == 0 else bw, 256 if bh == 0 else bh))
+        for expected in ((16, 16), (32, 32), (48, 48), (256, 256)):
+            self.assertIn(expected, sizes)
+
+        try:
+            root = tk.Tk()
+            root.withdraw()
+        except tk.TclError:
+            self.skipTest("Headless environment without display")
+            return
+        try:
+            if sys.platform == "win32":
+                self.assertTrue(gui._apply_app_icon(root))
+        finally:
+            root.destroy()
+
 
 if __name__ == "__main__":
     unittest.main()

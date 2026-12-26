@@ -1,0 +1,271 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1024" viewBox="0 0 1024 1024">
+  <defs>
+    <!-- Classic RA2/RA3 sidebar cameo warm steel-olive industrial backdrop -->
+    <linearGradient id="cameoBg" x1="0%" y1="0%" x2="0%" y2="100%">
+      <stop offset="0%" stop-color="#4A4740"/>
+      <stop offset="48%" stop-color="#2D2E32"/>
+      <stop offset="76%" stop-color="#1E2024"/>
+      <stop offset="100%" stop-color="#14161A"/>
+    </linearGradient>
+
+    <radialGradient id="warmSky" cx="50%" cy="28%" r="55%">
+      <stop offset="0%" stop-color="#C9A86B" stop-opacity="0.22"/>
+      <stop offset="60%" stop-color="#6B5B3E" stop-opacity="0.06"/>
+      <stop offset="100%" stop-color="#000000" stop-opacity="0"/>
+    </radialGradient>
+
+    <linearGradient id="outerFrame" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#8F98A3"/>
+      <stop offset="30%" stop-color="#4A525C"/>
+      <stop offset="75%" stop-color="#252A30"/>
+      <stop offset="100%" stop-color="#121519"/>
+    </linearGradient>
+
+    <linearGradient id="steelBolt" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#A6B0BD"/>
+      <stop offset="55%" stop-color="#5B6470"/>
+      <stop offset="100%" stop-color="#292E36"/>
+    </linearGradient>
+
+    <!-- Heavy armored Red Alert crimson steel -->
+    <linearGradient id="raRed" x1="0%" y1="0%" x2="0%" y2="100%">
+      <stop offset="0%" stop-color="#E5383B"/>
+      <stop offset="40%" stop-color="#BA181B"/>
+      <stop offset="100%" stop-color="#6E0D10"/>
+    </linearGradient>
+    <linearGradient id="raRedSide" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#C92226"/>
+      <stop offset="100%" stop-color="#610B0E"/>
+    </linearGradient>
+
+    <!-- Gunmetal armor plates -->
+    <linearGradient id="armorGrey" x1="0%" y1="0%" x2="0%" y2="100%">
+      <stop offset="0%" stop-color="#76808C"/>
+      <stop offset="45%" stop-color="#4C545E"/>
+      <stop offset="100%" stop-color="#2C3239"/>
+    </linearGradient>
+    <linearGradient id="armorDark" x1="0%" y1="0%" x2="0%" y2="100%">
+      <stop offset="0%" stop-color="#3E454E"/>
+      <stop offset="100%" stop-color="#1D2126"/>
+    </linearGradient>
+    <linearGradient id="treadIron" x1="0%" y1="0%" x2="0%" y2="100%">
+      <stop offset="0%" stop-color="#363B42"/>
+      <stop offset="100%" stop-color="#121418"/>
+    </linearGradient>
+
+    <!-- Industrial yellow hazard stripe -->
+    <linearGradient id="hazardY" x1="0%" y1="0%" x2="0%" y2="100%">
+      <stop offset="0%" stop-color="#FFD166"/>
+      <stop offset="50%" stop-color="#F2B705"/>
+      <stop offset="100%" stop-color="#C98A00"/>
+    </linearGradient>
+
+    <!-- Steel signboard plaque -->
+    <linearGradient id="plaqueBg" x1="0%" y1="0%" x2="0%" y2="100%">
+      <stop offset="0%" stop-color="#2B3038"/>
+      <stop offset="100%" stop-color="#16191F"/>
+    </linearGradient>
+
+    <!-- Warm ivory-cream stencil glyph -->
+    <linearGradient id="stencilGlyph" x1="0%" y1="0%" x2="0%" y2="100%">
+      <stop offset="0%" stop-color="#FFFDF2"/>
+      <stop offset="55%" stop-color="#F5DF98"/>
+      <stop offset="100%" stop-color="#D6A134"/>
+    </linearGradient>
+
+    <!-- Warm tungsten headlights -->
+    <linearGradient id="tungsten" x1="0%" y1="0%" x2="0%" y2="100%">
+      <stop offset="0%" stop-color="#FFF6CC"/>
+      <stop offset="55%" stop-color="#FBBF24"/>
+      <stop offset="100%" stop-color="#D97706"/>
+    </linearGradient>
+
+    <filter id="tileShadow2" x="-10%" y="-10%" width="120%" height="120%">
+      <feDropShadow dx="0" dy="9" stdDeviation="11" flood-color="#000000" flood-opacity="0.48"/>
+    </filter>
+    <filter id="objShadow" x="-15%" y="-15%" width="130%" height="135%">
+      <feDropShadow dx="0" dy="10" stdDeviation="10" flood-color="#000000" flood-opacity="0.62"/>
+    </filter>
+    <filter id="lampGlow" x="-80%" y="-80%" width="260%" height="260%">
+      <feGaussianBlur stdDeviation="7" result="blur"/>
+      <feMerge>
+        <feMergeNode in="blur"/>
+        <feMergeNode in="SourceGraphic"/>
+      </feMerge>
+    </filter>
+    <filter id="glyphShadow2" x="-20%" y="-20%" width="140%" height="140%">
+      <feDropShadow dx="0" dy="6" stdDeviation="4" flood-color="#000000" flood-opacity="0.72"/>
+    </filter>
+
+    <clipPath id="cameoClip">
+      <rect x="48" y="48" width="928" height="928" rx="160" ry="160"/>
+    </clipPath>
+    <clipPath id="wingLClip">
+      <polygon points="118,582 308,528 308,734 118,734"/>
+    </clipPath>
+    <clipPath id="wingRClip">
+      <polygon points="906,582 716,528 716,734 906,734"/>
+    </clipPath>
+  </defs>
+
+  <!-- Main Industrial Beveled Squircle Frame -->
+  <g filter="url(#tileShadow2)">
+    <rect x="48" y="48" width="928" height="928" rx="160" ry="160" fill="url(#outerFrame)"/>
+  </g>
+
+  <g clip-path="url(#cameoClip)">
+    <!-- Inner dusty industrial cameo screen -->
+    <rect x="78" y="78" width="868" height="868" rx="134" ry="134" fill="url(#cameoBg)" stroke="#14171C" stroke-width="8"/>
+    <rect x="78" y="78" width="868" height="868" rx="134" ry="134" fill="url(#warmSky)"/>
+
+    <!-- Subtle industrial concrete pad ground -->
+    <polygon points="78,790 946,790 946,946 78,946" fill="#232528" opacity="0.92"/>
+    <line x1="78" y1="790" x2="946" y2="790" stroke="#5A554A" stroke-width="4" opacity="0.65"/>
+    <!-- Concrete expansion seams -->
+    <g stroke="#14161A" stroke-width="4" opacity="0.6">
+      <line x1="250" y1="790" x2="180" y2="946"/>
+      <line x1="512" y1="790" x2="512" y2="946"/>
+      <line x1="774" y1="790" x2="844" y2="946"/>
+    </g>
+
+    <!-- Heavy Industrial Steel Crane Gantry rising from MCV bay (solid steel, NO hologram!) -->
+    <g filter="url(#objShadow)">
+      <!-- Left & Right Hydraulic Diagonal Struts -->
+      <polygon points="244,570 296,570 332,374 282,374" fill="#3B424A" stroke="#181B20" stroke-width="5"/>
+      <polygon points="780,570 728,570 692,374 742,374" fill="#3B424A" stroke="#181B20" stroke-width="5"/>
+      <!-- Shiny hydraulic chrome piston rods -->
+      <rect x="330" y="424" width="22" height="148" fill="#8C96A3" stroke="#22262C" stroke-width="3"/>
+      <rect x="672" y="424" width="22" height="148" fill="#8C96A3" stroke="#22262C" stroke-width="3"/>
+
+      <!-- Solid Crimson-Framed Riveted Steel Tactical Signboard -->
+      <rect x="278" y="138" width="468" height="352" rx="34" fill="url(#raRed)" stroke="#2E0608" stroke-width="9"/>
+      <!-- Inner riveted dark-iron plaque -->
+      <rect x="308" y="168" width="408" height="292" rx="18" fill="url(#plaqueBg)" stroke="#8F98A3" stroke-width="4"/>
+      <!-- Yellow top industrial crane cap bar -->
+      <rect x="384" y="116" width="256" height="32" rx="8" fill="url(#hazardY)" stroke="#2B1D00" stroke-width="5"/>
+      <line x1="416" y1="118" x2="400" y2="146" stroke="#1F2328" stroke-width="10"/>
+      <line x1="472" y1="118" x2="456" y2="146" stroke="#1F2328" stroke-width="10"/>
+      <line x1="528" y1="118" x2="512" y2="146" stroke="#1F2328" stroke-width="10"/>
+      <line x1="584" y1="118" x2="568" y2="146" stroke="#1F2328" stroke-width="10"/>
+      <line x1="640" y1="118" x2="624" y2="146" stroke="#1F2328" stroke-width="10"/>
+
+      <!-- Signboard corner rivets -->
+      <circle cx="334" cy="196" r="10" fill="#0D0F13" opacity="0.72"/><circle cx="334" cy="194" r="8" fill="url(#steelBolt)" stroke="#232830" stroke-width="1.5"/><circle cx="331.8" cy="191.8" r="2.4" fill="#E5E9F0" opacity="0.55"/><circle cx="690" cy="196" r="10" fill="#0D0F13" opacity="0.72"/><circle cx="690" cy="194" r="8" fill="url(#steelBolt)" stroke="#232830" stroke-width="1.5"/><circle cx="687.8" cy="191.8" r="2.4" fill="#E5E9F0" opacity="0.55"/><circle cx="334" cy="436" r="10" fill="#0D0F13" opacity="0.72"/><circle cx="334" cy="434" r="8" fill="url(#steelBolt)" stroke="#232830" stroke-width="1.5"/><circle cx="331.8" cy="431.8" r="2.4" fill="#E5E9F0" opacity="0.55"/><circle cx="690" cy="436" r="10" fill="#0D0F13" opacity="0.72"/><circle cx="690" cy="434" r="8" fill="url(#steelBolt)" stroke="#232830" stroke-width="1.5"/><circle cx="687.8" cy="431.8" r="2.4" fill="#E5E9F0" opacity="0.55"/>
+
+      <!-- Crisp heavy stencil Chinese glyph "文" -->
+      <g filter="url(#glyphShadow2)">
+        <text x="512" y="336"
+              text-anchor="middle"
+              dominant-baseline="middle"
+              font-family="'Microsoft YaHei UI','Microsoft YaHei','SimHei',sans-serif"
+              font-size="252"
+              font-weight="900"
+              fill="url(#stencilGlyph)"
+              stroke="#2E1C00"
+              stroke-width="6"
+              paint-order="stroke fill">文</text>
+      </g>
+    </g>
+
+    <!-- Ground contact shadow beneath MCV -->
+    <ellipse cx="512" cy="842" rx="400" ry="30" fill="#000000" opacity="0.58"/>
+
+    <!-- Chunky Armored Red Alert MCV Chassis -->
+    <g filter="url(#objShadow)">
+      <!-- Left & Right Deployed Outrigger Stabilizer Legs with caution feet -->
+      <path d="M168,722 L100,806 L100,842 L242,842 L252,806 L220,722 Z"
+            fill="url(#armorDark)" stroke="#111418" stroke-width="5" stroke-linejoin="round"/>
+      <rect x="88" y="814" width="160" height="32" rx="6" fill="url(#armorGrey)" stroke="#111418" stroke-width="5"/>
+      <rect x="104" y="824" width="128" height="12" rx="3" fill="url(#hazardY)"/>
+
+      <path d="M856,722 L924,806 L924,842 L782,842 L772,806 L804,722 Z"
+            fill="url(#armorDark)" stroke="#111418" stroke-width="5" stroke-linejoin="round"/>
+      <rect x="776" y="814" width="160" height="32" rx="6" fill="url(#armorGrey)" stroke="#111418" stroke-width="5"/>
+      <rect x="792" y="824" width="128" height="12" rx="3" fill="url(#hazardY)"/>
+
+      <!-- Heavy Lower Tank Treads -->
+      <rect x="218" y="730" width="136" height="116" rx="22" fill="url(#treadIron)" stroke="#101216" stroke-width="6"/>
+      <rect x="670" y="730" width="136" height="116" rx="22" fill="url(#treadIron)" stroke="#101216" stroke-width="6"/>
+      <g stroke="#555E68" stroke-width="7" stroke-linecap="round">
+        <line x1="230" y1="762" x2="342" y2="762"/>
+        <line x1="230" y1="794" x2="342" y2="794"/>
+        <line x1="230" y1="824" x2="342" y2="824"/>
+        <line x1="682" y1="762" x2="794" y2="762"/>
+        <line x1="682" y1="794" x2="794" y2="794"/>
+        <line x1="682" y1="824" x2="794" y2="824"/>
+      </g>
+
+      <!-- Unfolded Left Armored Wing Bay with Hazard Stripes -->
+      <polygon points="118,582 308,528 308,734 118,734"
+               fill="url(#raRedSide)" stroke="#1E0406" stroke-width="6" stroke-linejoin="round"/>
+      <g clip-path="url(#wingLClip)">
+        <rect x="118" y="656" width="190" height="58" fill="#1C1F24"/>
+        <g fill="url(#hazardY)">
+          <polygon points="104,714 152,656 186,656 138,714"/>
+          <polygon points="168,714 216,656 250,656 202,714"/>
+          <polygon points="232,714 280,656 314,656 266,714"/>
+        </g>
+      </g>
+      <circle cx="148" cy="610" r="9" fill="#0D0F13" opacity="0.72"/><circle cx="148" cy="608" r="7" fill="url(#steelBolt)" stroke="#232830" stroke-width="1.5"/><circle cx="146.0" cy="606.0" r="2.1" fill="#E5E9F0" opacity="0.55"/><circle cx="268" cy="574" r="9" fill="#0D0F13" opacity="0.72"/><circle cx="268" cy="572" r="7" fill="url(#steelBolt)" stroke="#232830" stroke-width="1.5"/><circle cx="266.0" cy="570.0" r="2.1" fill="#E5E9F0" opacity="0.55"/>
+
+      <!-- Unfolded Right Armored Wing Bay with Hazard Stripes -->
+      <polygon points="906,582 716,528 716,734 906,734"
+               fill="url(#raRedSide)" stroke="#1E0406" stroke-width="6" stroke-linejoin="round"/>
+      <g clip-path="url(#wingRClip)">
+        <rect x="716" y="656" width="190" height="58" fill="#1C1F24"/>
+        <g fill="url(#hazardY)">
+          <polygon points="710,714 758,656 792,656 744,714"/>
+          <polygon points="774,714 822,656 856,656 808,714"/>
+          <polygon points="838,714 886,656 920,656 872,714"/>
+        </g>
+      </g>
+      <circle cx="876" cy="610" r="9" fill="#0D0F13" opacity="0.72"/><circle cx="876" cy="608" r="7" fill="url(#steelBolt)" stroke="#232830" stroke-width="1.5"/><circle cx="874.0" cy="606.0" r="2.1" fill="#E5E9F0" opacity="0.55"/><circle cx="756" cy="574" r="9" fill="#0D0F13" opacity="0.72"/><circle cx="756" cy="572" r="7" fill="url(#steelBolt)" stroke="#232830" stroke-width="1.5"/><circle cx="754.0" cy="570.0" r="2.1" fill="#E5E9F0" opacity="0.55"/>
+
+      <!-- Central Heavy Armored Cab / MCV Hull -->
+      <polygon points="304,548 720,548 756,604 756,784 704,824 320,824 268,784 268,604"
+               fill="url(#armorGrey)" stroke="#13161A" stroke-width="7" stroke-linejoin="round"/>
+
+      <!-- Crimson armored roof brow -->
+      <polygon points="304,548 720,548 696,606 328,606"
+               fill="url(#raRed)" stroke="#380709" stroke-width="5" stroke-linejoin="round"/>
+
+      <!-- Armored Cab Windshield Slits (tinted warm dark glass) -->
+      <polygon points="354,624 670,624 684,668 340,668"
+               fill="#1C2229" stroke="#111418" stroke-width="5"/>
+      <rect x="364" y="632" width="136" height="28" rx="4" fill="#3B3A32"/>
+      <rect x="524" y="632" width="136" height="28" rx="4" fill="#3B3A32"/>
+      <line x1="378" y1="636" x2="410" y2="656" stroke="#FFFFFF" stroke-opacity="0.2" stroke-width="6" stroke-linecap="round"/>
+      <line x1="538" y1="636" x2="570" y2="656" stroke="#FFFFFF" stroke-opacity="0.2" stroke-width="6" stroke-linecap="round"/>
+
+      <!-- Heavy Armored Radiator Grille & Twin Warm Tungsten Headlights -->
+      <rect x="330" y="688" width="364" height="106" rx="10" fill="#20242A" stroke="#101216" stroke-width="5"/>
+      <!-- Center vertical grille slats -->
+      <g fill="#424952" stroke="#111418" stroke-width="2">
+        <rect x="430" y="704" width="18" height="74" rx="4"/>
+        <rect x="466" y="704" width="18" height="74" rx="4"/>
+        <rect x="502" y="704" width="18" height="74" rx="4"/>
+        <rect x="538" y="704" width="18" height="74" rx="4"/>
+        <rect x="574" y="704" width="18" height="74" rx="4"/>
+      </g>
+      <!-- Twin warm tungsten headlights -->
+      <g filter="url(#lampGlow)">
+        <rect x="350" y="712" width="60" height="34" rx="8" fill="url(#tungsten)" stroke="#4A2E00" stroke-width="3"/>
+        <rect x="614" y="712" width="60" height="34" rx="8" fill="url(#tungsten)" stroke="#4A2E00" stroke-width="3"/>
+      </g>
+      <!-- Heavy steel bumper hazard stripe -->
+      <rect x="352" y="762" width="56" height="16" rx="4" fill="url(#raRed)"/>
+      <rect x="616" y="762" width="56" height="16" rx="4" fill="url(#raRed)"/>
+
+      <circle cx="344" cy="580" r="9" fill="#0D0F13" opacity="0.72"/><circle cx="344" cy="578" r="7" fill="url(#steelBolt)" stroke="#232830" stroke-width="1.5"/><circle cx="342.0" cy="576.0" r="2.1" fill="#E5E9F0" opacity="0.55"/><circle cx="680" cy="580" r="9" fill="#0D0F13" opacity="0.72"/><circle cx="680" cy="578" r="7" fill="url(#steelBolt)" stroke="#232830" stroke-width="1.5"/><circle cx="678.0" cy="576.0" r="2.1" fill="#E5E9F0" opacity="0.55"/><circle cx="304" cy="772" r="9" fill="#0D0F13" opacity="0.72"/><circle cx="304" cy="770" r="7" fill="url(#steelBolt)" stroke="#232830" stroke-width="1.5"/><circle cx="302.0" cy="768.0" r="2.1" fill="#E5E9F0" opacity="0.55"/><circle cx="720" cy="772" r="9" fill="#0D0F13" opacity="0.72"/><circle cx="720" cy="770" r="7" fill="url(#steelBolt)" stroke="#232830" stroke-width="1.5"/><circle cx="718.0" cy="768.0" r="2.1" fill="#E5E9F0" opacity="0.55"/>
+    </g>
+
+    <!-- 4 Corner Frame Rivets on RA2/RA3 steel outer bezel -->
+    <g><circle cx="108" cy="108" r="25" fill="#14171C" opacity="0.82"/><polygon points="100.0,94.1 116.0,94.1 124.0,108.0 116.0,121.9 100.0,121.9 92.0,108.0" fill="url(#steelBolt)" stroke="#181C22" stroke-width="3"/><circle cx="108" cy="108" r="7.0" fill="#22272E" stroke="#6E7885" stroke-width="2"/><line x1="102.6" y1="104.2" x2="113.4" y2="111.8" stroke="#0F1216" stroke-width="4" stroke-linecap="round"/></g>
+    <g><circle cx="916" cy="108" r="25" fill="#14171C" opacity="0.82"/><polygon points="908.0,94.1 924.0,94.1 932.0,108.0 924.0,121.9 908.0,121.9 900.0,108.0" fill="url(#steelBolt)" stroke="#181C22" stroke-width="3"/><circle cx="916" cy="108" r="7.0" fill="#22272E" stroke="#6E7885" stroke-width="2"/><line x1="910.6" y1="104.2" x2="921.4" y2="111.8" stroke="#0F1216" stroke-width="4" stroke-linecap="round"/></g>
+    <g><circle cx="108" cy="916" r="25" fill="#14171C" opacity="0.82"/><polygon points="100.0,902.1 116.0,902.1 124.0,916.0 116.0,929.9 100.0,929.9 92.0,916.0" fill="url(#steelBolt)" stroke="#181C22" stroke-width="3"/><circle cx="108" cy="916" r="7.0" fill="#22272E" stroke="#6E7885" stroke-width="2"/><line x1="102.6" y1="912.2" x2="113.4" y2="919.8" stroke="#0F1216" stroke-width="4" stroke-linecap="round"/></g>
+    <g><circle cx="916" cy="916" r="25" fill="#14171C" opacity="0.82"/><polygon points="908.0,902.1 924.0,902.1 932.0,916.0 924.0,929.9 908.0,929.9 900.0,916.0" fill="url(#steelBolt)" stroke="#181C22" stroke-width="3"/><circle cx="916" cy="916" r="7.0" fill="#22272E" stroke="#6E7885" stroke-width="2"/><line x1="910.6" y1="912.2" x2="921.4" y2="919.8" stroke="#0F1216" stroke-width="4" stroke-linecap="round"/></g>
+
+    <!-- Outer metallic bevel rim -->
+    <rect x="52" y="52" width="920" height="920" rx="156" ry="156" fill="none" stroke="url(#outerFrame)" stroke-width="10"/>
+  </g>
+</svg>

@@ -136,6 +136,46 @@ class TestGuiDialogLayout(unittest.TestCase):
         finally:
             root.destroy()
 
+    def test_dialog_auto_grow_and_bottom_button_pinning(self):
+        import tkinter as tk
+        from tkinter import ttk
+
+        with open(os.path.join(ROOT, "30_src", "gui.py"), "r", encoding="utf-8") as f:
+            gui_src = f.read()
+        self.assertIn("def _fit_dialog_window(self, win: tk.Toplevel, min_w: int, min_h: int, grow_only: bool = False):", gui_src)
+        self.assertGreaterEqual(gui_src.count("grow_only=True"), 3)
+        self.assertGreaterEqual(gui_src.count("btns.pack(side=tk.BOTTOM"), 3)
+
+        try:
+            root = tk.Tk()
+            root.withdraw()
+        except tk.TclError:
+            self.skipTest("Headless environment without display")
+            return
+        try:
+            fake_app = types.SimpleNamespace(root=root)
+            win = tk.Toplevel(root)
+            win.withdraw()
+            frm = ttk.Frame(win, padding=12)
+            frm.pack(fill=tk.BOTH, expand=True)
+            btns = ttk.Frame(frm)
+            btns.pack(side=tk.BOTTOM, fill=tk.X, pady=(8, 0))
+            ttk.Button(btns, text="确定").pack(side=tk.LEFT)
+            msg_var = tk.StringVar(value="短提示")
+            ttk.Label(frm, textvariable=msg_var, wraplength=460, justify=tk.LEFT).pack(anchor=tk.W)
+
+            gui.TranslatorApp._fit_dialog_window(fake_app, win, min_w=500, min_h=240)
+            init_min_w, init_min_h = win.minsize()
+
+            msg_var.set("\n".join(f"动态新增的长提示行 {i}：用于验证窗口会根据新语句自动撑高而不会遮挡底部按钮。" for i in range(12)))
+            gui.TranslatorApp._fit_dialog_window(fake_app, win, min_w=500, min_h=240, grow_only=True)
+            grown_min_w, grown_min_h = win.minsize()
+            self.assertGreaterEqual(grown_min_w, init_min_w)
+            self.assertGreater(grown_min_h, init_min_h)
+            win.destroy()
+        finally:
+            root.destroy()
+
 
 if __name__ == "__main__":
     unittest.main()

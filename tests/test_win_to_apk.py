@@ -297,6 +297,72 @@ class TestWinToApk(unittest.TestCase):
         self.assertIn("Ren'Py", win_to_apk.WIN_TO_APK_EXPERIMENTAL_NOTICE)
         self.assertIn("注入到 APK", win_to_apk.WIN_TO_APK_EXPERIMENTAL_NOTICE)
 
+    def test_ensure_webview_shell_uses_33turbo_first_and_validates_template(self):
+        from unittest import mock
+
+        cache_dir = os.path.join(self.tmp, "shell_cache")
+        turbo_mod = importlib.import_module("30_src.turbo_dl")
+
+        def _fake_turbo_ok(urls, dest, **_kwargs):
+            self.assertEqual(tuple(urls), win_to_apk.SHELL_APK_URLS)
+            os.makedirs(os.path.dirname(dest), exist_ok=True)
+            _make_fake_shell_apk(dest, utf8=True)
+            return True
+
+        with mock.patch.object(turbo_mod, "download_with_33turbo", side_effect=_fake_turbo_ok) as m_turbo, \
+             mock.patch.object(win_to_apk.httpx, "Client", side_effect=AssertionError("Should not fall back to httpx")):
+            got = win_to_apk.ensure_webview_shell_apk(cache_dir=cache_dir)
+            self.assertEqual(m_turbo.call_count, 1)
+            self.assertTrue(os.path.isfile(got))
+            self.assertTrue(win_to_apk.is_valid_shell_template(got))
+
+        # 33Turbo 下载到损坏文件时必须删除 .part 并回退内置通道，且最终报错包含各源详情
+        cache_dir2 = os.path.join(self.tmp, "shell_cache_bad")
+
+        def _fake_turbo_bad(urls, dest, **_kwargs):
+            os.makedirs(os.path.dirname(dest), exist_ok=True)
+            with open(dest, "wb") as f:
+                f.write(b"NOT_AN_APK")
+            return True
+
+        class _FakeResp:
+            def __init__(self, status_code):
+                self.status_code = status_code
+                self.headers = {}
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                return False
+
+            def iter_bytes(self, _n):
+                return iter(())
+
+        class _FakeClient:
+            def __init__(self, **_kwargs):
+                pass
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                return False
+
+            def stream(self, _method, url, **_kwargs):
+                if "ghfast.top" in url:
+                    raise RuntimeError("EOF occurred in violation of protocol")
+                return _FakeResp(404)
+
+        with mock.patch.object(turbo_mod, "download_with_33turbo", side_effect=_fake_turbo_bad), \
+             mock.patch.object(win_to_apk.httpx, "Client", _FakeClient):
+            with self.assertRaises(RuntimeError) as ctx:
+                win_to_apk.ensure_webview_shell_apk(cache_dir=cache_dir2)
+        err_msg = str(ctx.exception)
+        self.assertIn("github.com: HTTP 404", err_msg)
+        self.assertIn("ghfast.top: EOF occurred", err_msg)
+        self.assertFalse(os.path.exists(os.path.join(cache_dir2, win_to_apk.SHELL_APK_FILENAME + ".part")))
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -296,8 +296,8 @@ class TranslatorApp:
             if cur_w < min_w or cur_h < min_h:
                 self.root.geometry(f"{max(cur_w, min_w)}x{max(cur_h, min_h)}")
 
-    def _fit_dialog_window(self, win: tk.Toplevel, min_w: int, min_h: int):
-        """在弹窗控件全部布局完成后，按当前系统 DPI 实际渲染尺寸自动撑开并居中显示，防止文字与按钮被裁切。"""
+    def _fit_dialog_window(self, win: tk.Toplevel, min_w: int, min_h: int, grow_only: bool = False):
+        """在弹窗控件布局完成或动态文本变长时，按当前系统 DPI 实际渲染尺寸自动撑开，防止文字与按钮被裁切。"""
         win.update_idletasks()
         fit_w, fit_h = compute_fitted_window_size(
             win.winfo_reqwidth(),
@@ -307,6 +307,19 @@ class TranslatorApp:
             min_w=min_w,
             min_h=min_h,
         )
+        if grow_only:
+            max_w = max(480, win.winfo_screenwidth() - 60)
+            max_h = max(360, win.winfo_screenheight() - 80)
+            cur_min_w, cur_min_h = win.minsize()
+            new_min_w = min(max(cur_min_w, fit_w), max_w)
+            new_min_h = min(max(cur_min_h, fit_h), max_h)
+            win.minsize(new_min_w, new_min_h)
+            cur_w = win.winfo_width()
+            cur_h = win.winfo_height()
+            if cur_w < new_min_w or cur_h < new_min_h:
+                win.geometry(f"{max(cur_w, new_min_w)}x{max(cur_h, new_min_h)}")
+            return
+
         win.minsize(fit_w, fit_h)
         win.resizable(True, True)
         try:
@@ -768,6 +781,15 @@ class TranslatorApp:
         ttk.Label(r_conc, text="  示例: http://127.0.0.1:11434/v1  |  qwen2.5:7b", style="Sub.TLabel").pack(side=tk.LEFT)
 
         test_lbl_var = tk.StringVar(value="")
+
+        def _refit_api(*_args):
+            try:
+                if win.winfo_exists():
+                    self._fit_dialog_window(win, min_w=640, min_h=380, grow_only=True)
+            except Exception:
+                pass
+
+        test_lbl_var.trace_add("write", _refit_api)
         ttk.Label(frm, textvariable=test_lbl_var, style="Sub.TLabel").pack(anchor=tk.W, pady=(8, 4))
 
         def _test_conn():
@@ -796,7 +818,7 @@ class TranslatorApp:
             win.destroy()
 
         btns = ttk.Frame(frm)
-        btns.pack(fill=tk.X, pady=(10, 0))
+        btns.pack(side=tk.BOTTOM, fill=tk.X, pady=(10, 0))
         ttk.Button(btns, text="测试连通性", command=_test_conn).pack(side=tk.LEFT)
         ttk.Button(btns, text="保存设置", style="Primary.TButton", command=_save_api).pack(side=tk.RIGHT)
         ttk.Button(btns, text="取消", command=win.destroy).pack(side=tk.RIGHT, padx=(0, 6))
@@ -1706,6 +1728,10 @@ class TranslatorApp:
         frm = ttk.Frame(win, padding=14)
         frm.pack(fill=tk.BOTH, expand=True)
 
+        # 先固定底部操作栏，避免动态文案变长时把按钮挤出窗口
+        btns = ttk.Frame(frm)
+        btns.pack(side=tk.BOTTOM, fill=tk.X, pady=(10, 0))
+
         # 1) 源 APK
         apk_var = tk.StringVar(value="")
         info_var = tk.StringVar(value="请选择目标游戏的 .apk 安装包（仅扫描清单，不解压原包）")
@@ -1890,8 +1916,16 @@ class TranslatorApp:
 
         win.protocol("WM_DELETE_WINDOW", _close)
 
-        btns = ttk.Frame(frm)
-        btns.pack(fill=tk.X)
+        def _refit_apk(*_args):
+            try:
+                if win.winfo_exists():
+                    self._fit_dialog_window(win, min_w=680, min_h=380, grow_only=True)
+            except Exception:
+                pass
+
+        info_var.trace_add("write", _refit_apk)
+        st_var.trace_add("write", _refit_apk)
+
         btn_run = ttk.Button(btns, text="开始注入并签名", style="Primary.TButton", command=_start_patch)
         btn_run.pack(side=tk.LEFT)
         ttk.Button(btns, text="关闭", command=_close).pack(side=tk.RIGHT)
@@ -1918,6 +1952,10 @@ class TranslatorApp:
         wrap_w = min(680, max(520, win.winfo_screenwidth() - 180))
         frm = ttk.Frame(win, padding=14)
         frm.pack(fill=tk.BOTH, expand=True)
+
+        # 先固定底部操作栏，避免动态文案/警告变长时把按钮挤出窗口
+        btns = ttk.Frame(frm)
+        btns.pack(side=tk.BOTTOM, fill=tk.X, pady=(10, 0))
 
         ttk.Label(
             frm,
@@ -2158,8 +2196,16 @@ class TranslatorApp:
 
         win.protocol("WM_DELETE_WINDOW", _close)
 
-        btns = ttk.Frame(frm)
-        btns.pack(fill=tk.X)
+        def _refit_win(*_args):
+            try:
+                if win.winfo_exists():
+                    self._fit_dialog_window(win, min_w=700, min_h=470, grow_only=True)
+            except Exception:
+                pass
+
+        info_var.trace_add("write", _refit_win)
+        st_var.trace_add("write", _refit_win)
+
         btn_run = ttk.Button(btns, text="开始转换并签名 APK", style="Primary.TButton", command=_start_convert)
         btn_run.pack(side=tk.LEFT)
         ttk.Button(btns, text="关闭", command=_close).pack(side=tk.RIGHT)

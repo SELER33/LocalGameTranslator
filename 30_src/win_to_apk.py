@@ -576,16 +576,58 @@ def ensure_webview_shell_apk(
         return cached
 
     os.makedirs(cdir, exist_ok=True)
-    last_err = ""
+    tmp_part = cached + ".part"
+
+    # 优先走 33Turbo v1.5.2 静默多连接多镜像加速（零黑窗/零注册表/零驻留）
+    try:
+        from .turbo_dl import download_with_33turbo
+
+        def _turbo_prog(frac: float, txt: str):
+            if progress_cb:
+                progress_cb(0.03 + 0.14 * max(0.0, min(1.0, frac)), txt)
+
+        if download_with_33turbo(
+            SHELL_APK_URLS,
+            tmp_part,
+            expected_sha256=None,
+            threads=8,
+            log_cb=log_cb,
+            progress_cb=_turbo_prog if progress_cb else None,
+            cancel_event=cancel_event,
+        ):
+            if is_valid_shell_template(tmp_part):
+                os.replace(tmp_part, cached)
+                if log_cb:
+                    log_cb(f"[Win转APK] 33Turbo 下载并校验壳模板通过: {cached}")
+                return cached
+            try:
+                os.remove(tmp_part)
+            except OSError:
+                pass
+            if log_cb:
+                log_cb("[安全拦截] 33Turbo 下载的壳模板校验失败，已删除并回退内置通道")
+    except Exception as exc:
+        if os.path.isfile(tmp_part):
+            try:
+                os.remove(tmp_part)
+            except OSError:
+                pass
+        if cancel_event and cancel_event.is_set():
+            raise
+        if log_cb:
+            log_cb(f"[Win转APK] 33Turbo 回退内置通道 ({exc})")
+
+    headers = {"User-Agent": "LocalGameTranslator/1.11"}
+    errors: List[str] = []
     for url in SHELL_APK_URLS:
         if cancel_event and cancel_event.is_set():
             raise RuntimeError("用户已取消下载 WebView 壳模板。")
-        tmp_part = cached + ".part"
+        host = url.split("://", 1)[-1].split("/", 1)[0]
         try:
             if log_cb:
-                log_cb(f"[Win转APK] 正在按需下载轻量化 WebView 壳模板: {url}")
+                log_cb(f"[Win转APK] 正在通过内置通道下载轻量化 WebView 壳模板: {url}")
             with httpx.Client(follow_redirects=True, timeout=httpx.Timeout(30.0, read=60.0)) as client:
-                with client.stream("GET", url) as resp:
+                with client.stream("GET", url, headers=headers) as resp:
                     if resp.status_code != 200:
                         raise RuntimeError(f"HTTP {resp.status_code}")
                     total = int(resp.headers.get("Content-Length") or 0)
@@ -605,7 +647,8 @@ def ensure_webview_shell_apk(
                 log_cb(f"[Win转APK] 壳模板已缓存至: {cached}")
             return cached
         except Exception as exc:
-            last_err = str(exc)
+            msg = f"{host}: {exc}"
+            errors.append(msg)
             if os.path.isfile(tmp_part):
                 try:
                     os.remove(tmp_part)
@@ -613,8 +656,11 @@ def ensure_webview_shell_apk(
                     pass
             if cancel_event and cancel_event.is_set():
                 raise
+            if log_cb:
+                log_cb(f"[Win转APK] 下载源失败 ({msg})，尝试下一源...")
+    detail = " | ".join(errors) if errors else "未知错误"
     raise RuntimeError(
-        f"自动下载 WebView 壳模板失败（最后错误：{last_err}）。\n"
+        f"自动下载 WebView 壳模板失败（各源详情：{detail}）。\n"
         f"请确保最新 GitHub Release 已附带 {SHELL_APK_FILENAME}，或将其手动放入 {cdir} 后重试。"
     )
 

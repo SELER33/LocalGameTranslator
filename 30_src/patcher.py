@@ -1725,7 +1725,7 @@ def format_xunity_dict(changed_map: Dict[str, str]) -> str:
     ]
     emitted_keys: set[str] = set()
     extra_fallbacks: List[Tuple[str, str]] = []
-    regex_rules: List[str] = []
+    regex_candidates: List[Tuple[int, int, str]] = []
     seen_regex_keys: set[str] = set()
 
     def _emit_pair(ek: str, ev: str):
@@ -1751,24 +1751,41 @@ def format_xunity_dict(changed_map: Dict[str, str]) -> str:
             if vi.strip() and vi.strip() != ki.strip():
                 extra_fallbacks.append((ki.strip(), vi.strip()))
 
-        # b) 多行块等行拆行兜底（配合末尾 sr: 分割器自动命中运行时拼接文本；严禁纯数字/膨胀错行污染全局短键）
-        if "\n" in k and "\n" in v:
-            k_lines = k.replace("\r\n", "\n").split("\n")
-            v_lines = v.replace("\r\n", "\n").split("\n")
-            if len(k_lines) == len(v_lines) >= 2:
-                for kl, vl in zip(k_lines, v_lines):
-                    kls, vls = kl.strip(), vl.strip()
-                    if (
-                        kls
-                        and vls
-                        and kls != vls
-                        and _XUNITY_HAS_WORD_RE.search(_XUNITY_RICH_TAG_RE.sub("", kls))
-                        and len(vls) <= max(len(kls) * 3 + 12, 24)
-                    ):
-                        extra_fallbacks.append((kls, vls))
+        # b) 多行块等行拆行兜底 + 短/中多行对白空白折叠兜底（兼容运行时将 " \n" 折成单/双空格）
+        if "\n" in k:
+            k_norm = k.replace("\r\n", "\n")
+            v_norm = v.replace("\r\n", "\n")
+            if "\n" in v_norm:
+                k_lines = k_norm.split("\n")
+                v_lines = v_norm.split("\n")
+                if len(k_lines) == len(v_lines) >= 2:
+                    for kl, vl in zip(k_lines, v_lines):
+                        kls, vls = kl.strip(), vl.strip()
+                        if (
+                            kls
+                            and vls
+                            and kls != vls
+                            and _XUNITY_HAS_WORD_RE.search(_XUNITY_RICH_TAG_RE.sub("", kls))
+                            and len(vls) <= max(len(kls) * 3 + 12, 24)
+                        ):
+                            extra_fallbacks.append((kls, vls))
+            n_lines = k_norm.count("\n") + 1
+            if 2 <= n_lines <= 4 and len(k_norm) <= 600:
+                v_parts = [ln.strip() for ln in v_norm.split("\n") if ln.strip()]
+                if v_parts:
+                    v_join_sep = "" if re.search(r"[\u4e00-\u9fff]", v_norm) else " "
+                    v_joined = v_join_sep.join(v_parts)
+                    k_1sp = re.sub(r"[ \t]*\n[ \t]*", " ", k_norm).strip()
+                    if k_1sp and k_1sp != k and k_1sp != v_joined:
+                        extra_fallbacks.append((k_1sp, v_joined))
+                    if " \n" in k_norm:
+                        k_2sp = re.sub(r" \n[ \t]*", "  ", k_norm)
+                        k_2sp = re.sub(r"[ \t]*\n[ \t]*", " ", k_2sp).strip()
+                        if k_2sp and k_2sp != k_1sp and k_2sp != k and k_2sp != v_joined:
+                            extra_fallbacks.append((k_2sp, v_joined))
 
         # c) 短冒号标签动态正则兜底（同时兼容 "Highest score: " 与末尾带富文本的 "Selected: <color=yellow>"）
-        if len(regex_rules) < 600 and "\n" not in k:
+        if "\n" not in k:
             k_s = k.strip()
             v_s = v.strip()
             plain_k = _XUNITY_RICH_TAG_RE.sub("", k_s).strip()
@@ -1799,17 +1816,40 @@ def format_xunity_dict(changed_map: Dict[str, str]) -> str:
                     pat_esc = pat.replace("=", "\\=").replace('"', '\\"').replace("\r", "\\r").replace("\n", "\\n")
                     val_esc = escape_xunity_str(r_val)
                     # 使用递归分割器 sr: 而非 r:，确保左侧标签和右侧动态值（如 Species: Centaur / Max: Medium）均被翻译
-                    regex_rules.append(f'sr:"{pat_esc}"={val_esc}$1')
+                    regex_candidates.append((len(k_words), len(r_key), f'sr:"{pat_esc}"={val_esc}$1'))
 
     for fk, fv in extra_fallbacks:
         _emit_pair(fk, fv)
 
+    regex_candidates.sort(key=lambda item: (item[0], item[1]))
+    regex_rules = [rule for _wc, _ln, rule in regex_candidates[:1500]]
+
     if emitted_keys:
         lines.append("")
-        lines.append("// Multi-line & multi-column runtime concatenation splitters")
+        lines.append("// Inline rich-text, quote, multi-line & UI dynamic splitters")
+        # 1) Raw inline <color=...> splitters FIRST so \n inside <color> is never split across tags
+        lines.append(r'sr:"^([^\n]+?)(<color=[^>\n]+>[\s\S]+?</color>)([\s\S]*)$"=$1$2$3')
+        lines.append(r'sr:"^(<color=[^>\n]+>[\s\S]+?</color>)([^\n]+)$"=$1$2')
+        # 2) Multi-line splitters
         lines.append(r'sr:"^([^\n]+)\n\n([\s\S]+)$"=$1\n\n$2')
         lines.append(r'sr:"^([^\n]+)\n([\s\S]+)$"=$1\n$2')
-        lines.append(r'sr:"^([^\n]+?)\s{2,}([^\n]+)$"=$1  $2')
+        # 3) XUnity RichTextParser placeholder ({{A}}, {{B}}...) & raw inline <b>...</b> splitters
+        lines.append(r'sr:"^([^\n]+?)(\{\{[A-Z]+\}\})([^\n]*)$"=$1$2$3')
+        lines.append(r'sr:"^(\{\{[A-Z]+\}\})([^\n]+)$"=$1$2')
+        lines.append(r'sr:"^([^\n]+?)(<b>[^<\n]+</b>)([^\n]*)$"=$1$2$3')
+        lines.append(r'sr:"^(<b>[^<\n]+</b>)([^\n]+)$"=$1$2')
+        # 4) Outer double-quote dialogue unwrapper (handles quoted spoken lines)
+        lines.append(r'sr:"^\"([\s\S]+)\"$"="$1"')
+        # 5) Multi-space column splitter (never splits English prose after . / ! / ?)
+        lines.append(r'sr:"^([^\n.!?]+?)\s{2,}([^\n]+)$"=$1  $2')
+        # 6) Shop item quantity suffix splitter (e.g. ManaPotion x3, Net x1)
+        lines.append(r'sr:"^([^\n]+?)\s+([x×]\d+)$"=$1 $2')
+        # 7) Parenthetical cost/bonus/status splitters (e.g. Learn trait (20 sta), Ritual (+0), Mouth(Bad))
+        lines.append(r'sr:"^([^\n(]+?)\s*(\([+\-]?\d[\d.,%a-zA-Z\s]{0,12}\))$"=$1 $2')
+        lines.append(r'sr:"^([^\n(]+?)\(([A-Z][a-z]{1,16})\)$"=$1($2)')
+        lines.append(r'sr:"^\(([A-Z][a-z]{1,16})\)$"=($1)')
+        # 8) Space-joined TitleCase-only trait/tag lists (2-5 TitleCase words, no lowercase/punctuation)
+        lines.append(r'sr:"^([A-Z][a-z]{2,18})\s+([A-Z][a-z]{2,18}(?:\s+[A-Z][a-z]{2,18}){0,3})$"=$1 $2')
 
     if regex_rules:
         lines.append("")

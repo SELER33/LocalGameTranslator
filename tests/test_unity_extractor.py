@@ -545,6 +545,58 @@ class TestUnityNativeExtractor(unittest.TestCase):
         self.assertNotIn("設定項目\n3c0e1fc7-752c-4176-b795-ea2acc2d8dbc", found)
         self.assertNotIn("3c0e1fc7-752c-4176-b795-ea2acc2d8dbc", found)
 
+    def test_pascal_case_game_terms_and_tech_blacklist(self):
+        for term in (
+            "HealthPotion",
+            "StrongHealthPotion",
+            "ManaAmulet",
+            "LeatherArmor",
+            "DancerOutfit",
+            "DrainPowder",
+            "SparkPowder",
+            "LeatherGloves",
+            "WaterPotion",
+            "PoisonTongue",
+        ):
+            self.assertTrue(
+                unity_extractor.is_unity_translatable_text(term, strict_code_strings=False),
+                f"Expected MonoBehaviour game term accepted: {term}",
+            )
+            self.assertFalse(
+                unity_extractor.is_unity_translatable_text(term, strict_code_strings=True),
+                f"Expected strict code-heap rejection: {term}",
+            )
+        for tech in (
+            "MainMenuCanvas",
+            "AudioManager",
+            "ButtonController",
+            "PlayerTransform",
+            "ScrollView",
+            "ShaderGraph",
+            "CameraController",
+        ):
+            self.assertFalse(
+                unity_extractor.is_unity_translatable_text(tech, strict_code_strings=False),
+                f"Expected tech identifier rejected: {tech}",
+            )
+
+    def test_emit_code_string_rich_text_short_labels(self):
+        emitted = []
+        unity_extractor._emit_code_string("<color=#FFAA00><b>Craft</b> item (", emitted.append)
+        self.assertIn("Craft item", emitted)
+        self.assertIn("Craft", emitted)
+        self.assertIn("item", emitted)
+
+        emitted2 = []
+        unity_extractor._emit_code_string("<color=#55FF55><b>Upgrade</b> hero (", emitted2.append)
+        self.assertIn("Upgrade hero", emitted2)
+        self.assertIn("Upgrade", emitted2)
+        self.assertIn("hero", emitted2)
+
+        emitted3 = []
+        unity_extractor._emit_code_string("\nRank: <b>", emitted3.append)
+        self.assertIn("Rank:", emitted3)
+
 
 if __name__ == "__main__":
     unittest.main()

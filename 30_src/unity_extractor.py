@@ -151,6 +151,67 @@ _CODE_IDENT_RE = re.compile(
     r")$"
 )
 
+# 2~3 词 PascalCase 游戏道具/技能名（仅在 MonoBehaviour 等非代码堆资产中放行，且严禁命中引擎/UI 技术词）
+_PASCAL_GAME_TERM_RE = re.compile(r"^[A-Z][a-z]{2,14}(?:[A-Z][a-z]{2,14}){1,2}$")
+_PASCAL_HUMP_RE = re.compile(r"[A-Z][a-z]+")
+_PASCAL_TECH_HUMPS = frozenset({
+    "canvas", "panel", "button", "slider", "toggle", "text", "image", "sprite",
+    "shader", "material", "mesh", "camera", "light", "audio", "sound", "anim",
+    "animator", "controller", "manager", "handler", "system", "service", "helper",
+    "util", "config", "setting", "settings", "data", "info", "state", "event",
+    "events", "trigger", "collider", "rigidbody", "transform", "rect", "layout",
+    "group", "scroll", "scrollbar", "view", "viewport", "content", "container",
+    "holder", "root", "node", "object", "prefab", "asset", "assets", "scene",
+    "menu", "window", "dialog", "popup", "tooltip", "header", "footer",
+    "background", "foreground", "border", "frame", "icon", "mask", "outline",
+    "gradient", "particle", "renderer", "filter", "input", "mouse", "touch",
+    "key", "axis", "debug", "test", "mock", "editor", "script", "component",
+    "behaviour", "module", "plugin", "loader", "cache", "pool", "factory",
+    "builder", "parser", "writer", "reader", "client", "server", "socket",
+    "stream", "buffer", "queue", "stack", "list", "dict", "map", "set", "array",
+    "table", "grid", "cell", "row", "column", "slot", "bar", "fill", "handle",
+    "area", "zone", "point", "target", "source", "base", "default", "main",
+    "sub", "temp", "tmp", "prev", "top", "bottom", "left", "right", "center",
+    "middle", "upper", "lower", "open", "close", "show", "hide", "enable",
+    "disable", "click", "hover", "focus", "blur", "select", "drag", "drop",
+    "resize", "move", "rotate", "fade", "tween", "ease", "color", "font",
+    "style", "theme", "layer", "tag", "name", "value", "index", "count", "size",
+    "width", "height", "depth", "min", "max", "check", "flag", "mode", "type",
+    "kind", "class", "enum", "struct", "field", "prop", "method", "func",
+    "action", "callback", "listener", "observer", "notifier", "provider",
+    "resolver", "registry", "store", "repo", "model", "entity", "record",
+    "entry", "log", "error", "warn", "trace", "assert", "verify", "valid",
+    "init", "setup", "reset", "clear", "flush", "sync", "async", "task", "job",
+    "thread", "lock", "signal", "timer", "clock", "tick", "update", "fixed",
+    "late", "awake", "destroy", "create", "delete", "add", "remove", "get",
+    "find", "load", "save", "read", "send", "recv", "query", "search", "sort",
+    "match", "split", "join", "format", "parse", "encode", "decode", "hash",
+    "sign", "encrypt", "decrypt", "compress", "pack", "mount", "bind", "attach",
+    "connect", "push", "pop", "slice", "merge", "diff", "clone", "copy", "swap",
+    "invert", "flip", "mirror", "wrap", "clamp", "lerp", "smooth", "step",
+    "noise", "random", "seed", "math", "vec", "mat", "quat", "ray", "hit",
+    "cast", "box", "sphere", "capsule", "plane", "line", "curve", "spline",
+    "nav", "obstacle", "link", "unity", "sdf", "atlas", "preset", "profile",
+    "volume", "post", "process", "pipeline", "render", "baked", "realtime",
+    "skybox", "lightmap", "probe", "fog", "clip", "track", "timeline", "blend",
+    "bone", "rig", "skin", "avatar", "physics", "joint", "wheel", "terrain",
+    "navmesh", "dropdown", "checkbox", "radio", "tab", "tabs", "page", "pager",
+    "badge", "label", "title", "caption", "prompt", "alert", "toast", "modal",
+    "drawer", "sidebar", "toolbar", "navbar", "statusbar", "overlay",
+    "backdrop", "spacer", "divider", "separator", "wrapper", "card", "cursor",
+    "pointer", "hotkey", "shortcut", "pref", "prefs", "player",
+})
+
+
+def _is_pascal_game_term(s: str) -> bool:
+    if not _PASCAL_GAME_TERM_RE.match(s):
+        return False
+    return not any(h.lower() in _PASCAL_TECH_HUMPS for h in _PASCAL_HUMP_RE.findall(s))
+
+
+_RICH_INNER_WORD_RE = re.compile(r"<(?:b|color=[^>\n]+)>([A-Z][a-z]{2,16})</(?:b|color)>", re.I)
+_RICH_TRAILING_NOUN_RE = re.compile(r"</b>\s+([a-z]{3,16})\s*\($", re.I)
+
 # 含自然语言特征的判断：CJK/假名/谚文/西里尔，或包含空格的多词拉丁句子，或首字母大写的普通英文词/带标点短语
 _NON_LATIN_HUMAN_RE = re.compile(r"[\u3040-\u30ff\u4e00-\u9fff\uac00-\ud7af\u0400-\u04ff]")
 _LATIN_WORD_RE = re.compile(r"[A-Za-z]{2,}")
@@ -202,11 +263,12 @@ def is_unity_translatable_text(text: str, strict_code_strings: bool = False) -> 
         # 含中日韩/俄文字符：排除明显单字垃圾
         return len(plain_s) >= 2
 
-    # 纯拉丁字母文本（豁免 Confirm/Start 等双词斜杠按钮、-Other- 分区标题及 LustDamage: 属性冒号标签）
+    # 纯拉丁字母文本（豁免 Confirm/Start 等双词斜杠按钮、-Other- 分区标题、LustDamage: 属性冒号标签及非技术 2~3 词 PascalCase 道具/技能名）
     is_slash_ui = bool(_SLASH_UI_LABEL_RE.match(plain_s))
     is_hyphen_hdr = bool(_HYPHEN_HEADER_RE.match(plain_s))
     is_colon_stat = bool(_COLON_STAT_LABEL_RE.match(plain_s))
-    if not (is_slash_ui or is_hyphen_hdr or is_colon_stat) and _CODE_IDENT_RE.match(plain_s):
+    is_pascal_game = (not strict_code_strings) and _is_pascal_game_term(plain_s)
+    if not (is_slash_ui or is_hyphen_hdr or is_colon_stat or is_pascal_game) and _CODE_IDENT_RE.match(plain_s):
         return False
     words = _LATIN_WORD_RE.findall(plain_s)
     if not words:
@@ -233,12 +295,13 @@ def is_unity_translatable_text(text: str, strict_code_strings: bool = False) -> 
             return False
         return True
 
-    # MonoBehaviour / TextAsset 文本：允许单词 UI 标签、双词斜杠按钮、短横线标题、编号按钮、冒号数值与括号时长/倍率标签
+    # MonoBehaviour / TextAsset 文本：允许单词 UI 标签、双词斜杠按钮、短横线标题、编号按钮、冒号数值、括号时长/倍率标签与 2~3 词 PascalCase 道具/技能名
     if len(words) == 1:
         if not (
             re.match(r"^[A-Z][a-z]{2,18}[.!?…:]*$", plain_s)
             or is_colon_stat
             or is_hyphen_hdr
+            or is_pascal_game
             or _NUMBERED_UI_LABEL_RE.match(plain_s)
             or _PAREN_UNIT_LABEL_RE.match(plain_s)
         ):
@@ -866,11 +929,31 @@ def _rva_to_offset(rva: int, sections: List[Tuple[int, int, int, int]]) -> int |
 
 
 def _emit_code_string(s: str, add_fn: Callable[[str], None]) -> int:
-    """将代码堆中通过校验的字符串及其按行拆分的独立子行一并写入词典源（兼容运行时拼接文本）。"""
+    """将代码堆中通过校验的字符串及其按行拆分的独立子行、富文本剥离短标签一并写入词典源（兼容运行时拼接文本）。"""
     add_fn(s)
     st = s.strip()
     if st and st != s and is_unity_translatable_text(st, strict_code_strings=True):
         add_fn(st)
+    if _UNITY_RICH_TAG_RE.search(s):
+        plain_clean = _UNITY_RICH_TAG_RE.sub("", s).strip()
+        if plain_clean:
+            if plain_clean.endswith("("):
+                plain_no_paren = plain_clean.rstrip(" \t(").strip()
+                if plain_no_paren and plain_no_paren != st and is_unity_translatable_text(plain_no_paren, strict_code_strings=True):
+                    add_fn(plain_no_paren)
+            elif plain_clean != s and plain_clean != st and is_unity_translatable_text(plain_clean, strict_code_strings=True):
+                add_fn(plain_clean)
+            if len(plain_clean) <= 36 and "\n" not in plain_clean:
+                for m_word in _RICH_INNER_WORD_RE.finditer(s):
+                    word = m_word.group(1)
+                    if word and word.lower() not in _ENUM_SENTINEL_SKIP:
+                        add_fn(word)
+                if plain_clean.endswith("("):
+                    m_noun = _RICH_TRAILING_NOUN_RE.search(st)
+                    if m_noun:
+                        noun = m_noun.group(1).lower()
+                        if noun not in _ENUM_SENTINEL_SKIP:
+                            add_fn(noun)
     if "\n" in s:
         for ln in s.replace("\r\n", "\n").split("\n"):
             lns = ln.strip()

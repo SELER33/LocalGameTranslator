@@ -593,7 +593,7 @@ def build_offline_xunity_ini(
         "TextGetterCompatibilityMode=True\n"
         "EnableTranslationScoping=True\n"
         "ReloadTranslationsOnFileChange=False\n"
-        "MaxTextParserRecursion=15\n"
+        "MaxTextParserRecursion=40\n"
         "CacheRegexLookups=True\n"
         "CacheRegexPatternResults=True\n"
     )
@@ -769,7 +769,7 @@ def install_unity_runtime_and_config(
                     "ForceUIResizing": "False",
                     "TextGetterCompatibilityMode": "True",
                     "ReloadTranslationsOnFileChange": "False",
-                    "MaxTextParserRecursion": "15",
+                    "MaxTextParserRecursion": "40",
                     "CacheRegexLookups": "True",
                     "CacheRegexPatternResults": "True",
                 },

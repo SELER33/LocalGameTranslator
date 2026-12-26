@@ -234,30 +234,84 @@ class TestUnityRuntimeAndHeitiFonts(unittest.TestCase):
 
     def test_xunity_dict_rich_text_regex_splitters_and_ini_recursion(self):
         ini = unity_runtime.build_offline_xunity_ini(from_lang="en")
-        self.assertIn("MaxTextParserRecursion=15", ini)
+        self.assertIn("MaxTextParserRecursion=40", ini)
         self.assertIn("CacheRegexLookups=True", ini)
         self.assertIn("CacheRegexPatternResults=True", ini)
 
-        txt = patcher.format_xunity_dict({
+        src = {
             "<color=yellow>Recommended for beginners</color>": "<color=yellow>推荐新手使用</color>",
             "Title Line\nSecond Line": "标题行\n第二行",
+            "First sentence. \nSecond sentence.": "第一句话。\n第二句话。",
             "Highest score: ": "最高得分：",
             "Energy: 3/5\n+30%": "能量值：3/5\n+30%的能量值",
             "4": "4.",
             "Selected: <color=yellow>": "已选择：<color=yellow>",
             'r:"^OldRule:\\s*([^\\n]+)$"': 'r:“旧规则：$1”',
-        })
+        }
+        # 添加超过 600 条长冒号句子，验证短冒号标签优先保留且上限提升至 1500
+        for i in range(650):
+            src[f"Alpha Beta Gamma Delta_{i}:"] = f"长句标签_{i}："
+        src["Stat:"] = "属性："
+        txt = patcher.format_xunity_dict(src)
+
         self.assertNotIn("OldRule", txt)
         self.assertIn("Recommended for beginners=推荐新手使用", txt)
         self.assertIn("Title Line=标题行", txt)
         self.assertIn("Second Line=第二行", txt)
+        self.assertIn("First sentence. Second sentence.=第一句话。第二句话。", txt)
+        self.assertIn("First sentence.  Second sentence.=第一句话。第二句话。", txt)
         self.assertNotIn("\n+30%=", txt)
         self.assertNotIn("\n4=4.", txt)
         self.assertIn(r'sr:"^Highest score:\s*([^\n]+)$"=最高得分：$1', txt)
         self.assertIn(r'sr:"^Selected:\s*([^\n]+)$"=已选择：$1', txt)
+        self.assertIn(r'sr:"^Stat:\s*([^\n]+)$"=属性：$1', txt)
+        self.assertIn(r'sr:"^([^\n]+?)(<color=[^>\n]+>[\s\S]+?</color>)([\s\S]*)$"=$1$2$3', txt)
+        self.assertIn(r'sr:"^(<color=[^>\n]+>[\s\S]+?</color>)([^\n]+)$"=$1$2', txt)
         self.assertIn(r'sr:"^([^\n]+)\n\n([\s\S]+)$"=$1\n\n$2', txt)
         self.assertIn(r'sr:"^([^\n]+)\n([\s\S]+)$"=$1\n$2', txt)
-        self.assertIn(r'sr:"^([^\n]+?)\s{2,}([^\n]+)$"=$1  $2', txt)
+        self.assertIn(r'sr:"^([^\n]+?)(\{\{[A-Z]+\}\})([^\n]*)$"=$1$2$3', txt)
+        self.assertIn(r'sr:"^(\{\{[A-Z]+\}\})([^\n]+)$"=$1$2', txt)
+        self.assertIn(r'sr:"^([^\n]+?)(<b>[^<\n]+</b>)([^\n]*)$"=$1$2$3', txt)
+        self.assertIn(r'sr:"^(<b>[^<\n]+</b>)([^\n]+)$"=$1$2', txt)
+        self.assertIn(r'sr:"^\"([\s\S]+)\"$"="$1"', txt)
+        self.assertIn(r'sr:"^([^\n.!?]+?)\s{2,}([^\n]+)$"=$1  $2', txt)
+        self.assertIn(r'sr:"^([^\n]+?)\s+([x×]\d+)$"=$1 $2', txt)
+        self.assertIn(r'sr:"^([^\n(]+?)\s*(\([+\-]?\d[\d.,%a-zA-Z\s]{0,12}\))$"=$1 $2', txt)
+        self.assertIn(r'sr:"^([^\n(]+?)\(([A-Z][a-z]{1,16})\)$"=$1($2)', txt)
+        self.assertIn(r'sr:"^\(([A-Z][a-z]{1,16})\)$"=($1)', txt)
+        self.assertIn(r'sr:"^([A-Z][a-z]{2,18})\s+([A-Z][a-z]{2,18}(?:\s+[A-Z][a-z]{2,18}){0,3})$"=$1 $2', txt)
+
+        # 验证所有 sr: 正则均合法且顺序/匹配符合预期
+        import re as _re
+        sr_lines = [ln for ln in txt.splitlines() if ln.startswith('sr:"')]
+        self.assertGreater(len(sr_lines), 650)
+        # 短标签 Stat: 必须排在 Alpha Beta Gamma Delta_* 之前
+        self.assertLess(
+            sr_lines.index(r'sr:"^Stat:\s*([^\n]+)$"=属性：$1'),
+            next(i for i, l in enumerate(sr_lines) if "Alpha Beta Gamma Delta_" in l),
+        )
+        for ln in sr_lines:
+            m_pat = _re.match(r'^sr:"((?:\\.|[^"])*)"=', ln)
+            self.assertIsNotNone(m_pat, f"Bad sr line: {ln}")
+            pat = m_pat.group(1).replace('\\"', '"').replace("\\=", "=")
+            _re.compile(pat)
+
+        # 精确验证关键规则行为
+        col_re = _re.compile(r'^([^\n.!?]+?)\s{2,}([^\n]+)$')
+        self.assertIsNone(col_re.match("First sentence.  Second sentence"))
+        self.assertIsNotNone(col_re.match("Strength: 4   Magic: 0"))
+
+        cost_re = _re.compile(r'^([^\n(]+?)\s*(\([+\-]?\d[\d.,%a-zA-Z\s]{0,12}\))$')
+        self.assertEqual(cost_re.match("Learn skill (20 sta)").groups(), ("Learn skill", "(20 sta)"))
+        self.assertEqual(cost_re.match("Ritual (+0)").groups(), ("Ritual", "(+0)"))
+
+        qty_re = _re.compile(r'^([^\n]+?)\s+([x×]\d+)$')
+        self.assertEqual(qty_re.match("HealthPotion x3").groups(), ("HealthPotion", "x3"))
+
+        trait_re = _re.compile(r'^([A-Z][a-z]{2,18})\s+([A-Z][a-z]{2,18}(?:\s+[A-Z][a-z]{2,18}){0,3})$')
+        self.assertEqual(trait_re.match("Agile Brave").groups(), ("Agile", "Brave"))
+        self.assertEqual(trait_re.match("Agile Brave Loyal").groups(), ("Agile", "Brave Loyal"))
+        self.assertIsNone(trait_re.match("Hello world"))
 
     def test_safe_extract_zip_blocks_zip_slip(self):
         bad_zip = os.path.join(self.tmp, "evil.zip")

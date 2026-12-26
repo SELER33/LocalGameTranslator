@@ -19,6 +19,7 @@ import secrets
 import struct
 import tempfile
 import zipfile
+import zlib
 from dataclasses import dataclass, field
 from typing import Any, Callable, Dict, List, Optional, Set, Tuple
 
@@ -39,6 +40,11 @@ CHUNK_SIZE = 1024 * 1024  # 1 MiB (APK v2 spec)
 
 _SHA256_DIGEST_INFO_PREFIX = bytes.fromhex("3031300d060960864801650304020105000420")
 _ZIP_ALIGN_EXTRA_ID = 0xD935  # Android zipalign padding extra header ID
+
+# Android 单 APK（v2 签名规范禁止 ZIP64）的真实 32 位无符号格式上限
+ANDROID_APK_MAX_ENTRIES = 65535
+ANDROID_APK_MAX_U32 = 0xFFFFFFFF
+ANDROID_APK_SIG_RESERVE = 2 * 1024 * 1024  # 为 v2 签名块 + EOCD 预留 2 MiB
 
 _PACKER_SO_NAMES = (
     "libjiagu.so",
@@ -548,14 +554,182 @@ def _build_v1_signatures(entry_digests: List[Tuple[str, str]], signer: ApkSigner
     return mf_bytes, sf_bytes, rsa_bytes
 
 
+def _dos_date_time(dt: Tuple[int, int, int, int, int, int]) -> Tuple[int, int]:
+    year, month, day, hour, minute, second = dt
+    year = max(1980, min(2107, int(year)))
+    dos_time = (int(hour) << 11) | (int(minute) << 5) | (int(second) // 2)
+    dos_date = ((year - 1980) << 9) | (int(month) << 5) | int(day)
+    return dos_time & 0xFFFF, dos_date & 0xFFFF
+
+
+class _AlignedApkZipWriter:
+    """纯 Python 标准 32 位无符号流式 ZIP 写入器（对齐 Android APK v2 规范：上限 ~3.95 GB / 65,535 文件，绝不写入 ZIP64 记录）。"""
+
+    def __init__(self, path: str):
+        self._fp = open(path, "wb")
+        self._entries: List[Tuple[int, int, int, int, int, int, int, int, bytes, int]] = []
+        self._closed = False
+
+    def __enter__(self) -> "_AlignedApkZipWriter":
+        return self
+
+    def __exit__(self, _exc_type, _exc, _tb):
+        self.close()
+        return False
+
+    def write_entry(
+        self,
+        arcname: str,
+        data: bytes,
+        compress_type: int,
+        date_time: Tuple[int, int, int, int, int, int] = (1980, 1, 1, 0, 0, 0),
+        external_attr: int = 0o644 << 16,
+    ):
+        if len(self._entries) >= ANDROID_APK_MAX_ENTRIES:
+            raise RuntimeError(
+                f"文件数量超出 Android 单 APK 物理硬上限（{ANDROID_APK_MAX_ENTRIES:,} 个条目，标准 32 位 ZIP 不支持 ZIP64）。"
+            )
+        if any(ord(ch) > 127 for ch in arcname):
+            name_bytes = arcname.encode("utf-8")
+            flag_bits = 0x0800
+        else:
+            name_bytes = arcname.encode("ascii")
+            flag_bits = 0
+
+        uncomp_size = len(data)
+        if uncomp_size > ANDROID_APK_MAX_U32:
+            raise RuntimeError(f"单个文件体积超过 4 GB 上限：{arcname}")
+
+        crc = zlib.crc32(data) & 0xFFFFFFFF
+        if compress_type == zipfile.ZIP_DEFLATED:
+            comp_obj = zlib.compressobj(zlib.Z_DEFAULT_COMPRESSION, zlib.DEFLATED, -15)
+            payload = comp_obj.compress(data) + comp_obj.flush()
+            method = zipfile.ZIP_DEFLATED
+        else:
+            payload = data
+            method = zipfile.ZIP_STORED
+
+        comp_size = len(payload)
+        lfh_offset = self._fp.tell()
+        extra = b""
+        if method == zipfile.ZIP_STORED:
+            align = 4096 if arcname.lower().endswith(".so") else 4
+            base_data_off = lfh_offset + 30 + len(name_bytes)
+            pad = (align - (base_data_off % align)) % align
+            if 0 < pad < 4:
+                pad += align
+            if pad >= 4:
+                extra = struct.pack("<HH", _ZIP_ALIGN_EXTRA_ID, pad - 4) + (b"\x00" * (pad - 4))
+
+        end_offset = lfh_offset + 30 + len(name_bytes) + len(extra) + comp_size
+        if lfh_offset > ANDROID_APK_MAX_U32 or end_offset > ANDROID_APK_MAX_U32 - ANDROID_APK_SIG_RESERVE:
+            raise RuntimeError(
+                "打包体积超出 Android 单 APK 格式上限（标准 32 位 ZIP / v2 签名上限约 3.95 GB，不支持 ZIP64），"
+                "请先精简或压缩游戏内的视频/音频/贴图资源后再试。"
+            )
+
+        dos_time, dos_date = _dos_date_time(date_time)
+        # Local File Header (30B)
+        self._fp.write(
+            struct.pack(
+                "<IHHHHHIIIHH",
+                0x04034B50,
+                20,  # version needed
+                flag_bits,
+                method,
+                dos_time,
+                dos_date,
+                crc,
+                comp_size,
+                uncomp_size,
+                len(name_bytes),
+                len(extra),
+            )
+        )
+        self._fp.write(name_bytes)
+        if extra:
+            self._fp.write(extra)
+        if payload:
+            self._fp.write(payload)
+
+        self._entries.append(
+            (flag_bits, method, dos_time, dos_date, crc, comp_size, uncomp_size, lfh_offset, name_bytes, external_attr)
+        )
+
+    def _finish_cd_and_eocd(self, cd_offset_override: Optional[int] = None) -> bytes:
+        cd_buf = bytearray()
+        for flag_bits, method, dos_time, dos_date, crc, comp_size, uncomp_size, lfh_offset, name_bytes, external_attr in self._entries:
+            cd_buf.extend(
+                struct.pack(
+                    "<IHHHHHHIIIHHHHHII",
+                    0x02014B50,
+                    20,  # version made by
+                    20,  # version needed
+                    flag_bits,
+                    method,
+                    dos_time,
+                    dos_date,
+                    crc,
+                    comp_size,
+                    uncomp_size,
+                    len(name_bytes),
+                    0,  # extra length in CD
+                    0,  # comment length
+                    0,  # disk number start
+                    0,  # internal file attrs
+                    external_attr & 0xFFFFFFFF,
+                    lfh_offset,
+                )
+            )
+            cd_buf.extend(name_bytes)
+
+        cd_offset = self._fp.tell() if cd_offset_override is None else cd_offset_override
+        cd_size = len(cd_buf)
+        if (
+            cd_offset > ANDROID_APK_MAX_U32 - ANDROID_APK_SIG_RESERVE
+            or cd_size > ANDROID_APK_MAX_U32
+            or cd_offset + cd_size > ANDROID_APK_MAX_U32 - ANDROID_APK_SIG_RESERVE
+        ):
+            raise RuntimeError(
+                "打包后中央目录超出 Android 单 APK 4 GB 格式上限（约 3.95 GB），不支持 ZIP64。"
+            )
+        n_entries = len(self._entries)
+        eocd = struct.pack(
+            "<IHHHHIIH",
+            0x06054B50,
+            0,
+            0,
+            n_entries,
+            n_entries,
+            cd_size,
+            cd_offset,
+            0,
+        )
+        return bytes(cd_buf) + eocd
+
+    def close(self):
+        if self._closed:
+            return
+        self._closed = True
+        try:
+            if not self._fp.closed:
+                tail = self._finish_cd_and_eocd()
+                self._fp.write(tail)
+        finally:
+            self._fp.close()
+
+
 def _write_aligned_zip_entry(
-    zf: zipfile.ZipFile,
+    zf: Any,
     arcname: str,
     data: bytes,
     compress_type: int,
     date_time: Tuple[int, int, int, int, int, int] = (1980, 1, 1, 0, 0, 0),
     external_attr: int = 0o644 << 16,
 ):
+    if hasattr(zf, "write_entry"):
+        zf.write_entry(arcname, data, compress_type, date_time=date_time, external_attr=external_attr)
+        return
     zi = zipfile.ZipInfo(filename=arcname, date_time=date_time)
     zi.compress_type = compress_type
     zi.external_attr = external_attr
@@ -659,8 +833,10 @@ def sign_apk_v2(unsigned_apk_path: str, out_apk_path: str, signer: ApkSigner):
     with open(unsigned_apk_path, "rb") as fp:
         eocd_pos, eocd_bytes = _find_zip_eocd(fp, file_size)
         cd_size, cd_offset = struct.unpack_from("<II", eocd_bytes, 12)
-        if cd_offset + cd_size != eocd_pos:
-            raise ValueError("ZIP 中央目录偏移异常，无法安全注入 v2 签名块。")
+        if cd_offset == ANDROID_APK_MAX_U32 or cd_size == ANDROID_APK_MAX_U32 or cd_offset + cd_size != eocd_pos:
+            raise ValueError(
+                "APK 触发了 ZIP64 或中央目录偏移异常（超出 Android 单 APK ~3.95 GB / 65,535 条目上限，v2 签名不支持 ZIP64）。"
+            )
 
         chunk_digests: List[bytes] = []
         _hash_range_chunks(fp, 0, cd_offset, chunk_digests)
@@ -680,6 +856,8 @@ def sign_apk_v2(unsigned_apk_path: str, out_apk_path: str, signer: ApkSigner):
 
         sig_block = _build_apk_sig_block(v2_value)
         new_cd_offset = cd_offset + len(sig_block)
+        if new_cd_offset > ANDROID_APK_MAX_U32:
+            raise RuntimeError("注入 v2 签名块后 APK 体积超出 Android 单 APK 4 GB 格式上限（不支持 ZIP64）。")
         patched_eocd = eocd_bytes[:16] + struct.pack("<I", new_cd_offset) + eocd_bytes[20:]
 
         tmp_out = out_apk_path + ".tmp"
@@ -909,7 +1087,7 @@ def patch_apk_with_json(
         written_lower: Set[str] = set()
         override_by_lower = {k.lower(): (k, v[0], v[1]) for k, v in overrides.items()}
 
-        with zipfile.ZipFile(abs_apk, "r") as src_zf, zipfile.ZipFile(tmp_unsigned, "w") as dst_zf:
+        with zipfile.ZipFile(abs_apk, "r") as src_zf, _AlignedApkZipWriter(tmp_unsigned) as dst_zf:
             infos = src_zf.infolist()
             total = max(1, len(infos))
             for idx, zi in enumerate(infos):

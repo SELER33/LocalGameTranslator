@@ -30,6 +30,8 @@ from typing import Any, Callable, Dict, List, Optional, Set, Tuple
 import httpx
 
 from .apk_patcher import (
+    ANDROID_APK_MAX_ENTRIES,
+    _AlignedApkZipWriter,
     _build_v1_signatures,
     _write_aligned_zip_entry,
     load_or_create_apk_signer,
@@ -118,7 +120,7 @@ WIN_TO_APK_EXPERIMENTAL_NOTICE = (
     "★ 强烈建议：Ren'Py 游戏请直接获取官方安卓 APK 上传到电脑，使用主界面「注入到 APK...」注入译文，兼容性与触控体验最好。\n\n"
     "可能出现的问题（简略）：\n"
     "  • 依赖 Windows/Node 原生插件的游戏可能报错或黑屏；\n"
-    "  • 体积超过 2 GB 的游戏易出现打包或手机安装失败；\n"
+    "  • 体积已支持按 Android 单 APK 真实 32 位上限（约 3.95 GB / 65,535 文件，禁用 ZIP64）打包；2 GB–3.95 GB 在主流 Android 10–15 正常可用，少数老旧 Android 7–9 安装器可能失败；\n"
     "  • 纯鼠标悬停 / 复杂键盘操作在手机上可能受限（内置折叠虚拟键）；\n"
     "  • 少数老旧手机 WebView 对 .ogg 音频解码兼容不佳。\n\n"
     "是否继续打开「Win 版转 APK」转换窗口？"
@@ -503,8 +505,21 @@ def inspect_win_game_for_apk(game_dir: str) -> WinToApkInspectResult:
 
     warnings: List[str] = []
     size_mb = total_bytes / (1024 * 1024)
-    if total_bytes > 1800 * 1024 * 1024:
-        warnings.append(f"游戏资源总体积约 {size_mb:.0f} MB（接近或超过 2 GB），部分安卓设备可能安装失败。")
+    if file_count > 65500:
+        return WinToApkInspectResult(
+            supported=False,
+            engine=engine,
+            sub_engine=sub_engine,
+            game_root=resolved_root,
+            web_root=web_root,
+            file_count=file_count,
+            total_asset_bytes=total_bytes,
+            summary=f"文件总数（{file_count:,} 个）超出 Android 单 APK 65,535 条目硬上限（v2 签名不支持 ZIP64），无法打包为单个 APK。",
+        )
+    if total_bytes > 4050 * 1024 * 1024:
+        warnings.append(f"游戏原始资源约 {size_mb:.0f} MB，压缩后仍很可能超出 Android 单 APK ~3.95 GB 硬上限，建议先精简视频/音频/贴图。")
+    elif total_bytes > 2048 * 1024 * 1024:
+        warnings.append(f"游戏资源约 {size_mb:.0f} MB（2 GB–3.95 GB 区间）：将按 Android 32 位无符号上限（无 ZIP64）打包，主流 Android 10–15 可用，少数老旧 Android 7–9 可能安装失败。")
     if ogg_count > 0:
         warnings.append(f"检测到 {ogg_count} 个 .ogg 音频文件，极少数老旧手机 WebView 可能解码异常。")
 
@@ -791,13 +806,18 @@ def build_apk_from_win_game(
                 asset_files.append((full, rel_posix))
                 case_map[rel_posix.lower()] = rel_posix
 
+        if len(asset_files) + 20 > ANDROID_APK_MAX_ENTRIES:
+            raise RuntimeError(
+                f"待打包文件数量（{len(asset_files):,} 个）加上壳与签名文件将超出 Android 单 APK {ANDROID_APK_MAX_ENTRIES:,} 条目硬上限。"
+            )
+
         entry_digests: List[Tuple[str, str]] = []
 
-        def _put_entry(zf: zipfile.ZipFile, name: str, data: bytes, comp: int):
+        def _put_entry(zf: _AlignedApkZipWriter, name: str, data: bytes, comp: int):
             _write_aligned_zip_entry(zf, name, data, comp)
             entry_digests.append((name, base64.b64encode(hashlib.sha256(data).digest()).decode("ascii")))
 
-        with zipfile.ZipFile(shell_apk, "r") as src_shell, zipfile.ZipFile(tmp_unsigned, "w") as dst_zf:
+        with zipfile.ZipFile(shell_apk, "r") as src_shell, _AlignedApkZipWriter(tmp_unsigned) as dst_zf:
             # 1) 写入壳模板（改写 AXML 包名与桌面应用名 + 可选替换图标）
             for zi in src_shell.infolist():
                 nm = zi.filename

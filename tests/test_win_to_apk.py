@@ -244,7 +244,14 @@ class TestWinToApk(unittest.TestCase):
         ok_v2, msg_v2 = apk_patcher.verify_apk_v2_signature(out_apk)
         self.assertTrue(ok_v2, msg_v2)
 
+        with open(out_apk, "rb") as raw_f:
+            raw_f.seek(max(0, os.path.getsize(out_apk) - 1024))
+            tail_bytes = raw_f.read()
+        self.assertNotIn(b"PK\x06\x06", tail_bytes)
+        self.assertNotIn(b"PK\x06\x07", tail_bytes)
+
         with zipfile.ZipFile(out_apk, "r") as zf:
+            self.assertIsNone(zf.testzip())
             names = set(zf.namelist())
             # 桌面垃圾不进包
             self.assertNotIn("assets/www/ffmpeg.dll", names)

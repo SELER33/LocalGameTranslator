@@ -249,6 +249,58 @@ process.exit(0);
         self.assertEqual(cert1, cert2)
         self.assertTrue(apk_patcher.verify_apk_v2_signature(out2)[0])
 
+    def test_aligned_apk_zip_writer_32bit_unsigned_no_zip64_and_limits(self):
+        out_zip = os.path.join(self.tmp, "aligned_u32.apk")
+        with apk_patcher._AlignedApkZipWriter(out_zip) as zw:
+            zw.write_entry("AndroidManifest.xml", b"<manifest/>", zipfile.ZIP_DEFLATED)
+            zw.write_entry("lib/arm64-v8a/libdemo.so", b"\x7fELF" + b"\x11" * 120, zipfile.ZIP_STORED)
+            zw.write_entry("assets/中文测试.txt", "你好安卓".encode("utf-8"), zipfile.ZIP_STORED)
+
+        with zipfile.ZipFile(out_zip, "r") as zf:
+            self.assertIsNone(zf.testzip())
+            self.assertEqual(zf.read("assets/中文测试.txt").decode("utf-8"), "你好安卓")
+            self.assertTrue(zf.getinfo("assets/中文测试.txt").flag_bits & 0x0800)
+
+        self.assertEqual(_get_local_header_data_offset(out_zip, "lib/arm64-v8a/libdemo.so") % 4096, 0)
+        self.assertEqual(_get_local_header_data_offset(out_zip, "assets/中文测试.txt") % 4, 0)
+        with open(out_zip, "rb") as rf:
+            raw_tail = rf.read()[-256:]
+        self.assertNotIn(b"PK\x06\x06", raw_tail)
+        self.assertNotIn(b"PK\x06\x07", raw_tail)
+
+        # 验证 >2 GiB 且 <4 GiB 的无符号 32 位偏移可正常写入标准 CD/EOCD（不触发 ZIP64）
+        dummy = os.path.join(self.tmp, "u32_sim.bin")
+        with apk_patcher._AlignedApkZipWriter(dummy) as zw:
+            zw._entries.append((0, 0, 0, 0, 0, 10, 10, 0x80001000, b"big.dat", 0o644 << 16))
+            tail = zw._finish_cd_and_eocd(cd_offset_override=0x80002000)
+            self.assertNotIn(b"PK\x06\x06", tail)
+            eocd_off = tail.rfind(b"PK\x05\x06")
+            self.assertGreaterEqual(eocd_off, 0)
+            import struct as _st
+            _cd_sz, cd_off = _st.unpack_from("<II", tail, eocd_off + 12)
+            self.assertEqual(cd_off, 0x80002000)
+
+        # 验证超过 4 GB 上限或 65,535 条目硬上限时明确报错拦截
+        over_zip = os.path.join(self.tmp, "over_u32.bin")
+        with self.assertRaises(RuntimeError) as ctx_sz:
+            zw = apk_patcher._AlignedApkZipWriter(over_zip)
+            try:
+                zw._entries.append((0, 0, 0, 0, 0, 10, 10, 0xFFFFFFFF, b"too_big.dat", 0o644 << 16))
+                zw._finish_cd_and_eocd(cd_offset_override=0xFFFFF000)
+            finally:
+                zw._fp.close()
+        self.assertIn("4 GB", str(ctx_sz.exception))
+
+        over_cnt = os.path.join(self.tmp, "over_cnt.bin")
+        with self.assertRaises(RuntimeError) as ctx_cnt:
+            zw = apk_patcher._AlignedApkZipWriter(over_cnt)
+            try:
+                zw._entries = [(0, 0, 0, 0, 0, 0, 0, 0, b"a", 0)] * apk_patcher.ANDROID_APK_MAX_ENTRIES
+                zw.write_entry("one_more.txt", b"x", zipfile.ZIP_STORED)
+            finally:
+                zw._fp.close()
+        self.assertIn("65,535", str(ctx_cnt.exception))
+
     def test_reject_same_output_path_and_unsupported_apk(self):
         unity_apk = os.path.join(self.tmp, "u.apk")
         _build_zip(unity_apk, [("assets/bin/Data/level0", b"x", zipfile.ZIP_STORED)])

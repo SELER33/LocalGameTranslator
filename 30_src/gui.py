@@ -61,6 +61,7 @@ from .patcher import (
 )
 from .proofreader import open_proofreader_window
 from .server import LlamaServer, query_gpu_vram_mb
+from .ui_theme import apply_dark_theme, style_dark_text, style_dark_toplevel
 from .translator import (
     build_context_map,
     load_checkpoint,
@@ -315,20 +316,7 @@ class TranslatorApp:
             win.geometry(f"{fit_w}x{fit_h}")
 
     def _setup_style(self):
-        style = ttk.Style(self.root)
-        for theme in ("vista", "xpnative", "clam"):
-            if theme in style.theme_names():
-                style.theme_use(theme)
-                break
-        default_font = ("Microsoft YaHei UI", 9)
-        self.root.option_add("*Font", default_font)
-        style.configure("Title.TLabel", font=("Microsoft YaHei UI", 13, "bold"))
-        style.configure("Sub.TLabel", font=("Microsoft YaHei UI", 8), foreground="#555555")
-        style.configure("Ready.TLabel", font=("Microsoft YaHei UI", 9, "bold"), foreground="#137333")
-        style.configure("Warn.TLabel", font=("Microsoft YaHei UI", 9, "bold"), foreground="#B06000")
-        style.configure("Corner.TButton", font=("Microsoft YaHei UI", 9))
-        style.configure("Primary.TButton", font=("Microsoft YaHei UI", 9, "bold"))
-        style.configure("TLabelframe.Label", font=("Microsoft YaHei UI", 9, "bold"))
+        apply_dark_theme(self.root)
 
     def _build_ui(self):
         main = ttk.Frame(self.root, padding=12)
@@ -403,9 +391,13 @@ class TranslatorApp:
             row2, text="一键展开部署（自动测速下载）", style="Primary.TButton", command=self._start_deploy
         )
         self.btn_deploy.pack(side=tk.LEFT, padx=(0, 6))
-        self.btn_cancel_deploy = ttk.Button(row2, text="取消", command=self._request_cancel, state=tk.DISABLED)
+        self.btn_cancel_deploy = ttk.Button(
+            row2, text="取消", style="Danger.TButton", command=self._request_cancel, state=tk.DISABLED
+        )
         self.btn_cancel_deploy.pack(side=tk.LEFT)
-        self.btn_manage_base = ttk.Button(row2, text="迁移 / 卸载...", command=self._on_manage_base_click)
+        self.btn_manage_base = ttk.Button(
+            row2, text="迁移 / 卸载...", style="Danger.TButton", command=self._on_manage_base_click
+        )
         self.btn_manage_base.pack(side=tk.RIGHT)
 
         # ==================== 卡片 2：一键高速翻译 ====================
@@ -434,7 +426,9 @@ class TranslatorApp:
             opt_row, text="开始翻译", style="Primary.TButton", command=self._start_translate
         )
         self.btn_translate.pack(side=tk.RIGHT, padx=(6, 0))
-        self.btn_stop = ttk.Button(opt_row, text="停止（存断点）", command=self._request_cancel, state=tk.DISABLED)
+        self.btn_stop = ttk.Button(
+            opt_row, text="停止（存断点）", style="Danger.TButton", command=self._request_cancel, state=tk.DISABLED
+        )
         self.btn_stop.pack(side=tk.RIGHT, padx=(6, 0))
         self.btn_scan = ttk.Button(opt_row, text="仅扫描语种", command=self._start_scan_only)
         self.btn_scan.pack(side=tk.RIGHT, padx=(10, 0))
@@ -456,7 +450,9 @@ class TranslatorApp:
 
         adv_row = ttk.Frame(c2)
         adv_row.pack(fill=tk.X, pady=(5, 0))
-        self.btn_api_cfg = ttk.Button(adv_row, text="外部 API / 混合模式...", command=self._open_api_dialog)
+        self.btn_api_cfg = ttk.Button(
+            adv_row, text="外部 API / 混合模式...", style="Secondary.TButton", command=self._open_api_dialog
+        )
         self.btn_api_cfg.pack(side=tk.RIGHT)
         self.api_mode_lbl_var = tk.StringVar(value=self._format_api_mode_label())
         ttk.Label(adv_row, textvariable=self.api_mode_lbl_var, style="Sub.TLabel").pack(side=tk.RIGHT, padx=(0, 8))
@@ -500,11 +496,15 @@ class TranslatorApp:
             p_row1, text="一键汉化（提取→翻译→打补丁）", style="Primary.TButton", command=self._start_oneclick_pipeline
         )
         self.btn_oneclick_all.pack(side=tk.LEFT, padx=(0, 6))
-        self.btn_extract = ttk.Button(p_row1, text="仅提取原文 JSON", command=self._start_extract_only)
+        self.btn_extract = ttk.Button(
+            p_row1, text="仅提取原文 JSON", style="Secondary.TButton", command=self._start_extract_only
+        )
         self.btn_extract.pack(side=tk.LEFT, padx=(0, 6))
-        self.btn_install_patch = ttk.Button(p_row1, text="安装中文补丁", command=self._install_patch)
+        self.btn_install_patch = ttk.Button(
+            p_row1, text="安装中文补丁", style="Secondary.TButton", command=self._install_patch
+        )
         self.btn_install_patch.pack(side=tk.LEFT, padx=(0, 6))
-        ttk.Button(p_row1, text="卸载补丁", command=self._uninstall_patch).pack(side=tk.LEFT)
+        ttk.Button(p_row1, text="卸载补丁", style="Danger.TButton", command=self._uninstall_patch).pack(side=tk.LEFT)
         self.unity_auto_rt_var = tk.BooleanVar(value=True)
         self.chk_unity_auto_rt = ttk.Checkbutton(
             p_row1,
@@ -515,8 +515,12 @@ class TranslatorApp:
 
         p_row2 = ttk.Frame(c3)
         p_row2.pack(fill=tk.X, pady=(5, 0))
-        ttk.Button(p_row2, text="译文校对与热更新", command=self._open_proofreader).pack(side=tk.LEFT, padx=(0, 6))
-        self.btn_patch_apk = ttk.Button(p_row2, text="注入到 APK...", command=self._open_apk_patch_dialog)
+        ttk.Button(p_row2, text="译文校对与热更新", style="Secondary.TButton", command=self._open_proofreader).pack(
+            side=tk.LEFT, padx=(0, 6)
+        )
+        self.btn_patch_apk = ttk.Button(
+            p_row2, text="注入到 APK...", style="Secondary.TButton", command=self._open_apk_patch_dialog
+        )
         self.btn_patch_apk.pack(side=tk.LEFT, padx=(0, 6))
         ttk.Button(p_row2, text="导出便携补丁包", command=self._export_patch_pkg).pack(side=tk.LEFT, padx=(0, 6))
         ttk.Button(p_row2, text="编辑术语表", command=lambda: _open_path(os.path.join(ROOT, "glossary.json"))).pack(
@@ -537,7 +541,7 @@ class TranslatorApp:
         )
         self.unity_demosaic_cb.pack(side=tk.LEFT, padx=(4, 6))
         self.btn_apply_demosaic = ttk.Button(
-            p_row_unity, text="应用 / 切换去码", command=self._apply_unity_demosaic
+            p_row_unity, text="应用 / 切换去码", style="Secondary.TButton", command=self._apply_unity_demosaic
         )
         self.btn_apply_demosaic.pack(side=tk.LEFT, padx=(0, 8))
         ttk.Label(
@@ -550,8 +554,9 @@ class TranslatorApp:
         c4 = ttk.LabelFrame(main, text=" 运行日志 ", padding=6)
         c4.pack(fill=tk.BOTH, expand=True)
         self.log_box = scrolledtext.ScrolledText(
-            c4, height=10, wrap=tk.WORD, state=tk.DISABLED, font=("Consolas", 9), background="#FAFAFA"
+            c4, height=10, wrap=tk.WORD, state=tk.DISABLED, font=("Consolas", 9)
         )
+        style_dark_text(self.log_box, readonly=True)
         self.log_box.pack(fill=tk.BOTH, expand=True)
 
     # -------------------- 通用 UI 辅助 --------------------
@@ -602,12 +607,14 @@ class TranslatorApp:
         win.title(title)
         win.geometry("760x580")
         win.transient(self.root)
+        style_dark_toplevel(win)
 
         frm = ttk.Frame(win, padding=12)
         frm.pack(fill=tk.BOTH, expand=True)
         txt = scrolledtext.ScrolledText(
-            frm, wrap=tk.WORD, font=("Microsoft YaHei UI", 10), padx=10, pady=10, background="#FFFFFF"
+            frm, wrap=tk.WORD, font=("Microsoft YaHei UI", 10), padx=10, pady=10
         )
+        style_dark_text(txt, readonly=True)
         txt.insert("1.0", content)
         txt.configure(state=tk.DISABLED)
         txt.pack(fill=tk.BOTH, expand=True)
@@ -705,6 +712,7 @@ class TranslatorApp:
         win.title("外部 OpenAI 兼容 API / 混合精修模式设置")
         win.transient(self.root)
         win.grab_set()
+        style_dark_toplevel(win)
 
         cfg = load_config()
         frm = ttk.Frame(win, padding=14)
@@ -819,6 +827,7 @@ class TranslatorApp:
         win.title("基地车迁移 / 打包回收 / 一键卸载")
         win.transient(self.root)
         win.grab_set()
+        style_dark_toplevel(win)
 
         wrap_w = min(780, max(560, win.winfo_screenwidth() - 160))
         frm = ttk.Frame(win, padding=14)
@@ -947,7 +956,9 @@ class TranslatorApp:
         m_btns.pack(fill=tk.X)
         btn_mig = ttk.Button(m_btns, text="一键迁移到新硬盘/文件夹...", style="Primary.TButton", command=_run_migrate)
         btn_mig.pack(side=tk.LEFT, padx=(0, 8))
-        btn_zip = ttk.Button(m_btns, text="打包为便携转移包 (.zip)...", command=_run_pack_zip)
+        btn_zip = ttk.Button(
+            m_btns, text="打包为便携转移包 (.zip)...", style="Secondary.TButton", command=_run_pack_zip
+        )
         btn_zip.pack(side=tk.LEFT)
 
         # 卡片 B：一键出售 / 卸载清理
@@ -1021,7 +1032,7 @@ class TranslatorApp:
 
         u_btns = ttk.Frame(box_u)
         u_btns.pack(fill=tk.X)
-        btn_uninst = ttk.Button(u_btns, text="执行卸载 / 清理", command=_run_uninstall)
+        btn_uninst = ttk.Button(u_btns, text="执行卸载 / 清理", style="Danger.TButton", command=_run_uninstall)
         btn_uninst.pack(side=tk.LEFT)
         ttk.Button(u_btns, text="关闭", command=win.destroy).pack(side=tk.RIGHT)
         self._fit_dialog_window(win, min_w=720, min_h=520)
@@ -1679,6 +1690,7 @@ class TranslatorApp:
         win.title("注入译文到 APK（一期：Ren'Py / WebView）")
         win.transient(self.root)
         win.grab_set()
+        style_dark_toplevel(win)
 
         wrap_w = min(660, max(500, win.winfo_screenwidth() - 180))
         frm = ttk.Frame(win, padding=14)

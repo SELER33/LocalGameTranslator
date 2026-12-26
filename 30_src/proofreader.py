@@ -393,12 +393,14 @@ def open_proofreader_window(
     """打开轻量级译文校对与热更新窗口（支持大文件分页秒开）。"""
     import tkinter as tk
     from tkinter import filedialog, messagebox, scrolledtext, ttk
+    from .ui_theme import style_dark_text, style_dark_toplevel
 
     win = tk.Toplevel(parent)
     win.title("译文校对器与一键热更新 — LocalGameTranslator")
     win.geometry("1080x760")
     win.minsize(960, 680)
     win.transient(parent)
+    style_dark_toplevel(win)
 
     PAGE_SIZE = 500
     state = {
@@ -524,7 +526,7 @@ def open_proofreader_window(
     ttk.Button(pg_bar, text="下一页", command=lambda: _goto_page(state["page"] + 1)).pack(side=tk.LEFT, padx=(0, 10))
     ttk.Label(pg_bar, textvariable=page_lbl_var).pack(side=tk.LEFT)
     reason_var = tk.StringVar(value="")
-    ttk.Label(pg_bar, textvariable=reason_var, foreground="#B06000").pack(side=tk.RIGHT)
+    ttk.Label(pg_bar, textvariable=reason_var, style="Warn.TLabel").pack(side=tk.RIGHT)
 
     # 4) 底部编辑与热更新区
     ed = ttk.LabelFrame(main, text=" 当前条目编辑（Ctrl+Enter 应用修改） ", padding=8)
@@ -535,7 +537,8 @@ def open_proofreader_window(
     left_ed = ttk.Frame(ed_grid)
     left_ed.pack(side=tk.LEFT, fill=tk.BOTH, expand=True, padx=(0, 6))
     ttk.Label(left_ed, text="原文 (只读):").pack(anchor=tk.W)
-    src_box = scrolledtext.ScrolledText(left_ed, height=4, wrap=tk.WORD, font=("Microsoft YaHei UI", 9), background="#F5F5F5")
+    src_box = scrolledtext.ScrolledText(left_ed, height=4, wrap=tk.WORD, font=("Microsoft YaHei UI", 9))
+    style_dark_text(src_box, readonly=True)
     src_box.pack(fill=tk.BOTH, expand=True)
     src_box.configure(state=tk.DISABLED)
 
@@ -543,6 +546,7 @@ def open_proofreader_window(
     right_ed.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
     ttk.Label(right_ed, text="译文 (可编辑):").pack(anchor=tk.W)
     tgt_box = scrolledtext.ScrolledText(right_ed, height=4, wrap=tk.WORD, font=("Microsoft YaHei UI", 9))
+    style_dark_text(tgt_box, readonly=False)
     tgt_box.pack(fill=tk.BOTH, expand=True)
 
     btn_bar = ttk.Frame(ed)
@@ -840,21 +844,29 @@ def open_proofreader_window(
         except Exception as e:
             messagebox.showerror("加载失败", str(e), parent=win)
 
-    btn_apply_edit = ttk.Button(btn_bar, text="应用本条修改 (Ctrl+Enter)", command=_apply_edit)
+    btn_apply_edit = ttk.Button(
+        btn_bar, text="应用本条修改 (Ctrl+Enter)", style="Secondary.TButton", command=_apply_edit
+    )
     btn_apply_edit.pack(side=tk.LEFT, padx=(0, 6))
     btn_revert_edit = ttk.Button(btn_bar, text="还原此条", command=_revert_edit)
     btn_revert_edit.pack(side=tk.LEFT, padx=(0, 12))
-    btn_auto_one = ttk.Button(btn_bar, text="自动翻译当前条", command=_auto_translate_current)
+    btn_auto_one = ttk.Button(
+        btn_bar, text="自动翻译当前条", style="Secondary.TButton", command=_auto_translate_current
+    )
     btn_auto_one.pack(side=tk.LEFT, padx=(0, 6))
-    btn_auto_batch = ttk.Button(btn_bar, text="自动翻译全部异常条", command=_auto_translate_batch)
+    btn_auto_batch = ttk.Button(
+        btn_bar, text="自动翻译全部异常条", style="Secondary.TButton", command=_auto_translate_batch
+    )
     btn_auto_batch.pack(side=tk.LEFT, padx=(0, 6))
-    btn_auto_stop = ttk.Button(btn_bar, text="停止翻译", command=_stop_auto_translate, state=tk.DISABLED)
+    btn_auto_stop = ttk.Button(
+        btn_bar, text="停止翻译", style="Danger.TButton", command=_stop_auto_translate, state=tk.DISABLED
+    )
     btn_auto_stop.pack(side=tk.LEFT)
 
-    ttk.Label(btn_bar2, textvariable=auto_status_var, foreground="#2B5B84").pack(side=tk.LEFT, fill=tk.X, expand=True, padx=(0, 8))
+    ttk.Label(btn_bar2, textvariable=auto_status_var, style="Info.TLabel").pack(side=tk.LEFT, fill=tk.X, expand=True, padx=(0, 8))
     btn_save_hot = ttk.Button(btn_bar2, text="保存并热更新到游戏目录", style="Primary.TButton", command=lambda: _save(True))
     btn_save_hot.pack(side=tk.RIGHT)
-    btn_save_only = ttk.Button(btn_bar2, text="仅保存 JSON", command=lambda: _save(False))
+    btn_save_only = ttk.Button(btn_bar2, text="仅保存 JSON", style="Secondary.TButton", command=lambda: _save(False))
     btn_save_only.pack(side=tk.RIGHT, padx=(0, 6))
     ttk.Button(flt, text="筛选", command=_apply_filter).pack(side=tk.LEFT)
 

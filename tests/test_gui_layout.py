@@ -79,6 +79,45 @@ class TestGuiDialogLayout(unittest.TestCase):
         finally:
             root.destroy()
 
+    def test_dark_theme_and_primary_color_button_weights(self):
+        import tkinter as tk
+
+        ui_theme = __import__("gt_core.ui_theme", fromlist=["*"])
+
+        # 验证源文件中不再残留浅色硬编码背景，且已全面接入三原色权重样式
+        for rel in ("gui.py", "proofreader.py"):
+            with open(os.path.join(ROOT, "30_src", rel), "r", encoding="utf-8") as f:
+                src = f.read()
+            for light_bg in ('background="#FFFFFF"', 'background="#FAFAFA"', 'background="#F5F5F5"'):
+                self.assertNotIn(light_bg, src, f"Leftover light background {light_bg} in {rel}")
+            for btn_style in ("Primary.TButton", "Secondary.TButton", "Danger.TButton"):
+                self.assertIn(btn_style, src, f"Missing {btn_style} in {rel}")
+
+        try:
+            root = tk.Tk()
+            root.withdraw()
+        except tk.TclError:
+            self.skipTest("Headless environment without display")
+            return
+        try:
+            style = ui_theme.apply_dark_theme(root)
+            self.assertEqual(style.theme_use(), "clam")
+            b_pri = style.lookup("Primary.TButton", "background")
+            b_sec = style.lookup("Secondary.TButton", "background")
+            b_dan = style.lookup("Danger.TButton", "background")
+            b_neu = style.lookup("TButton", "background")
+            # 三原色（蓝/黄/红）与中性深灰互不重复
+            self.assertEqual(len({b_pri, b_sec, b_dan, b_neu}), 4)
+            self.assertEqual(b_pri, ui_theme.DARK_PALETTE["primary_bg"])
+            self.assertEqual(b_sec, ui_theme.DARK_PALETTE["secondary_bg"])
+            self.assertEqual(b_dan, ui_theme.DARK_PALETTE["danger_bg"])
+            self.assertEqual(b_neu, ui_theme.DARK_PALETTE["neutral_bg"])
+            # Combobox readonly 状态必须保持深色底
+            cb_ro_bg = style.lookup("TCombobox", "fieldbackground", state=("readonly",))
+            self.assertEqual(cb_ro_bg, ui_theme.DARK_PALETTE["field"])
+        finally:
+            root.destroy()
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -1731,6 +1731,8 @@ def format_xunity_dict(changed_map: Dict[str, str]) -> str:
     def _emit_pair(ek: str, ev: str):
         if ek in emitted_keys or not ek.strip() or not ev.strip() or ek == ev:
             return
+        if ek.lstrip().startswith(('r:"', 'sr:"')):
+            return
         plain_ek = _XUNITY_RICH_TAG_RE.sub("", ek).strip()
         if not _XUNITY_HAS_WORD_RE.search(plain_ek):
             return
@@ -1796,21 +1798,23 @@ def format_xunity_dict(changed_map: Dict[str, str]) -> str:
                     seen_regex_keys.add(r_key)
                     pat_esc = pat.replace("=", "\\=").replace('"', '\\"').replace("\r", "\\r").replace("\n", "\\n")
                     val_esc = escape_xunity_str(r_val)
-                    regex_rules.append(f'r:"{pat_esc}"={val_esc}$1')
+                    # 使用递归分割器 sr: 而非 r:，确保左侧标签和右侧动态值（如 Species: Centaur / Max: Medium）均被翻译
+                    regex_rules.append(f'sr:"{pat_esc}"={val_esc}$1')
 
     for fk, fv in extra_fallbacks:
         _emit_pair(fk, fv)
 
-    if regex_rules:
-        lines.append("")
-        lines.append("// Dynamic colon-label rules")
-        lines.extend(regex_rules)
-
     if emitted_keys:
         lines.append("")
-        lines.append("// Multi-line runtime concatenation splitters")
+        lines.append("// Multi-line & multi-column runtime concatenation splitters")
         lines.append(r'sr:"^([^\n]+)\n\n([\s\S]+)$"=$1\n\n$2')
         lines.append(r'sr:"^([^\n]+)\n([\s\S]+)$"=$1\n$2')
+        lines.append(r'sr:"^([^\n]+?)\s{2,}([^\n]+)$"=$1  $2')
+
+    if regex_rules:
+        lines.append("")
+        lines.append("// Dynamic colon-label recursive splitters")
+        lines.extend(regex_rules)
 
     return "\n".join(lines) + "\n"
 

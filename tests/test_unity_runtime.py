@@ -245,16 +245,19 @@ class TestUnityRuntimeAndHeitiFonts(unittest.TestCase):
             "Energy: 3/5\n+30%": "能量值：3/5\n+30%的能量值",
             "4": "4.",
             "Selected: <color=yellow>": "已选择：<color=yellow>",
+            'r:"^OldRule:\\s*([^\\n]+)$"': 'r:“旧规则：$1”',
         })
+        self.assertNotIn("OldRule", txt)
         self.assertIn("Recommended for beginners=推荐新手使用", txt)
         self.assertIn("Title Line=标题行", txt)
         self.assertIn("Second Line=第二行", txt)
         self.assertNotIn("\n+30%=", txt)
         self.assertNotIn("\n4=4.", txt)
-        self.assertIn(r'r:"^Highest score:\s*([^\n]+)$"=最高得分：$1', txt)
-        self.assertIn(r'r:"^Selected:\s*([^\n]+)$"=已选择：$1', txt)
+        self.assertIn(r'sr:"^Highest score:\s*([^\n]+)$"=最高得分：$1', txt)
+        self.assertIn(r'sr:"^Selected:\s*([^\n]+)$"=已选择：$1', txt)
         self.assertIn(r'sr:"^([^\n]+)\n\n([\s\S]+)$"=$1\n\n$2', txt)
         self.assertIn(r'sr:"^([^\n]+)\n([\s\S]+)$"=$1\n$2', txt)
+        self.assertIn(r'sr:"^([^\n]+?)\s{2,}([^\n]+)$"=$1  $2', txt)
 
     def test_safe_extract_zip_blocks_zip_slip(self):
         bad_zip = os.path.join(self.tmp, "evil.zip")

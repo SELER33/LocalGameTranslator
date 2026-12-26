@@ -90,6 +90,14 @@ _UNITY_RICH_TAG_RE = re.compile(
 
 # 双词首字母大写斜杠 UI 按钮（如 Confirm/Start、Combat/Arena、Yes/No），避免被误判为文件路径
 _SLASH_UI_LABEL_RE = re.compile(r"^[A-Z][a-z]{1,18}/[A-Z][a-z]{1,18}$")
+# 短横线包裹的分区标题（如 -Other-、-Quests-、-SexSkills-、-Bodyfeatures-）
+_HYPHEN_HEADER_RE = re.compile(r"^-[A-Z][A-Za-z]{2,22}-$")
+# 编号短 UI 按钮（如 Starter 1、Starter 2、Stage 1、Slot 3）
+_NUMBERED_UI_LABEL_RE = re.compile(r"^[A-Z][a-z]{2,18}\s+\d{1,3}$")
+# 带括号数值/时长/倍率的操作按钮（如 sleep(6h)、nap(3h)、Death (x1.3)、IronMan (x1.3)）
+_PAREN_UNIT_LABEL_RE = re.compile(r"^[A-Za-z][A-Za-z]{2,20}\s*\([+\-x×*]?\d[\d.,%a-zA-Z]{0,8}\)$")
+# 首字母大写/PascalCase 冒号属性标签（如 Growth:、Bonus: +500g、LustDamage:、LustResistance:、MaxLV:、Base: 100%）
+_COLON_STAT_LABEL_RE = re.compile(r"^[A-Z][A-Za-z]{2,22}:(?:\s*[+\-]?\d[\d.,%a-zA-Z]{0,6})?$")
 
 # .NET 枚举提取黑名单（引擎/第三方命名空间与明显技术枚举类型）
 _SKIP_ENUM_NS_PREFIXES = (
@@ -194,9 +202,11 @@ def is_unity_translatable_text(text: str, strict_code_strings: bool = False) -> 
         # 含中日韩/俄文字符：排除明显单字垃圾
         return len(plain_s) >= 2
 
-    # 纯拉丁字母文本（豁免 Confirm/Start、Combat/Arena 等双词斜杠 UI 按钮）
+    # 纯拉丁字母文本（豁免 Confirm/Start 等双词斜杠按钮、-Other- 分区标题及 LustDamage: 属性冒号标签）
     is_slash_ui = bool(_SLASH_UI_LABEL_RE.match(plain_s))
-    if not is_slash_ui and _CODE_IDENT_RE.match(plain_s):
+    is_hyphen_hdr = bool(_HYPHEN_HEADER_RE.match(plain_s))
+    is_colon_stat = bool(_COLON_STAT_LABEL_RE.match(plain_s))
+    if not (is_slash_ui or is_hyphen_hdr or is_colon_stat) and _CODE_IDENT_RE.match(plain_s):
         return False
     words = _LATIN_WORD_RE.findall(plain_s)
     if not words:
@@ -204,12 +214,11 @@ def is_unity_translatable_text(text: str, strict_code_strings: bool = False) -> 
 
     if strict_code_strings:
         # C# 代码堆（Assembly-CSharp / global-metadata）噪音极高，要求至少 2 个英文单词且像人话
-        # （额外放行极短的首字母大写冒号 UI 标签，如 "Growth:", "Gender:", "Difficulty:"）
+        # （额外放行极短的首字母大写/PascalCase 冒号 UI 标签如 Growth:/LustDamage: 与带括号时长/倍率按钮如 sleep(6h)）
         if len(words) < 2:
-            if (
-                re.match(r"^[A-Z][a-z]{2,18}:(?:\s*[+\-]?\d[\d.,%a-zA-Z]{0,6})?$", plain_s)
-                and plain_s.split(":", 1)[0].lower() + ":" not in _SKIP_SINGLE_CODE_LABELS
-            ):
+            if is_colon_stat and plain_s.split(":", 1)[0].lower() + ":" not in _SKIP_SINGLE_CODE_LABELS:
+                return True
+            if _PAREN_UNIT_LABEL_RE.match(plain_s):
                 return True
             return False
         if re.search(r"^[a-z0-9_.\-/]+$", plain_s):
@@ -224,14 +233,24 @@ def is_unity_translatable_text(text: str, strict_code_strings: bool = False) -> 
             return False
         return True
 
-    # MonoBehaviour / TextAsset 文本：允许单词 UI 标签（如 "Continue"）、双词斜杠按钮（"Confirm/Start"）、冒号数值或括号倍率标签（"Base: 100%" / "Death (x1.3)" / "IronMan (x1.3)"）
+    # MonoBehaviour / TextAsset 文本：允许单词 UI 标签、双词斜杠按钮、短横线标题、编号按钮、冒号数值与括号时长/倍率标签
     if len(words) == 1:
-        if not re.match(
-            r"^[A-Z][A-Za-z]{2,20}(?:[.!?…:]*|:\s*[+\-]?\d[\d.,%a-zA-Z]{0,6}|\s*\([+\-x×*]?\d[\d.,%a-zA-Z]{0,8}\))$",
-            plain_s,
+        if not (
+            re.match(r"^[A-Z][a-z]{2,18}[.!?…:]*$", plain_s)
+            or is_colon_stat
+            or is_hyphen_hdr
+            or _NUMBERED_UI_LABEL_RE.match(plain_s)
+            or _PAREN_UNIT_LABEL_RE.match(plain_s)
         ):
             return False
-        base_word = plain_s.split("(", 1)[0].strip().rstrip(".!?…:").split(":", 1)[0].lower()
+        base_word = (
+            plain_s.strip("-")
+            .split("(", 1)[0]
+            .split(":", 1)[0]
+            .strip()
+            .rstrip(".!?…0123456789 ")
+            .lower()
+        )
         # 排除极常见的 Unity 内部单词属性名 / Button AnimationTriggers / Font weights
         if base_word in {
             "default", "none", "null", "true", "false", "auto", "custom", "linear", "gamma",
@@ -1208,7 +1227,7 @@ def extract_unity_native(
     if os.path.isdir(tr_root):
         for root, _, files in os.walk(tr_root):
             for fn in sorted(files):
-                if not fn.lower().endswith(".txt"):
+                if not fn.lower().endswith(".txt") or fn.lower() == "_localgametranslator.txt":
                     continue
                 scanned += 1
                 full = os.path.join(root, fn)
@@ -1216,7 +1235,7 @@ def extract_unity_native(
                     with open(full, "r", encoding="utf-8-sig", errors="replace") as f:
                         for raw_line in f:
                             line = raw_line.rstrip("\r\n")
-                            if not line or line.startswith(("//", "#")):
+                            if not line or line.startswith(("//", "#", "r:", "sr:")):
                                 continue
                             parts = re.split(r"(?<!\\)=", line, maxsplit=1)
                             orig = _unescape_xunity(parts[0])

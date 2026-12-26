@@ -427,6 +427,11 @@ class TestUnityNativeExtractor(unittest.TestCase):
         self.assertTrue(unity_extractor.is_unity_translatable_text("Base: <color=yellow>100%</color>", strict_code_strings=False))
         self.assertTrue(unity_extractor.is_unity_translatable_text("Death (<color=yellow>x1.3</color>)", strict_code_strings=False))
         self.assertTrue(unity_extractor.is_unity_translatable_text("IronMan (<color=yellow>x1.3</color>)", strict_code_strings=False))
+        # Hyphen-wrapped section headers, numbered UI buttons, lowercase parenthetical unit buttons & PascalCase stat colon labels
+        for lbl in ("-Other-", "-Quests-", "-SexSkills-", "-Bodyfeatures-", "-Interests-", "Starter 1", "Starter 2", "sleep(<color=yellow>6h</color>)", "nap(3h)"):
+            self.assertTrue(unity_extractor.is_unity_translatable_text(lbl, strict_code_strings=False), lbl)
+        for cs_lbl in ("LustDamage:", "LustResistance:", "MaxLV:", "sleep(6h)", "nap(3h)"):
+            self.assertTrue(unity_extractor.is_unity_translatable_text(cs_lbl, strict_code_strings=True), cs_lbl)
         self.assertFalse(unity_extractor.is_unity_translatable_text("Assets/UI/Panel.png", strict_code_strings=False))
         self.assertFalse(unity_extractor.is_unity_translatable_text("ui/button", strict_code_strings=False))
 

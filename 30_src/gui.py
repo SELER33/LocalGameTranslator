@@ -92,11 +92,11 @@ USER_MANUAL_TEXT = """【一、什么是“基地车模式”？】
   • 50_output\\  ：输出译文 .zh.json（兼容 MTool 格式）及便携补丁包
   • 60_logs\\    ：运行报告、抽样对照与待复核异常清单
 
-【二、两种使用流程（参照 MTool 思路开发，支持原生一条龙与兼容导入）】
+【二、两种使用流程（参照 MTool 思路开发，支持原生全流程与兼容导入）】
 
-  ★ 方式 A：一条龙全自动汉化（适用 Ren'Py / RPG Maker MV&MZ / Kirikiri / Tyrano / Twine / Wolf / Unity 等）
+  ★ 方式 A：一键全自动汉化（适用 Ren'Py / RPG Maker MV&MZ / Kirikiri / Tyrano / Twine / Wolf / Unity 等）
     第 1 步（仅首次）：点击「一键展开部署」，自动识别显卡并从最快镜像下载推理引擎与 HY-MT1.5 模型。
-    第 2 步：在下方第 3 栏选中「游戏根目录」，直接点击「一条龙汉化（提取→翻译→打补丁）」：
+    第 2 步：在下方第 3 栏选中「游戏根目录」，直接点击「一键汉化（提取→翻译→打补丁）」：
       • 自动提取纯净原文到 00_input\\（自动跳过 Ren'Py 的 tl/ 多语包与 RPG Maker 的插件代码，并生成侧车说话人元数据）；
       • 自动识别游戏第一源语言（英/日等）并高速并发翻译；
       • 翻完自动向游戏目录安装无损中文补丁，并生成 uninstall_zh_patch.bat 一键还原脚本。
@@ -451,8 +451,8 @@ class TranslatorApp:
         self.status_var = tk.StringVar(value="就绪：把 ManualTransFile.json 放进 00_input\\ 或点击浏览选择文件。")
         ttk.Label(prog_row, textvariable=self.status_var, style="Sub.TLabel").pack(anchor=tk.W, pady=(3, 0))
 
-        # ==================== 卡片 3：原生原文提取 + 一条龙 + 补丁安装 ====================
-        c3 = ttk.LabelFrame(main, text=" 3. 游戏目录：原文提取 · 一条龙汉化 · 校对热更新 · 无损补丁 ", padding=10)
+        # ==================== 卡片 3：原生原文提取 + 全自动汉化 + 补丁安装 ====================
+        c3 = ttk.LabelFrame(main, text=" 3. 游戏目录：原文提取 · 一键汉化 · 校对热更新 · 无损补丁 ", padding=10)
         c3.pack(fill=tk.X, pady=(0, 8))
 
         g_row = ttk.Frame(c3)
@@ -473,7 +473,7 @@ class TranslatorApp:
         p_row1 = ttk.Frame(c3)
         p_row1.pack(fill=tk.X, pady=(6, 0))
         self.btn_oneclick_all = ttk.Button(
-            p_row1, text="一条龙汉化（提取→翻译→打补丁）", style="Primary.TButton", command=self._start_oneclick_pipeline
+            p_row1, text="一键汉化（提取→翻译→打补丁）", style="Primary.TButton", command=self._start_oneclick_pipeline
         )
         self.btn_oneclick_all.pack(side=tk.LEFT, padx=(0, 6))
         self.btn_extract = ttk.Button(p_row1, text="仅提取原文 JSON", command=self._start_extract_only)
@@ -1070,7 +1070,7 @@ class TranslatorApp:
         if ext_eng and patch_eng:
             self._set_unity_controls_enabled(False)
             self.engine_hint_var.set(
-                f"已识别: {eng_labels.get(ext_eng, ext_eng)}{auto_note} — 支持一条龙（原文提取 + 翻译 + 无损补丁）"
+                f"已识别: {eng_labels.get(ext_eng, ext_eng)}{auto_note} — 支持全流程自动汉化（原文提取 + 翻译 + 无损补丁）"
             )
         elif patch_eng:
             self._set_unity_controls_enabled(False)
@@ -1163,7 +1163,7 @@ class TranslatorApp:
 
         threading.Thread(target=_worker, daemon=True).start()
 
-    # -------------------- 动作 3：开始全量翻译（支持可选一条龙模式） --------------------
+    # -------------------- 动作 3：开始全量翻译（支持可选全自动汉化模式） --------------------
     def _start_extract_only(self):
         if self.is_busy:
             return
@@ -1216,7 +1216,7 @@ class TranslatorApp:
         return True
 
     def _start_oneclick_pipeline(self):
-        """一条龙全自动：从游戏目录提取原文 -> 本地/混合高速翻译 -> 自动安装无损中文补丁。"""
+        """全自动流水线：从游戏目录提取原文 -> 本地/混合高速翻译 -> 自动安装无损中文补丁。"""
         if self.is_busy:
             return
         if not self._check_backend_ready():
@@ -1242,19 +1242,19 @@ class TranslatorApp:
         _, _, model_rel = check_ready()
         self.cancel_event.clear()
         self._set_busy(True, "translate")
-        self._set_progress(0.0, "准备启动一条龙汉化..." if oneclick_game_dir else "正在扫描语种并加载模型...")
+        self._set_progress(0.0, "准备启动全自动汉化..." if oneclick_game_dir else "正在扫描语种并加载模型...")
 
         def _worker():
             try:
                 cur_src = src_path
                 if oneclick_game_dir:
-                    self._log(f"[一条龙 1/3] 开始直接提取游戏原文: {oneclick_game_dir}")
+                    self._log(f"[全自动 1/3] 开始直接提取游戏原文: {oneclick_game_dir}")
                     ext_res = extract_from_game_dir(oneclick_game_dir, log_cb=self._log)
                     for w in ext_res.warnings:
                         self._log(f"[WARN] {w}")
                     cur_src = ext_res.out_json_path
                     self.root.after(0, lambda p=cur_src: self.input_var.set(p))
-                    self._log(f"[一条龙 1/3] 原文提取完成（{ext_res.extracted_count:,} 条）-> {cur_src}")
+                    self._log(f"[全自动 1/3] 原文提取完成（{ext_res.extracted_count:,} 条）-> {cur_src}")
 
                 cfg = load_config()
                 if model_rel:
@@ -1464,7 +1464,7 @@ class TranslatorApp:
                     self._log(f"[已暂停] 已保存断点与阶段性译文 ({changed:,} 条)，下次点击开始翻译自动续跑。")
                     self._set_progress(0.0, f"已暂停并保存断点（累计已翻 {changed:,} 条）")
                 elif oneclick_game_dir:
-                    self._log(f"[一条龙 3/3] 正在向游戏安装无损中文补丁: {oneclick_game_dir}")
+                    self._log(f"[全自动 3/3] 正在向游戏安装无损中文补丁: {oneclick_game_dir}")
                     dm_mode = DEMOSAIC_KEY_BY_LABEL.get(self.unity_demosaic_var.get(), "none")
                     eng, pmsg = install_patch_to_game(
                         out_path,
@@ -1476,8 +1476,8 @@ class TranslatorApp:
                         progress_cb=lambda frac, txt: self._set_progress(frac * 100.0, txt),
                         cancel_event=self.cancel_event,
                     )
-                    self._log(f"[一条龙完成:{eng}] {pmsg}")
-                    self._set_progress(100.0, f"一条龙汉化完成！已翻译 {changed:,} 条并打好补丁，可直接启动游戏！")
+                    self._log(f"[全自动完成:{eng}] {pmsg}")
+                    self._set_progress(100.0, f"全自动汉化完成！已翻译 {changed:,} 条并打好补丁，可直接启动游戏！")
                     il2cpp_tip = (
                         "\n\n【重要提示 — Unity IL2CPP 首次启动】\n"
                         "本游戏为 IL2CPP 架构，首次启动需等待 10~30 秒初始化代理程序集，期间黑屏/无响应属正常现象，请耐心等待切勿中途强关！"
@@ -1487,8 +1487,8 @@ class TranslatorApp:
                     self.root.after(
                         0,
                         lambda tip=il2cpp_tip: messagebox.showinfo(
-                            "一条龙汉化完成",
-                            f"一条龙本地汉化完成！\n\n"
+                            "全自动汉化完成",
+                            f"全自动本地汉化完成！\n\n"
                             f"• 已翻译：{changed:,} 条（耗时 {elapsed:.1f} 秒）\n"
                             f"• {pmsg}{tip}\n\n现在直接双击游戏主程序即可玩中文版！",
                         ),

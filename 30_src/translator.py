@@ -43,6 +43,10 @@ from .server import LlamaServer, query_gpu_vram_mb
 BATCH_LINE_RE = re.compile(r"^\[(\d+)\]\s*(.*)$")
 # 复合 PascalCase 枚举名（如 UniqueStarter / ElementalLock / SmallParty），送翻前拆词助译、落盘保留原键
 _PASCAL_ENUM_RE = re.compile(r"^[A-Z][a-z]{1,14}(?:[A-Z][a-z]{1,14}){1,2}$")
+# 短横线包裹标题（如 -SexSkills- / -Bodyfeatures- / -Quests-）
+_HYPHEN_WRAP_RE = re.compile(r"^-([A-Z][A-Za-z]{2,22})-$")
+# 复合 PascalCase 冒号属性标签（如 LustDamage: / LustResistance:）
+_PASCAL_COLON_RE = re.compile(r"^([A-Z][a-z]{1,14}(?:[A-Z][a-z]{1,14}){1,2})(:)$")
 
 
 def _safe_print(msg: str):
@@ -327,6 +331,29 @@ async def translate_one(
             v_ok, _ = validate_translation(src, joined, primary_lang)
             if v_ok:
                 return joined, True, reason, toks
+
+    # 短横线包裹标题（如 -SexSkills- / -Quests-）先剥离 `-` 并拆词助译，复原时保留 `-...-` 外框
+    if primary_lang == "en":
+        hm = _HYPHEN_WRAP_RE.match(src)
+        if hm:
+            inner_spaced = re.sub(r"(?<=[a-z])(?=[A-Z])", " ", hm.group(1))
+            zh, ok, reason, toks = await translate_one(
+                client, api_url, inner_spaced, primary_lang, glossary, cfg,
+                context_lines=context_lines, speaker=speaker,
+                is_external=is_external, api_key=api_key, model_name=model_name,
+            )
+            if ok and zh.strip() and zh.strip() != inner_spaced:
+                return f"-{zh.strip()}-", True, reason, toks
+        cm = _PASCAL_COLON_RE.match(src)
+        if cm:
+            label_spaced = re.sub(r"(?<=[a-z])(?=[A-Z])", " ", cm.group(1)) + cm.group(2)
+            zh, ok, reason, toks = await translate_one(
+                client, api_url, label_spaced, primary_lang, glossary, cfg,
+                context_lines=context_lines, speaker=speaker,
+                is_external=is_external, api_key=api_key, model_name=model_name,
+            )
+            if ok and zh.strip() and zh.strip() != label_spaced:
+                return zh, True, reason, toks
 
     # 复合 PascalCase 枚举名（如 UniqueStarter / ElementalLock）送翻前拆词为 "Unique Starter" 助译，保留原键供 XUnity 精确匹配
     if primary_lang == "en" and _PASCAL_ENUM_RE.match(src):

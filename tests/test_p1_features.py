@@ -65,6 +65,10 @@ class _MockOpenAIHandler(http.server.BaseHTTPRequestHandler):
             out = "古老高塔的记录"
         elif "Unique Starter" in prompt:
             out = "独特开局"
+        elif "Sex Skills" in prompt:
+            out = "性技能"
+        elif "Lust Damage:" in prompt:
+            out = "情欲伤害："
         else:
             out = "测试译文输出。"
         resp = json.dumps({
@@ -238,6 +242,8 @@ class TestP1Features(unittest.TestCase):
                 (translator.text_hash("Open the ancient door."), "Open the ancient door."),
                 (translator.text_hash("{size=-8}Open the ancient door.{/size}"), "{size=-8}Open the ancient door.{/size}"),
                 (translator.text_hash("UniqueStarter"), "UniqueStarter"),
+                (translator.text_hash("-SexSkills-"), "-SexSkills-"),
+                (translator.text_hash("LustDamage:"), "LustDamage:"),
             ]
             res_map, fails, _st = asyncio.run(
                 translator.run_batch_async(
@@ -249,6 +255,8 @@ class TestP1Features(unittest.TestCase):
             self.assertEqual(res_map[todo[0][0]], "打开古老的大门。")
             self.assertEqual(res_map[todo[1][0]], "{size=-8}打开古老的大门。{/size}")
             self.assertEqual(res_map[todo[2][0]], "独特开局")
+            self.assertEqual(res_map[todo[3][0]], "-性技能-")
+            self.assertEqual(res_map[todo[4][0]], "情欲伤害：")
         finally:
             httpd.shutdown()
             httpd.server_close()

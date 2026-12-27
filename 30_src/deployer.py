@@ -35,8 +35,6 @@ from .config import (
 
 LLAMA_TAG = "b13494"
 
-# 官方发布文件 SHA-256 白名单（来源：ggml-org/llama.cpp b13494 Release API 与 tencent/HY-MT1.5-1.8B-GGUF LFS）
-# 任何第三方镜像或代理下载的文件都必须通过此处 SHA-256 校验，否则立即删除并拒绝执行/解压。
 EXPECTED_SHA256: Dict[str, str] = {
     "llama-b13494-bin-win-cuda-12.4-x64.zip": "cd37e242e9178fedc64b9a8adf44efa64ff1ff1d6956834aa794ef4afc8d99c8",
     "cudart-llama-bin-win-cuda-12.4-x64.zip": "8c79a9b226de4b3cacfd1f83d24f962d0773be79f1e7b75c6af4ded7e32ae1d6",
@@ -73,14 +71,12 @@ LLAMA_ASSETS = {
     ],
 }
 
-# 各后端首次下载 + 解压峰值所需磁盘空间估算（MB）
 BACKEND_PEAK_MB = {
     "cuda": 1950,
     "vulkan": 360,
     "cpu": 260,
 }
 
-# 可迁移/打包的核心资产白名单（自动排除 20_env/tmp、20_env/app_cache、20_env/venv 等临时/本机缓存）
 PORTABLE_TOP_FILES = ("GameTranslator.exe", "config.json", "glossary.json", "Launch.bat")
 PORTABLE_DIRS = (
     "00_input",
@@ -94,7 +90,6 @@ PORTABLE_DIRS = (
     os.path.join("20_env", "fonts"),
 )
 
-# 安全卸载白名单（绝不触碰同级目录内的用户其他文件）
 WHITELIST_CLEAN_ENV_DIRS = (
     "10_model",
     os.path.join("20_env", "llama"),
@@ -116,7 +111,6 @@ def estimate_deploy_required_mb(
     root_dir: str | None = None,
     buffer_mb: int = 512,
 ) -> Tuple[int, int]:
-    """按当前缺失的组件估算展开部署所需峰值空间 (required_mb, free_mb)。"""
     base = os.path.abspath(root_dir or ROOT)
     probe = base if os.path.exists(base) else os.path.dirname(base) or base
     free_mb = int(shutil.disk_usage(probe).free // (1024 * 1024))
@@ -142,7 +136,6 @@ def check_disk_space_for_deploy(
     root_dir: str | None = None,
     buffer_mb: int = 512,
 ) -> Tuple[int, int]:
-    """部署前预检测可用磁盘空间，不足时直接抛出明确中文错误，防止下载或解压中途崩溃。"""
     req_mb, free_mb = estimate_deploy_required_mb(backend, quant, root_dir=root_dir, buffer_mb=buffer_mb)
     if req_mb > 0 and free_mb < req_mb:
         drive = os.path.splitdrive(os.path.abspath(root_dir or ROOT))[0] or "当前分区"
@@ -155,27 +148,23 @@ def check_disk_space_for_deploy(
 
 
 def check_deploy_location_safety(root_dir: str | None = None) -> Tuple[bool, str]:
-    """首次展开前检查当前目录写入权限及是否位于桌面/下载根目录/系统目录等易混乱位置。
-    返回 (is_writable, warning_or_error_msg)：
-    - (False, msg)：无写权限或位于受保护系统目录，应阻止部署；
-    - (True, msg)：可写但建议换独立空文件夹（如直接放在桌面/下载区/盘符根目录），弹窗提醒用户确认；
-    - (True, "")：安全独立目录，可直接部署。
-    """
     base = os.path.abspath(root_dir or ROOT)
-    norm_low = os.path.normcase(base).rstrip("\\/")
-    # 1) 检测受保护系统目录（Program Files / Windows）
+    base_real = os.path.realpath(base)
     for env_key in ("ProgramFiles", "ProgramFiles(x86)", "SystemRoot", "WINDIR"):
         sys_dir = os.environ.get(env_key)
         if sys_dir:
-            s_low = os.path.normcase(os.path.abspath(sys_dir)).rstrip("\\/")
-            if norm_low == s_low or norm_low.startswith(s_low + os.sep):
+            sys_real = os.path.realpath(os.path.abspath(sys_dir))
+            try:
+                in_sys = os.path.commonpath([sys_real, base_real]) == sys_real
+            except ValueError:
+                in_sys = False
+            if in_sys:
                 return (
                     False,
                     f"当前目录位于受系统保护的只读路径（{base}），无法正常写入模型与配置。\n"
                     "请先在 D 盘等空间充足的分区新建一个独立空文件夹（例如 D:\\GameTranslator\\），把 GameTranslator.exe 放进去再展开。",
                 )
 
-    # 2) 实测写权限
     probe = os.path.join(base, ".gt_write_probe.tmp")
     try:
         os.makedirs(base, exist_ok=True)
@@ -189,7 +178,6 @@ def check_deploy_location_safety(root_dir: str | None = None) -> Tuple[bool, str
             "请将 GameTranslator.exe 移动到有写入权限的独立空文件夹后再展开。",
         )
 
-    # 3) 软提醒：直接放在盘符根目录、桌面或下载根目录
     drive, tail = os.path.splitdrive(base)
     if drive and tail in ("\\", "/", ""):
         return (
@@ -210,13 +198,13 @@ def check_deploy_location_safety(root_dir: str | None = None) -> Tuple[bool, str
 @dataclass
 class HardwareInfo:
     gpu_name: str
-    vendor: str                 # nvidia / amd / intel / cpu
+    vendor: str
     vram_total_mb: int
     vram_free_mb: int
     cuda_version: str
     cpu_cores: int
-    recommended_backend: str    # cuda / vulkan / cpu
-    recommended_quant: str      # Q8_0 / Q4_K_M
+    recommended_backend: str
+    recommended_quant: str
 
 
 def compute_sha256(path: str) -> str:
@@ -231,7 +219,6 @@ def compute_sha256(path: str) -> str:
 
 
 def verify_sha256(path: str, expected_hex: str) -> str:
-    """校验文件 SHA-256；若不匹配则立即删除文件并抛出异常。"""
     actual = compute_sha256(path)
     if actual != expected_hex.lower():
         try:
@@ -244,35 +231,57 @@ def verify_sha256(path: str, expected_hex: str) -> str:
     return actual
 
 
-def safe_extract_zip(zip_path: str, dest_dir: str):
-    """防 Zip Slip 路径穿越与符号链接攻击的安全 ZIP 解压。"""
+def safe_extract_zip(
+    zip_path: str,
+    dest_dir: str,
+    *,
+    max_entries: int = 20000,
+    max_total_bytes: int = 2 * 1024 * 1024 * 1024,
+):
     dest_real = os.path.realpath(dest_dir)
     os.makedirs(dest_real, exist_ok=True)
+    total_written = 0
 
     with zipfile.ZipFile(zip_path, "r") as zf:
-        for info in zf.infolist():
+        infos = zf.infolist()
+        if len(infos) > max_entries:
+            raise ValueError(f"ZIP 条目数量超过安全上限（{len(infos)} > {max_entries}）")
+        for info in infos:
             member = info.filename.replace("\\", "/")
             if not member or member.startswith("/") or re.match(r"^[A-Za-z]:", member):
                 raise ValueError(f"ZIP 包含非法绝对路径条目: {info.filename}")
-            # 拒绝符号链接条目
             mode = info.external_attr >> 16
             if stat.S_ISLNK(mode):
                 raise ValueError(f"ZIP 包含符号链接条目（已拒绝）: {info.filename}")
 
             target = os.path.realpath(os.path.join(dest_real, member))
-            if os.path.commonpath([dest_real, target]) != dest_real:
+            try:
+                within = os.path.commonpath([dest_real, target]) == dest_real
+            except ValueError:
+                within = False
+            if not within:
                 raise ValueError(f"ZIP 路径穿越攻击被拦截: {info.filename}")
 
             if info.is_dir() or member.endswith("/"):
                 os.makedirs(target, exist_ok=True)
             else:
                 os.makedirs(os.path.dirname(target), exist_ok=True)
-                with zf.open(info, "r") as src, open(target, "wb") as dst:
-                    while True:
-                        buf = src.read(1024 * 1024)
-                        if not buf:
-                            break
-                        dst.write(buf)
+                try:
+                    with zf.open(info, "r") as src, open(target, "wb") as dst:
+                        while True:
+                            buf = src.read(1024 * 1024)
+                            if not buf:
+                                break
+                            total_written += len(buf)
+                            if total_written > max_total_bytes:
+                                raise ValueError("ZIP 解压总大小超过安全上限")
+                            dst.write(buf)
+                except ValueError:
+                    try:
+                        os.remove(target)
+                    except OSError:
+                        pass
+                    raise
 
 
 def _run_quiet(cmd: List[str], timeout: float = 5.0) -> str:
@@ -367,7 +376,6 @@ def detect_hardware() -> HardwareInfo:
 
 
 def ensure_base_structure():
-    """在程序所在根目录原地展开标准文件夹与默认配置文件。"""
     for d in (
         INPUT_DIR,
         MODEL_DIR,
@@ -390,7 +398,6 @@ def ensure_base_structure():
 
 
 def check_ready() -> Tuple[bool, bool, str]:
-    """返回 (llama_ready, model_ready, existing_model_rel_path)。"""
     llama_ok = os.path.isfile(os.path.join(LLAMA_DIR, "llama-server.exe"))
     cfg = load_config()
     if os.path.isfile(cfg.model_abs_path):
@@ -425,7 +432,6 @@ def rank_mirrors(
     log_cb: Callable[[str], None] | None = None,
     cancel_event: threading.Event | None = None,
 ) -> List[Tuple[str, str]]:
-    """对多个镜像/原站做短时测速，按下载速度从快到慢排序返回可用源列表。"""
     scored: List[Tuple[float, str, str]] = []
     for name, url in candidates:
         if cancel_event and cancel_event.is_set():
@@ -490,7 +496,6 @@ def download_turbo(
     progress_cb: Callable[[float, str], None] | None = None,
     cancel_event: threading.Event | None = None,
 ):
-    """多线程 HTTP Range 分片真断点下载 + 强制 SHA-256 完整性校验。"""
     os.makedirs(os.path.dirname(os.path.abspath(dest)), exist_ok=True)
     tmp = dest + ".part"
     meta_path = dest + ".part.meta"
@@ -502,7 +507,6 @@ def download_turbo(
             total = int(r.headers.get("content-length") or 0)
             accept_ranges = "bytes" in (r.headers.get("accept-ranges") or "").lower()
 
-    # 小文件或不支持 Range 的服务器：单流下载（若支持 Range 且已有 .part 则续传）
     if total <= 0 or not accept_ranges or total < 2 * chunk_size:
         existing = os.path.getsize(tmp) if os.path.isfile(tmp) else 0
         headers = {}
@@ -542,7 +546,6 @@ def download_turbo(
         os.replace(tmp, dest)
         return
 
-    # 分片真断点续传
     ranges: List[Tuple[int, int, int]] = []
     pos = 0
     idx = 0
@@ -651,7 +654,6 @@ def _download_verified_from_mirrors(
     if not expected:
         raise RuntimeError(f"拒绝下载未登记官方 SHA-256 哈希的文件: {filename}")
 
-    # 优先通过 33Turbo v1.6.1 静默多连接加速（多镜像测速回退 + 进度条联动 + SHA-256 双重校验）
     try:
         from .turbo_dl import download_with_33turbo
 
@@ -705,7 +707,6 @@ def deploy_base(
     progress_cb: Callable[[float, str], None] | None = None,
     cancel_event: threading.Event | None = None,
 ):
-    """一键基地车展开：创建目录 + 下载并校验 SHA-256 的 llama.cpp + 模型 + 写入配置。"""
     def emit(msg: str):
         if log_cb:
             log_cb(msg)
@@ -719,7 +720,6 @@ def deploy_base(
     tmp_dir = os.path.join(ROOT, "20_env", "tmp")
     os.makedirs(tmp_dir, exist_ok=True)
 
-    # 1) 推理引擎 llama.cpp
     server_exe = os.path.join(LLAMA_DIR, "llama-server.exe")
     if not os.path.isfile(server_exe):
         assets = LLAMA_ASSETS.get(backend, LLAMA_ASSETS["vulkan"])
@@ -741,7 +741,6 @@ def deploy_base(
     else:
         emit("[部署 1/2] 检测到本地已有 llama-server.exe，跳过下载。")
 
-    # 2) 翻译模型 HY-MT1.5-1.8B
     info = MODEL_CATALOG.get(quant, MODEL_CATALOG["Q8_0"])
     fname = info["filename"]
     model_dest = os.path.join(MODEL_DIR, fname)
@@ -754,7 +753,6 @@ def deploy_base(
     else:
         emit(f"[部署 2/2] 检测到本地已有 {fname}，跳过下载。")
 
-    # 3) 按硬件写回最优 config.json
     cfg = load_config()
     cfg.model_path = f"10_model/{fname}"
     cfg.backend = backend
@@ -783,13 +781,8 @@ def deploy_base(
     emit("[完成] 基地车展开完毕，所有文件均通过 SHA-256 校验，现在可以直接开始翻译与打补丁！")
 
 
-# ============================================================================
 # 基地车迁移 / 零压缩便携打包 / 白名单安全卸载（防误删桌面/下载区等非工具文件）
-# ============================================================================
 def iter_portable_files(root_dir: str | None = None) -> List[Tuple[str, str, int]]:
-    """枚举当前工作区内需要随基地车迁移/打包的有效文件，返回 [(abs_path, rel_posix, size_bytes), ...]。
-    故意跳过 20_env/tmp、20_env/app_cache、20_env/venv、__pycache__ 与 *.part 临时文件。
-    """
     base = os.path.abspath(root_dir or ROOT)
     items: List[Tuple[str, str, int]] = []
 
@@ -825,7 +818,6 @@ def migrate_workspace(
     log_cb: Callable[[str], None] | None = None,
     cancel_event: threading.Event | None = None,
 ) -> Tuple[int, int]:
-    """将整个展开工作区跨盘无损迁移到 dest_dir（跳过可再生缓存，迁移前先验目标磁盘空间）。"""
     src_base = os.path.realpath(root_dir or ROOT)
     dst_base = os.path.realpath(dest_dir)
     if src_base.lower() == dst_base.lower():
@@ -881,7 +873,6 @@ def pack_workspace_zip(
     log_cb: Callable[[str], None] | None = None,
     cancel_event: threading.Event | None = None,
 ) -> Tuple[int, int]:
-    """将展开后的全部有效文件以 ZIP_STORED（0 压缩极速 + ZIP64）打包为单个便携转移包。"""
     src_base = os.path.realpath(root_dir or ROOT)
     dst_zip = os.path.abspath(zip_path)
     dst_parent = os.path.dirname(dst_zip) or src_base
@@ -938,9 +929,6 @@ def cleanup_workspace_files(
     keep_user_outputs: bool = True,
     delete_self_exe: bool = False,
 ) -> Tuple[List[str], List[str]]:
-    """严格按白名单安全清理本工具生成的目录与文件，绝不误删同级目录下的用户其他文件。
-    返回 (已删除列表, 因运行占用延后删除列表)。
-    """
     base = os.path.abspath(root_dir)
     target_dirs = list(WHITELIST_CLEAN_ENV_DIRS)
     target_files = list(WHITELIST_CLEAN_ENV_FILES)
@@ -981,9 +969,6 @@ def launch_self_uninstall_script(
     keep_user_outputs: bool = True,
     pid: int | None = None,
 ) -> str:
-    """在系统临时目录启动一次性延迟清理脚本：等待当前进程退出后按严格白名单删除剩余锁定项与 exe 自身。
-    采用 PowerShell UTF-16LE Base64 封装，完整兼容中文/空格路径，绝不整目录删除用户其他文件。
-    """
     base = os.path.abspath(root_dir)
     wait_pid = int(pid or os.getpid())
     dirs_to_rm = list(WHITELIST_CLEAN_ENV_DIRS) + ([] if keep_user_outputs else list(WHITELIST_USER_DIRS))
@@ -1006,7 +991,6 @@ def launch_self_uninstall_script(
     for f in files_to_rm:
         ps_lines.append(f"$p = Join-Path $base {_ps_quote(f)}; if (Test-Path $p) {{ Remove-Item -LiteralPath $p -Force }}")
 
-    # 仅在彻底卸载且目录已完全为空、且不是盘符根/桌面/下载区时才移除空文件夹
     if not keep_user_outputs:
         ps_lines.append(
             "$leaf = (Split-Path $base -Leaf).ToLower(); "

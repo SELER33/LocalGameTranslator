@@ -1,8 +1,5 @@
 # -*- coding: utf-8 -*-
-"""统一入口（同时支持源码运行与打包后的单文件 GameTranslator.exe）：
-- 默认启动桌面 GUI
-- 传入 --cli 时透传参数至命令行翻译器（如: --cli --scan-only / --cli --extract-from <游戏目录>）
-"""
+"""统一入口（同时支持源码运行与打包后的单文件 GameTranslator.exe）："""
 from __future__ import annotations
 
 import importlib

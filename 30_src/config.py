@@ -10,7 +10,6 @@ from typing import Any, Dict
 
 
 def _detect_root() -> str:
-    # Nuitka onefile 会提供原始 exe 路径，确保基地车所有目录都展开在 exe 所在文件夹内
     onefile_bin = os.environ.get("NUITKA_ONEFILE_BINARY")
     if onefile_bin:
         return os.path.dirname(os.path.abspath(onefile_bin))
@@ -32,18 +31,17 @@ DEFAULT_CONFIG_PATH = os.path.join(ROOT, "config.json")
 @dataclass
 class AppConfig:
     model_path: str = "10_model/HY-MT1.5-1.8B-Q8_0.gguf"
-    backend: str = "auto"         # auto / cuda / vulkan / cpu
+    backend: str = "auto"
     source_lang: str = "auto"
     target_lang: str = "zh"
     skip_secondary_languages: bool = True
 
-    # 显存与并发自动调度
     auto_vram: bool = True
     vram_reserve_mb: int = 950
     parallel_slots: int = 32
     min_parallel_slots: int = 8
     max_parallel_slots: int = 64
-    concurrency: int = 0          # 0 表示自动跟随实际启动的并发槽数
+    concurrency: int = 0
     ctx_per_slot: int = 512
     ctx_size: int = 16384
     batch_size: int = 4096
@@ -54,7 +52,6 @@ class AppConfig:
     cache_type_v: str = "q8_0"
     disable_server_log: bool = True
 
-    # 贪婪解码（主通道）+ 脱困采样（重试通道）
     temperature: float = 0.0
     top_p: float = 1.0
     top_k: int = 1
@@ -64,18 +61,14 @@ class AppConfig:
     retry_top_k: int = 20
     retry_repeat_penalty: float = 1.12
 
-    # 短句微打包
     micro_batch_size: int = 6
     micro_batch_max_chars: int = 80
 
-    # P1: 上下文增强模式（携带说话人与滑窗上文）
     context_mode: bool = False
     context_window_size: int = 2
 
-    # P1: 增量翻译与版本升级迁移（复用旧版 .zh.json 译文记忆库）
     reuse_memory_path: str = ""
 
-    # P1: 外部 OpenAI 兼容 API 混合模式（local / hybrid / external）
     api_mode: str = "local"
     external_api_base_url: str = ""
     external_api_key: str = ""

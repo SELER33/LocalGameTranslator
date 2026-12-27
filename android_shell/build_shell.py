@@ -1,10 +1,5 @@
 # -*- coding: utf-8 -*-
-"""Zero-Gradle builder for the minimal MITNC-1.0 Android WebView shell template APK.
-
-Uses only Android SDK build-tools (aapt2, d8), platforms/android-*/android.jar, and JDK javac.
-Outputs an unsigned template APK (lgt_webview_shell.apk) whose package name and label are
-rewritten at conversion time by 30_src/win_to_apk.py.
-"""
+"""Zero-Gradle builder for the minimal MITNC-1.0 Android WebView shell template APK."""
 from __future__ import annotations
 
 import argparse
@@ -98,10 +93,8 @@ def build_shell_apk(out_path: pathlib.Path) -> pathlib.Path:
         classes_dir.mkdir(parents=True, exist_ok=True)
         dex_dir.mkdir(parents=True, exist_ok=True)
 
-        # 1) Compile resources
         _run([str(aapt2), "compile", "--dir", str(res_dir), "-o", str(res_zip)])
 
-        # 2) Link manifest + resources into unsigned base APK
         _run([
             str(aapt2), "link",
             "-o", str(linked_apk),
@@ -112,7 +105,6 @@ def build_shell_apk(out_path: pathlib.Path) -> pathlib.Path:
             str(res_zip),
         ])
 
-        # 3) Compile Java source (Java 8 bytecode for universal d8 compatibility)
         _run([
             javac,
             "--release", "8",
@@ -126,7 +118,6 @@ def build_shell_apk(out_path: pathlib.Path) -> pathlib.Path:
         if not class_files:
             raise RuntimeError("javac produced no .class files.")
 
-        # 4) Dex bytecode via d8
         _run([
             str(d8),
             "--min-api", "24",
@@ -138,7 +129,6 @@ def build_shell_apk(out_path: pathlib.Path) -> pathlib.Path:
         if not classes_dex.is_file():
             raise RuntimeError("d8 produced no classes.dex.")
 
-        # 5) Inject classes.dex into linked template APK
         out_path.parent.mkdir(parents=True, exist_ok=True)
         with zipfile.ZipFile(linked_apk, "r") as zin, zipfile.ZipFile(out_path, "w") as zout:
             for info in zin.infolist():

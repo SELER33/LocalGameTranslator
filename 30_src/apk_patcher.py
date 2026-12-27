@@ -1,13 +1,5 @@
 # -*- coding: utf-8 -*-
-"""轻量化纯 Python APK 译文注入与双签名模块（一期：Ren'Py APK + RPG Maker MV/MZ / HTML5 WebView APK）。
-
-特性：
-- 零外部依赖：无需 Java、Android SDK、apktool、apksigner 或 cryptography；
-- 安卓系统默认字体：Ren'Py 运行时探测系统默认中文字体，WebView 切换为 system-ui/sans-serif，不捆绑任何外挂字库；
-- 纯 Python ZipAlign：.so 动态库严格 4096 字节页对齐，其余 STORED 条目 4 字节对齐；
-- 纯 Python v1 (JAR PKCS#7) + v2 (APK Signature Scheme v2) 双签名，支持 Android 7–15；
-- 本地持久 RSA-2048 自签证书（20_env/apk_keystore/），同一电脑重打更新可直接覆盖安装不丢存档。
-"""
+"""轻量化纯 Python APK 译文注入与双签名模块（一期：Ren'Py APK + RPG Maker MV/MZ / HTML5 WebView APK）。"""
 from __future__ import annotations
 
 import base64
@@ -36,15 +28,14 @@ APK_SIG_BLOCK_MAGIC = b"APK Sig Block 42"
 APK_SIGNATURE_SCHEME_V2_BLOCK_ID = 0x7109871A
 APK_PADDING_BLOCK_ID = 0x42726577
 SIG_RSA_PKCS1_V1_5_WITH_SHA256 = 0x0103
-CHUNK_SIZE = 1024 * 1024  # 1 MiB (APK v2 spec)
+CHUNK_SIZE = 1024 * 1024
 
 _SHA256_DIGEST_INFO_PREFIX = bytes.fromhex("3031300d060960864801650304020105000420")
-_ZIP_ALIGN_EXTRA_ID = 0xD935  # Android zipalign padding extra header ID
+_ZIP_ALIGN_EXTRA_ID = 0xD935
 
-# Android 单 APK（v2 签名规范禁止 ZIP64）的真实 32 位无符号格式上限
 ANDROID_APK_MAX_ENTRIES = 65535
 ANDROID_APK_MAX_U32 = 0xFFFFFFFF
-ANDROID_APK_SIG_RESERVE = 2 * 1024 * 1024  # 为 v2 签名块 + EOCD 预留 2 MiB
+ANDROID_APK_SIG_RESERVE = 2 * 1024 * 1024
 
 _PACKER_SO_NAMES = (
     "libjiagu.so",
@@ -64,8 +55,8 @@ _OLD_META_SIG_RE = re.compile(r"^META-INF/(?:MANIFEST\.MF|[^/]+\.(?:SF|RSA|DSA|E
 
 @dataclass
 class ApkInspectResult:
-    engine: str  # "renpy" | "webview" | "unsupported"
-    sub_engine: str  # "renpy_x" | "renpy" | "rpgm_mv_mz" | "tyrano" | "twine" | "html5" | "unity" | "packed" | "unknown"
+    engine: str
+    sub_engine: str
     entry_root: str = ""
     html_entry: str = ""
     use_x_prefix: bool = False
@@ -105,7 +96,6 @@ def _extract_webview_title_from_zf(
     entry_root: str,
     html_entry: str,
 ) -> str:
-    """从已打开的 WebView APK ZIP 中轻量提取内部游戏标题（System.json 优先，回退 <title>）。"""
     sys_target = (entry_root + "data/system.json").lower()
     for orig_n, ln in zip(names, lower_names):
         if ln == sys_target:
@@ -133,7 +123,6 @@ def _extract_webview_title_from_zf(
 
 
 def _extract_apk_title_fast(apk_path: str) -> str:
-    """轻量读取 WebView APK 内部 gameTitle / <title>；失败或非 WebView 返回空字符串。"""
     if not apk_path or not os.path.isfile(apk_path) or not zipfile.is_zipfile(apk_path):
         return ""
     try:
@@ -162,7 +151,6 @@ def _extract_apk_title_fast(apk_path: str) -> str:
 
 
 def _normalize_match_tokens(text: str) -> Set[str]:
-    """将文件名/游戏标题规整为用于匹配防呆的核心词元集合。"""
     if not text:
         return set()
     s = str(text).strip()
@@ -170,7 +158,6 @@ def _normalize_match_tokens(text: str) -> Set[str]:
         if s.lower().endswith(ext):
             s = s[: -len(ext)]
             break
-    # 拆分驼峰边界
     s = re.sub(r"(?<=[a-z])(?=[A-Z])", " ", s)
     s = re.sub(r"(?<=[A-Z])(?=[A-Z][a-z])", " ", s)
     parts = re.findall(r"[A-Za-z0-9]+|[\u4e00-\u9fff\u3040-\u30ff\uac00-\ud7af]+", s)
@@ -192,7 +179,6 @@ def _normalize_match_tokens(text: str) -> Set[str]:
 
 
 def _collect_json_tokens(json_path: str) -> Set[str]:
-    """提取译文 JSON/JS 对应的游戏词元；通用文件名（如 zh_patch.json）回溯最多 2 级父目录。"""
     if not json_path:
         return set()
     norm = os.path.normpath(json_path)
@@ -227,7 +213,6 @@ def _collect_json_tokens(json_path: str) -> Set[str]:
 
 
 def _tokens_overlap(a: Set[str], b: Set[str]) -> bool:
-    """判断两组核心词元是否存在有效重合（精确交集或长词包含）。"""
     if not a or not b:
         return False
     if a & b:
@@ -249,7 +234,6 @@ def check_target_json_match(
     *,
     apk_title: Optional[str] = None,
 ) -> Tuple[bool, str]:
-    """校验目标 APK/游戏目录与所选译文 JSON 是否匹配；返回 (是否放行, 警告文案)。"""
     target_name = os.path.basename(os.path.normpath(target_path)) if target_path else ""
     json_name = os.path.basename(os.path.normpath(json_path)) if json_path else ""
     target_tokens = _normalize_match_tokens(target_name)
@@ -257,7 +241,6 @@ def check_target_json_match(
         target_tokens |= _normalize_match_tokens(apk_title)
     json_tokens = _collect_json_tokens(json_path)
 
-    # 任一侧无有效游戏特征词元（如通用文件名 ManualTransFile.zh.json），视为无法判定并放行避免误报
     if not target_tokens or not json_tokens:
         return True, ""
     if _tokens_overlap(target_tokens, json_tokens):
@@ -279,7 +262,6 @@ def check_apk_json_match(
     *,
     apk_title: Optional[str] = None,
 ) -> Tuple[bool, str]:
-    """校验目标 APK 与所选译文 JSON 是否匹配；未传入 apk_title 时自动轻量探测内部标题。"""
     resolved_title = _extract_apk_title_fast(apk_path) if apk_title is None else apk_title
     return check_target_json_match(apk_path, json_path, apk_title=resolved_title)
 
@@ -290,7 +272,6 @@ def find_matching_translated_json(
     *,
     apk_title: Optional[str] = None,
 ) -> str:
-    """在 output_dir（默认 OUTPUT_DIR）中按修改时间倒序查找与目标游戏名匹配的译文 .json；无匹配返回空串。"""
     search_dir = output_dir or OUTPUT_DIR
     if not search_dir or not os.path.isdir(search_dir):
         return ""
@@ -319,11 +300,8 @@ def find_matching_translated_json(
     return ""
 
 
-# ============================================================================
 # 1. 纯 Python APK 引擎探测（仅读取 ZIP 中央目录，不解压整包）
-# ============================================================================
 def inspect_apk(apk_path: str) -> ApkInspectResult:
-    """毫秒级识别 APK 引擎类型并提前拦截 Unity / 加固壳等不支持的安装包。"""
     if not apk_path or not os.path.isfile(apk_path):
         raise FileNotFoundError(f"找不到 APK 文件: {apk_path}")
     if not zipfile.is_zipfile(apk_path):
@@ -337,7 +315,6 @@ def inspect_apk(apk_path: str) -> ApkInspectResult:
         names = zf.namelist()
         lower_names = [n.lower() for n in names]
 
-        # 1) 加固壳检测
         for ln in lower_names:
             base = ln.rsplit("/", 1)[-1]
             if base in _PACKER_SO_NAMES or re.match(r"^libshella-[\d.]+\.so$", base):
@@ -347,7 +324,6 @@ def inspect_apk(apk_path: str) -> ApkInspectResult:
                     summary=f"检测到商业加固壳组件（{base}），修改并重签名可能导致闪退，已中止。",
                 )
 
-        # 2) Unity APK 检测（一期暂不支持静态回写）
         has_unity_data = any(ln.startswith("assets/bin/data/") for ln in lower_names)
         has_unity_so = any(ln.startswith("lib/") and ln.endswith("/libunity.so") for ln in lower_names)
         if has_unity_data or has_unity_so:
@@ -357,7 +333,6 @@ def inspect_apk(apk_path: str) -> ApkInspectResult:
                 summary="检测到 Unity APK。一期轻量化方案仅支持 Ren'Py 与 RPG Maker MV/MZ / HTML5 WebView APK，暂不支持 Unity APK 静态资产回写。",
             )
 
-        # 3) Ren'Py APK 检测（官方 Android 打包默认使用 assets/x-game/ 与 x- 前缀）
         has_x_game = any(ln.startswith("assets/x-game/") for ln in lower_names)
         has_game = any(ln.startswith("assets/game/") for ln in lower_names)
         has_renpy_so = any(ln.startswith("lib/") and "librenpython.so" in ln for ln in lower_names)
@@ -378,7 +353,6 @@ def inspect_apk(apk_path: str) -> ApkInspectResult:
                 summary="识别为 Ren'Py Android APK（assets/game/；运行时自动调用安卓系统默认字体）",
             )
 
-        # 4) WebView / RPG Maker MV&MZ / Tyrano / Twine HTML5 APK 检测
         html_entry = ""
         for cand in ("assets/www/index.html", "assets/index.html"):
             for orig_n, ln in zip(names, lower_names):
@@ -437,9 +411,7 @@ def inspect_apk(apk_path: str) -> ApkInspectResult:
     )
 
 
-# ============================================================================
 # 2. 纯 Python ASN.1 DER 编码 / 解码 + RSA-2048 密钥与证书生成
-# ============================================================================
 def _der_len(length: int) -> bytes:
     if length < 0x80:
         return bytes([length])
@@ -456,7 +428,6 @@ def _der_int(val: int) -> bytes:
         return _der_tlv(0x02, b"\x00")
     nbytes = (val.bit_length() + 8) // 8
     raw = val.to_bytes(nbytes, "big", signed=True)
-    # 保证最小编码
     while len(raw) > 1 and raw[0] == 0 and (raw[1] & 0x80) == 0:
         raw = raw[1:]
     while len(raw) > 1 and raw[0] == 0xFF and (raw[1] & 0x80) == 0x80:
@@ -566,7 +537,6 @@ def _is_probable_prime(n: int, rounds: int = 40) -> bool:
 def _generate_prime(bits: int) -> int:
     while True:
         cand = secrets.randbits(bits) | (1 << (bits - 1)) | (1 << (bits - 2)) | 1
-        # 快速小素数筛
         ok = True
         for p in _SMALL_PRIMES:
             if cand % p == 0:
@@ -660,7 +630,7 @@ class ApkSigner:
             _der_set(_der_seq(_der_oid(_OID_ORGANIZATION), _der_utf8("LocalGameTranslator"))),
         )
         validity_der = _der_seq(_der_utctime("240101000000Z"), _der_utctime("491231235959Z"))
-        version_der = _der_tlv(0xA0, _der_int(2))  # X.509 v3
+        version_der = _der_tlv(0xA0, _der_int(2))
         tbs_der = _der_seq(
             version_der,
             _der_int(serial),
@@ -727,7 +697,6 @@ class ApkSigner:
 
 
 def load_or_create_apk_signer(keystore_dir: Optional[str] = None) -> ApkSigner:
-    """加载或首次生成本机持久 RSA-2048 自签证书（同一台电脑后续热更新可覆盖安装不丢存档）。"""
     ks_dir = keystore_dir or os.path.join(ROOT, "20_env", "apk_keystore")
     ks_path = os.path.join(ks_dir, "local_apk_signer.json")
     if os.path.isfile(ks_path):
@@ -740,11 +709,8 @@ def load_or_create_apk_signer(keystore_dir: Optional[str] = None) -> ApkSigner:
     return signer
 
 
-# ============================================================================
 # 3. 纯 Python JAR v1 清单生成、ZipAlign 对齐写入与 APK v2 流式签名/验签
-# ============================================================================
 def _mf_wrap_line(line: str) -> bytes:
-    """按 JAR 规范以 UTF-8 字节 <= 70 折行，续行前加单个空格，使用 CRLF。"""
     raw = line.encode("utf-8")
     if len(raw) <= 70:
         return raw + b"\r\n"
@@ -811,7 +777,6 @@ def _dos_date_time(dt: Tuple[int, int, int, int, int, int]) -> Tuple[int, int]:
 
 
 class _AlignedApkZipWriter:
-    """纯 Python 标准 32 位无符号流式 ZIP 写入器（对齐 Android APK v2 规范：上限 ~3.95 GB / 65,535 文件，绝不写入 ZIP64 记录）。"""
 
     def __init__(self, path: str):
         self._fp = open(path, "wb")
@@ -877,12 +842,11 @@ class _AlignedApkZipWriter:
             )
 
         dos_time, dos_date = _dos_date_time(date_time)
-        # Local File Header (30B)
         self._fp.write(
             struct.pack(
                 "<IHHHHHIIIHH",
                 0x04034B50,
-                20,  # version needed
+                20,
                 flag_bits,
                 method,
                 dos_time,
@@ -911,8 +875,8 @@ class _AlignedApkZipWriter:
                 struct.pack(
                     "<IHHHHHHIIIHHHHHII",
                     0x02014B50,
-                    20,  # version made by
-                    20,  # version needed
+                    20,
+                    20,
                     flag_bits,
                     method,
                     dos_time,
@@ -921,10 +885,10 @@ class _AlignedApkZipWriter:
                     comp_size,
                     uncomp_size,
                     len(name_bytes),
-                    0,  # extra length in CD
-                    0,  # comment length
-                    0,  # disk number start
-                    0,  # internal file attrs
+                    0,
+                    0,
+                    0,
+                    0,
                     external_attr & 0xFFFFFFFF,
                     lfh_offset,
                 )
@@ -1060,7 +1024,6 @@ def _build_apk_sig_block(v2_value: bytes) -> bytes:
     pairs.extend(struct.pack("<QI", 4 + len(v2_value), APK_SIGNATURE_SCHEME_V2_BLOCK_ID))
     pairs.extend(v2_value)
 
-    # 填充至 4096 字节整数倍（规范推荐，保持 4K 页对齐）
     base_total = 8 + len(pairs) + 8 + 16
     rem = base_total % 4096
     if rem != 0:
@@ -1076,7 +1039,6 @@ def _build_apk_sig_block(v2_value: bytes) -> bytes:
 
 
 def sign_apk_v2(unsigned_apk_path: str, out_apk_path: str, signer: ApkSigner):
-    """流式为已对齐 APK 注入 APK Signature Scheme v2 签名块（支持大体积 APK，低内存占用）。"""
     file_size = os.path.getsize(unsigned_apk_path)
     with open(unsigned_apk_path, "rb") as fp:
         eocd_pos, eocd_bytes = _find_zip_eocd(fp, file_size)
@@ -1150,7 +1112,6 @@ def _read_lp_slice(buf: bytes, pos: int) -> Tuple[bytes, int]:
 
 
 def verify_apk_v2_signature(apk_path: str) -> Tuple[bool, str]:
-    """独立校验 APK Signature Scheme v2 签名块、分块摘要与 RSA-2048 公钥签名。"""
     try:
         file_size = os.path.getsize(apk_path)
         with open(apk_path, "rb") as fp:
@@ -1226,9 +1187,7 @@ def verify_apk_v2_signature(apk_path: str) -> Tuple[bool, str]:
         return False, f"验签异常: {exc}"
 
 
-# ============================================================================
 # 4. 主入口：将 PC 端 .zh.json 注入并双签名到目标 APK
-# ============================================================================
 def _inject_webview_html_scripts(html_src: str) -> str:
     block_re = re.compile(re.escape(PATCH_TAG_START) + r".*?" + re.escape(PATCH_TAG_END), re.S)
     html_src = block_re.sub("", html_src)
@@ -1258,10 +1217,6 @@ def patch_apk_with_json(
     cancel_event: Optional[Any] = None,
     include_cheat_box: bool = False,
 ) -> Tuple[str, str, str]:
-    """将已翻译 .zh.json 注入到 Ren'Py 或 WebView APK，使用安卓系统默认字体并完成对齐 + v1/v2 双签名。
-
-    返回 (engine, output_apk_path, summary_msg)。
-    """
     def _log(msg: str):
         if log_cb:
             log_cb(msg)
@@ -1302,7 +1257,6 @@ def patch_apk_with_json(
         rpy_entry = f"{root_dir}{p}z_zh_patch.rpy"
         rpyc_entry = f"{root_dir}{p}z_zh_patch.rpyc"
         json_entry = f"{root_dir}{p}zh_patch.json"
-        # Ren'Py Android 下 x- 前缀资产保持 ZIP_STORED 最稳妥；不打包任何 .ttf，运行时自动采用手机系统默认字体
         overrides[rpy_entry] = (RENPY_PATCH_RPY.encode("utf-8"), zipfile.ZIP_STORED)
         overrides[json_entry] = (
             json.dumps(changed, ensure_ascii=False, separators=(",", ":")).encode("utf-8"),

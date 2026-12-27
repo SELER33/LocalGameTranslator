@@ -1,10 +1,5 @@
 # -*- coding: utf-8 -*-
-"""本地高速游戏翻译基地车（GUI 主界面）
-特点：
-- 绿色单文件展开：所有目录、模型、运行时与缓存严格落在程序所在目录；
-- 右上角内置「使用说明书」与「游戏类型与补丁说明」随时查阅；
-- 支持自动硬件检测（CUDA/Vulkan/CPU）+ 多源测速展开 + 高速并发翻译 + 无损补丁安装/卸载（兼容 MTool 文件格式）。
-"""
+"""本地高速游戏翻译基地车（GUI 主界面）"""
 from __future__ import annotations
 
 import asyncio
@@ -116,9 +111,7 @@ from .unity_runtime import (
     inspect_unity_game,
 )
 
-# ============================================================================
 # 内置说明书与支持类型说明（位于主界面右上角按钮）
-# ============================================================================
 USER_MANUAL_TEXT = """按 Ctrl + 1 至 5 切换左侧页面。游戏目录跨页同步，任务进度和运行日志在底部查看。\n\n【一、什么是“基地车模式”？】
 本程序采用单文件绿色免安装设计：把本 exe 放进任意空文件夹双击，程序会自动在同级目录展开以下结构，不往 C 盘或系统目录写入垃圾文件：
   • 00_input\\   ：存放待翻译 JSON（支持本工具提取文件及 MTool 导出的 ManualTransFile.json）
@@ -245,7 +238,6 @@ def compute_fitted_window_size(
     pad_w: int = 44,
     pad_h: int = 32,
 ) -> tuple[int, int]:
-    """按当前 DPI 实际渲染所需宽高计算弹窗尺寸，保证文字与全部选项完整展示且不超出屏幕。"""
     max_w = max(480, scr_w - 60)
     max_h = max(360, scr_h - 80)
     fit_w = min(max(min_w, req_w + pad_w), max_w)
@@ -254,7 +246,6 @@ def compute_fitted_window_size(
 
 
 def _measure_min_horizontal_width(widget: tk.Misc) -> int:
-    """递归测量容器内所有横向 pack 行的最小总宽度，防止高 DPI 下按钮折叠或裁切。"""
     max_w = 0
     try:
         children = widget.winfo_children()
@@ -289,13 +280,11 @@ def _measure_min_horizontal_width(widget: tk.Misc) -> int:
 
 
 def get_app_icon_path() -> str | None:
-    """定位随程序内置的 Windows 多分辨率应用图标（30_src/assets/app_icon.ico）。"""
     cand = os.path.join(os.path.dirname(os.path.abspath(__file__)), "assets", "app_icon.ico")
     return cand if os.path.isfile(cand) else None
 
 
 def _apply_app_icon(root: tk.Tk) -> bool:
-    """为主窗口及全部子弹窗应用应用图标，并绑定独立 Windows 任务栏 AppUserModelID。"""
     if sys.platform == "win32":
         try:
             ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID("LocalGameTranslator.App")
@@ -314,7 +303,7 @@ def _apply_app_icon(root: tk.Tk) -> bool:
 class TranslatorApp:
     def __init__(self, root: tk.Tk):
         self.root = root
-        self.root.title("LocalGameTranslator  2.1.2    |    本地游戏翻译")
+        self.root.title("LocalGameTranslator  2.1.3    |    本地游戏翻译")
         _apply_app_icon(self.root)
         self.root.geometry("1080x760")
         self.root.minsize(820, 650)
@@ -335,7 +324,6 @@ class TranslatorApp:
         }
         self._generic_loc_widgets: dict[str, object] = {}
 
-        # 确保基础目录与配置文件先展开到位
         ensure_base_structure()
         self.cfg = load_config()
 
@@ -346,7 +334,6 @@ class TranslatorApp:
         self.root.protocol("WM_DELETE_WINDOW", self._on_close)
 
     def _apply_min_window_size(self, grow_only: bool = False):
-        """按当前系统 DPI 实际渲染尺寸动态锁定最小宽高，彻底防止缩小窗口时按钮或文字被隐藏。"""
         self.root.update_idletasks()
         req_w = self.root.winfo_reqwidth()
         req_h = self.root.winfo_reqheight()
@@ -389,7 +376,6 @@ class TranslatorApp:
                 self.root.geometry(f"{max(cur_w, min_w)}x{max(cur_h, min_h)}")
 
     def _fit_dialog_window(self, win: tk.Toplevel, min_w: int, min_h: int, grow_only: bool = False):
-        """在弹窗控件布局完成或动态文本变长时，按当前系统 DPI 实际渲染尺寸自动撑开，防止文字与按钮被裁切。"""
         win.update_idletasks()
         try:
             dpi_scale = max(1.0, float(win.winfo_fpixels("1i")) / 96.0)
@@ -513,7 +499,7 @@ class TranslatorApp:
         sidebar.pack(side="left", fill="y")
         ttk.Label(sidebar, text="游戏翻译", style="Brand.TLabel", font=(face, 14, "bold")).pack(anchor="w", padx=12)
         ttk.Label(sidebar, text="LocalGameTranslator", style="Rail.TLabel").pack(anchor="w", padx=12)
-        ttk.Label(sidebar, text="v2.1.2", style="Rail.TLabel").pack(anchor="w", padx=12, pady=(2, 20))
+        ttk.Label(sidebar, text="v2.1.3", style="Rail.TLabel").pack(anchor="w", padx=12, pady=(2, 20))
         main = ttk.Frame(self.root, padding=(22, 14, 22, 12))
         main.pack(side="left", fill="both", expand=True)
         header = row(main)
@@ -754,7 +740,7 @@ class TranslatorApp:
         self._copy_button.configure(text="已复制" if content else "暂无日志")
         self.root.after(1400, lambda: self._copy_button.configure(text="复制日志"))
 
-    # -------------------- 通用 UI 辅助 --------------------
+    # 通用 UI 辅助
     def _log(self, msg: str):
         ts = time.strftime("%H:%M:%S")
         line = f"[{ts}] {msg}\n"
@@ -816,9 +802,8 @@ class TranslatorApp:
         txt.pack(fill=tk.BOTH, expand=True)
         ttk.Button(frm, text="关闭", command=win.destroy).pack(anchor=tk.E, pady=(8, 0))
 
-    # -------------------- 初始化与硬件检测 --------------------
+    # 初始化与硬件检测
     def _init_state_async(self):
-        # 自动填入 00_input 下最新 json
         try:
             latest = pick_default_input()
             self.input_var.set(latest)
@@ -872,7 +857,7 @@ class TranslatorApp:
         self._nav[4][0].configure(text="05    运行环境" if llama_ok and model_ok else "05    环境待部署")
         self._apply_min_window_size(grow_only=True)
 
-    # -------------------- 文件与目录选择 --------------------
+    # 文件与目录选择
     def _browse_input(self):
         path = filedialog.askopenfilename(
             title="选择待翻译 JSON（兼容 MTool ManualTransFile.json）",
@@ -1008,7 +993,6 @@ class TranslatorApp:
             pass
 
     def _on_manage_base_click(self):
-        """防误触三连击保护：需在 5 秒内连续点击 3 次方可进入迁移/打包/卸载管理窗口。"""
         if self.is_busy:
             return
         if self._manage_reset_job is not None:
@@ -1055,7 +1039,6 @@ class TranslatorApp:
             justify=tk.LEFT,
         ).pack(anchor=tk.W, pady=(2, 10))
 
-        # 卡片 A：迁移与打包回收
         box_m = ttk.LabelFrame(frm, text=" 1. 转移硬盘 / 打包回收（免重新下载模型与加速引擎） ", padding=10)
         box_m.pack(fill=tk.X, pady=(0, 10))
         ttk.Label(
@@ -1168,7 +1151,6 @@ class TranslatorApp:
         )
         btn_zip.pack(side=tk.LEFT)
 
-        # 卡片 B：一键出售 / 卸载清理
         box_u = ttk.LabelFrame(frm, text=" 2. 一键卸载 / 清理空间（严格白名单，防误删同级其他文件） ", padding=10)
         box_u.pack(fill=tk.X)
 
@@ -1224,7 +1206,6 @@ class TranslatorApp:
                     messagebox.showerror("卸载失败", str(e), parent=win)
                 return
 
-            # 源码运行且选择保留译文：直接原地清理并刷新就绪状态
             removed, deferred = cleanup_workspace_files(ROOT, keep_user_outputs=True, delete_self_exe=False)
             self._log(f"[清理完成] 已清理: {', '.join(removed) if removed else '无'}")
             llama_ok, model_ok, model_rel = check_ready()
@@ -1271,7 +1252,6 @@ class TranslatorApp:
         self._detect_job = self.root.after(240, self._inspect_selected_game)
 
     def _jump_to_generic_loc(self):
-        """从 01 游戏汉化直接切换到 04 游戏工具并打开通用明文 / 语言包窗口。"""
         self._show_page(3)
         self._open_generic_loc_dialog()
 
@@ -1370,7 +1350,7 @@ class TranslatorApp:
                     self._set_generic_jump_visible(False)
                     self.engine_hint_var.set("未识别为已知引擎目录，请确认选择了游戏根目录")
 
-    # -------------------- 动作 1：基地车展开部署 --------------------
+    # 动作 1：基地车展开部署
     def _start_deploy(self):
         if self.is_busy:
             return
@@ -1412,7 +1392,7 @@ class TranslatorApp:
         self.worker_thread = threading.Thread(target=_worker, daemon=True)
         self.worker_thread.start()
 
-    # -------------------- 动作 2：仅扫描语种 --------------------
+    # 动作 2：仅扫描语种
     def _start_scan_only(self):
         if self.is_busy:
             return
@@ -1450,7 +1430,7 @@ class TranslatorApp:
 
         threading.Thread(target=_worker, daemon=True).start()
 
-    # -------------------- 动作 3：开始全量翻译（支持可选全自动汉化模式） --------------------
+    # 动作 3：开始全量翻译（支持可选全自动汉化模式）
     def _is_generic_loc_only(self, game_dir: str) -> bool:
         try:
             resolve_extractable_game_dir(game_dir)
@@ -1522,7 +1502,6 @@ class TranslatorApp:
         return True
 
     def _start_oneclick_pipeline(self):
-        """全自动流水线：从游戏目录提取原文 -> 本地/混合高速翻译 -> 自动安装无损中文补丁。"""
         if self.is_busy:
             return
         game_dir = self.game_dir_var.get().strip()
@@ -1724,7 +1703,6 @@ class TranslatorApp:
                             done_map.update(refined)
                             run_stats["failed"] = len(failed_reviews)
 
-                # 即使中途点击了停止，也把已完成部分写入输出并保存断点
                 translate_set = set(scan.to_translate_indices)
                 out_data = {}
                 changed = 0
@@ -1839,7 +1817,7 @@ class TranslatorApp:
         self.worker_thread = threading.Thread(target=_worker, daemon=True)
         self.worker_thread.start()
 
-    # -------------------- 动作 4：安装/导出/卸载补丁 --------------------
+    # 动作 4：安装/导出/卸载补丁
     def _install_patch(self):
         if self.is_busy:
             return
@@ -1854,7 +1832,6 @@ class TranslatorApp:
             messagebox.showerror("补丁安装失败", str(e))
             return
 
-        # 防张冠李戴与半成品提醒
         chk = check_translation_match_and_completeness(json_path, game_dir)
         if chk["name_mismatch"]:
             ans = messagebox.askyesnocancel(
@@ -1935,7 +1912,6 @@ class TranslatorApp:
         threading.Thread(target=_worker, daemon=True).start()
 
     def _apply_unity_demosaic(self):
-        """在图形界面内单独安装、热切换或移除 Unity 可选去码插件（无需重翻）。"""
         if self.is_busy:
             return
         game_dir = self.game_dir_var.get().strip()
@@ -1974,7 +1950,6 @@ class TranslatorApp:
         threading.Thread(target=_worker, daemon=True).start()
 
     def _apply_unity_inspector(self):
-        """在图形界面内单独安装、热切换或移除 Unity 通用对象/字段检查器（GPL-3.0 外部按需桥接）。"""
         if self.is_busy:
             return
         game_dir = self.game_dir_var.get().strip()
@@ -2013,7 +1988,6 @@ class TranslatorApp:
         threading.Thread(target=_worker, daemon=True).start()
 
     def _open_apk_patch_dialog(self):
-        """轻量化 APK 译文注入弹窗（一期：Ren'Py 与 RPG Maker MV/MZ / HTML5 WebView，安卓系统默认字体 + v1/v2 双签名）。"""
         if self.is_busy:
             return
         win = tk.Toplevel(self.root)
@@ -2026,11 +2000,9 @@ class TranslatorApp:
         frm = ttk.Frame(win, padding=14)
         frm.pack(fill=tk.BOTH, expand=True)
 
-        # 先固定底部操作栏，避免动态文案变长时把按钮挤出窗口
         btns = ttk.Frame(frm)
         btns.pack(side=tk.BOTTOM, fill=tk.X, pady=(10, 0))
 
-        # 1) 源 APK
         apk_var = tk.StringVar(value="")
         info_var = tk.StringVar(value="请选择目标游戏的 .apk 安装包（仅扫描清单，不解压原包）")
         json_var = tk.StringVar(value="")
@@ -2104,7 +2076,6 @@ class TranslatorApp:
         lbl_info = ttk.Label(frm, textvariable=info_var, style="Sub.TLabel", wraplength=wrap_w, justify=tk.LEFT)
         lbl_info.pack(anchor=tk.W, pady=(0, 8))
 
-        # 2) 译文 JSON
         row2 = ttk.Frame(frm)
         row2.pack(fill=tk.X, pady=(0, 6))
         ttk.Label(row2, text="译文 JSON:", width=12).pack(side=tk.LEFT)
@@ -2133,7 +2104,6 @@ class TranslatorApp:
         lbl_match_warn.pack(anchor=tk.W, pady=(0, 6))
         json_var.trace_add("write", _refresh_match_warn)
 
-        # 3) 输出 APK
         row3 = ttk.Frame(frm)
         row3.pack(fill=tk.X, pady=(0, 6))
         ttk.Label(row3, text="输出 APK:", width=12).pack(side=tk.LEFT)
@@ -2163,7 +2133,6 @@ class TranslatorApp:
         )
         chk_apk_cb.pack(anchor=tk.W, pady=(0, 8))
 
-        # 说明区
         note_txt = (
             "说明：一期支持 Ren'Py 与 RPG Maker MV/MZ / Tyrano / Twine HTML5 WebView APK；"
             "安卓端自动使用手机系统默认字体（零外挂字库、零 Java 依赖），采用纯 Python 4K 对齐与 v1+v2 双签名。"
@@ -2173,7 +2142,6 @@ class TranslatorApp:
             anchor=tk.W, pady=(0, 10)
         )
 
-        # 进度条
         prog_var = tk.DoubleVar(value=0.0)
         prog_bar = ttk.Progressbar(frm, variable=prog_var, maximum=100.0)
         prog_bar.pack(fill=tk.X, pady=(0, 4))
@@ -2288,10 +2256,8 @@ class TranslatorApp:
         self._fit_dialog_window(win, min_w=680, min_h=380)
 
     def _open_win_to_apk_dialog(self):
-        """实验性功能：第一梯队 Windows HTML5 游戏一键转换为独立 APK（可选同步内嵌中文补丁）。"""
         if self.is_busy:
             return
-        # 每次点入均明确提醒实验性状态、支持列表、潜在问题与 Ren'Py 注入推荐
         if not messagebox.askokcancel(
             "实验性功能提示 — Win 版转 APK",
             WIN_TO_APK_EXPERIMENTAL_NOTICE,
@@ -2309,7 +2275,6 @@ class TranslatorApp:
         frm = ttk.Frame(win, padding=14)
         frm.pack(fill=tk.BOTH, expand=True)
 
-        # 先固定底部操作栏，避免动态文案/警告变长时把按钮挤出窗口
         btns = ttk.Frame(frm)
         btns.pack(side=tk.BOTTOM, fill=tk.X, pady=(10, 0))
 
@@ -2394,7 +2359,6 @@ class TranslatorApp:
                     safe_nm = re.sub(r'[\\/:*?"<>|]+', "_", res.default_app_name).strip(" ._") or "webgame"
                     out_var.set(os.path.join(os.path.dirname(res.game_root), f"{safe_nm}_android_exp.apk"))
 
-        # 1) PC 游戏目录
         row1 = ttk.Frame(frm)
         row1.pack(fill=tk.X, pady=(0, 4))
         ttk.Label(row1, text="PC 游戏目录:", width=13).pack(side=tk.LEFT)
@@ -2412,7 +2376,6 @@ class TranslatorApp:
             anchor=tk.W, pady=(0, 8)
         )
 
-        # 2) 可选译文 .zh.json / zh_patch_data.js
         row2 = ttk.Frame(frm)
         row2.pack(fill=tk.X, pady=(0, 6))
         selector = ttk.Combobox(row2, width=10, state="readonly", textvariable=mode,
@@ -2446,7 +2409,6 @@ class TranslatorApp:
         btn_clr_json = ttk.Button(row2, text="清空", width=5, command=_clear_json)
         btn_clr_json.pack(side=tk.LEFT)
 
-        # 3) 应用名称 & 图标
         row3 = ttk.Frame(frm)
         row3.pack(fill=tk.X, pady=(0, 6))
         ttk.Label(row3, text="应用名称:", width=13).pack(side=tk.LEFT)
@@ -2466,7 +2428,6 @@ class TranslatorApp:
         btn_b_icon = ttk.Button(row3, text="浏览...", command=_browse_icon)
         btn_b_icon.pack(side=tk.LEFT)
 
-        # 4) 输出 APK
         row4 = ttk.Frame(frm)
         row4.pack(fill=tk.X, pady=(0, 6))
         ttk.Label(row4, text="输出 APK:", width=13).pack(side=tk.LEFT)
@@ -2488,7 +2449,6 @@ class TranslatorApp:
         btn_b_out = ttk.Button(row4, text="另存为...", command=_browse_out)
         btn_b_out.pack(side=tk.LEFT)
 
-        # 5) 高级：可选本地壳模板
         row5 = ttk.Frame(frm)
         row5.pack(fill=tk.X, pady=(0, 8))
         ttk.Label(row5, text="壳模板(留空自动):", width=13).pack(side=tk.LEFT)
@@ -2666,7 +2626,6 @@ class TranslatorApp:
         self._fit_dialog_window(win, min_w=700, min_h=470)
 
     def _open_rpgm_save_editor_dialog(self):
-        """纯 Python 离线 RPG Maker MV (.rpgsave) / MZ (.rmmzsave) 存档修改箱。"""
         win = tk.Toplevel(self.root)
         win.title("RPG 存档修改箱（MV .rpgsave / MZ .rmmzsave · 自动备份）")
         win.transient(self.root)
@@ -2701,7 +2660,6 @@ class TranslatorApp:
         nb = ttk.Notebook(frm)
         nb.pack(fill=tk.BOTH, expand=True)
 
-        # Tab 1: 基础 / 角色
         tab_base = ttk.Frame(nb, padding=10)
         nb.add(tab_base, text="基础 / 角色")
 
@@ -2761,7 +2719,6 @@ class TranslatorApp:
 
         actor_cb.bind("<<ComboboxSelected>>", _sync_actor_to_ui)
 
-        # Tab 2: 物品 / 武器 / 防具
         tab_item = ttk.Frame(nb, padding=10)
         nb.add(tab_item, text="物品 / 装备")
         item_cat_var = tk.StringVar(value="items")
@@ -2824,7 +2781,6 @@ class TranslatorApp:
         ttk.Button(it_top, text="筛选", command=_refresh_items).pack(side=tk.LEFT)
         ttk.Button(it_edit, text="应用", style="Secondary.TButton", command=_apply_item).pack(side=tk.LEFT, padx=6)
 
-        # Tab 3: 开关
         tab_sw = ttk.Frame(nb, padding=10)
         nb.add(tab_sw, text="开关")
         sw_q_var = tk.StringVar(value="")
@@ -2878,7 +2834,6 @@ class TranslatorApp:
         ttk.Button(sw_top, text="筛选", command=_refresh_sw).pack(side=tk.LEFT)
         ttk.Button(sw_ed, text="应用", style="Secondary.TButton", command=_apply_sw).pack(side=tk.LEFT, padx=6)
 
-        # Tab 4: 变量
         tab_var = ttk.Frame(nb, padding=10)
         nb.add(tab_var, text="变量")
         vr_q_var = tk.StringVar(value="")
@@ -3024,7 +2979,6 @@ class TranslatorApp:
         self._fit_dialog_window(win, min_w=700, min_h=520)
 
     def _open_generic_loc_dialog(self):
-        """通用明文 / 语言包翻译工具（非模态单例，留在原处等待译文回传，小众与自研游戏引擎 Phase 1）。"""
         existing = getattr(self, "_generic_loc_win", None)
         if existing is not None:
             try:

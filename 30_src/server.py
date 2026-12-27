@@ -21,7 +21,6 @@ def _find_free_port(host: str = "127.0.0.1") -> int:
 
 
 def query_gpu_vram_mb() -> Tuple[int, int] | None:
-    """返回 (free_mb, total_mb)，失败返回 None。"""
     try:
         out = subprocess.check_output(
             ["nvidia-smi", "--query-gpu=memory.free,memory.total", "--format=csv,noheader,nounits"],
@@ -49,7 +48,6 @@ class LlamaServer:
         self.active_ctx: int = int(cfg.ctx_size)
 
     def _plan_vram(self) -> Tuple[int, int, int, str]:
-        """根据当前实时空闲显存，安全吃满可用显存（保留安全余量防止现有程序崩溃或溢出共享内存）。"""
         model_mb = os.path.getsize(self.cfg.model_abs_path) / (1024 * 1024)
         ctx_per_slot = max(384, int(self.cfg.ctx_per_slot))
         min_slots = max(1, int(self.cfg.min_parallel_slots))
@@ -74,21 +72,16 @@ class LlamaServer:
 
         free_mb, total_mb = vram
         reserve_mb = max(512, int(self.cfg.vram_reserve_mb))
-        # 计算 CUDA 上下文 + 计算图 + ubatch 缓冲的保守固定开销
-        # HY-MT1.5-1.8B(q8_0) 实测固定计算开销约 550~700 MiB；大模型(>=3.5GB) 约 900 MiB
         compute_overhead_mb = 900 if model_mb >= 3500 else 680
-        # 每 512 token 的 q8_0 KV 缓存 + 槽位元数据（1.8B 实测约 24 MiB/槽，7B 约 55 MiB/槽）
         mb_per_slot = (55.0 if model_mb >= 3500 else 24.0) * (ctx_per_slot / 512.0)
 
         kv_budget_mb = free_mb - reserve_mb - model_mb - compute_overhead_mb
         if kv_budget_mb < min_slots * mb_per_slot:
-            # 显存偏紧时缩小 ubatch 省下约 200 MiB 缓冲
             ubatch = min(ubatch, 512)
             compute_overhead_mb -= 180
             kv_budget_mb = free_mb - reserve_mb - model_mb - compute_overhead_mb
 
         raw_slots = int(kv_budget_mb // max(mb_per_slot, 1.0))
-        # 向下取 4 的倍数，保持在 [min_slots, max_slots]
         slots = max(min_slots, min(max_slots, (raw_slots // 4) * 4 if raw_slots >= 4 else raw_slots))
         ctx = slots * ctx_per_slot
 
@@ -177,7 +170,6 @@ class LlamaServer:
         print(f"[VRAM] {vram_info}", flush=True)
         atexit.register(self.stop)
 
-        # 启动尝试；若因瞬时显存不足失败，自动减半槽位安全降档重试
         attempts = [(slots, ctx_size, ubatch)]
         if slots > 8:
             half = max(8, (slots // 2 // 4) * 4 or 8)

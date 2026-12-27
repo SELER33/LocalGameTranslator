@@ -1,20 +1,12 @@
 # -*- coding: utf-8 -*-
-"""Unity 运行时（BepInEx + XUnity.AutoTranslator）自动识别、SHA-256 强校验缓存、黑体锚定与无损安装模块。
-
-核心能力：
-1. 自动识别目标 Unity 游戏的运行时架构（Mono vs IL2CPP）、位数（x64 vs x86）与 Unity 引擎版本号（如 2022.3 / 6000.0）；
-2. 按需拉取对应官方发行包（BepInEx 5.4.23.6 / BepInEx 6.0.0-be.794 IL2CPP / XUnity.AutoTranslator 5.6.4），
-   全部经内置 SHA-256 白名单强校验后缓存至 20_env/unity_runtime/（零重复下载、不膨胀单文件 EXE）；
-3. 保留玩家已有 BepInEx / Mod（绝不覆盖），对已有 AutoTranslatorConfig.ini 自动备份 .zh_bak；
-4. 全部字体统一锚定在黑体（UGUI OverrideFont=SimHei + TMP FallbackFontTextMeshPro=SimHei 或 20_env/fonts 中匹配版本的黑体 TMP SDF 资源包）；
-5. 完整输出新增文件清单与备份映射，供 zh_patch_manifest.json 与纯 Python 卸载器 100% 无损还原。
-"""
+"""Unity 运行时（BepInEx + XUnity.AutoTranslator）自动识别、SHA-256 强校验缓存、黑体锚定与无损安装模块。"""
 from __future__ import annotations
 
 import hashlib
 import os
 import re
 import shutil
+import stat
 import struct
 import threading
 import zipfile
@@ -28,12 +20,8 @@ from .config import ROOT
 UNITY_RUNTIME_CACHE_DIR = os.path.join(ROOT, "20_env", "unity_runtime")
 CUSTOM_FONT_DIR = os.path.join(ROOT, "20_env", "fonts")
 
-# 统一锚定的系统黑体字体名（Windows 内置黑体 simhei.ttf 的英文 OpenType Family Name，
-# Unity Font.GetOSInstalledFontNames() 在中/英文 Windows 下均返回 "SimHei"，
-# XUnity.AutoTranslator v5.6.4 的 UGUI 与 TextMeshPro 动态系统字体均原生识别）
 ANCHOR_FONT_NAME = "SimHei"
 
-# 官方发行包 SHA-256 强校验白名单（任何来源下载均须精确匹配，否则立即删除拒绝解压）
 UNITY_RUNTIME_CATALOG: Dict[str, Dict[str, object]] = {
     "bepinex_mono_x64": {
         "filename": "BepInEx_win_x64_5.4.23.6.zip",
@@ -91,7 +79,6 @@ UNITY_RUNTIME_CATALOG: Dict[str, Dict[str, object]] = {
             "https://gh-proxy.com/https://github.com/bbepis/XUnity.AutoTranslator/releases/download/v5.6.4/XUnity.AutoTranslator-BepInEx-IL2CPP-5.6.4.zip",
         ],
     },
-    # 可选第三方去码插件（GPL-3.0 独立上游发行包，不内嵌仓库或 EXE，仅按用户选择从官方源 SHA-256 校验拉取）
     "demosaic_mono": {
         "filename": "UniversalUnityDemosaics_BepInEx5_v1.7.zip",
         "sha256": "b1bf1c575659de330a75083dbd4297e54b362caf492abe38da53b43e86010d3d",
@@ -112,7 +99,6 @@ UNITY_RUNTIME_CATALOG: Dict[str, Dict[str, object]] = {
             "https://gh-proxy.com/https://github.com/ManlyMarco/UniversalUnityDemosaics/releases/download/v1.7/UniversalUnityDemosaics_BepInEx6_IL2CPP_net6_v1.7.zip",
         ],
     },
-    # 可选第三方通用字段检查器插件（GPL-3.0 独立上游发行包，不内嵌仓库或 EXE，仅按用户选择从官方源 SHA-256 校验拉取）
     "inspector_rue_mono": {
         "filename": "RuntimeUnityEditor.Bepin5_v6.3.2.2.zip",
         "sha256": "3b0f91e27ba75ced95c91550d78c31acb140be97a9efffa746469dae6fa7c582",
@@ -155,8 +141,6 @@ UNITY_RUNTIME_CATALOG: Dict[str, Dict[str, object]] = {
     },
 }
 
-# 可选 Unity 实时渲染去码模式（(mode_key, GUI 展示文案, Mono 对应 DLL 列表)）
-# 注意：官方建议逐个模式切换尝试，切勿同时放入全部 6 个 DLL 引发模型冲突。
 DEMOSAIC_MODES: Tuple[Tuple[str, str, Tuple[str, ...]], ...] = (
     ("none", "不安装（关闭）", ()),
     ("dumb_renderer", "通用首选 (DumbRenderer)", ("DumbRendererDemosaic.dll",)),
@@ -183,7 +167,6 @@ ALL_DEMOSAIC_DLLS: Tuple[str, ...] = (
     IL2CPP_DEMOSAIC_DLL,
 )
 
-# 可选 Unity 通用对象/字段检查器模式（GPL-3.0 外部按需桥接，绝不内置 GPL 二进制）
 UNITY_INSPECTOR_MODES: Tuple[Tuple[str, str], ...] = (
     ("none", "不安装（关闭）"),
     ("runtime_unity_editor", "RuntimeUnityEditor 轻量检查器 (~710 KB)"),
@@ -197,10 +180,10 @@ UNITY_INSPECTOR_KEY_BY_LABEL: Dict[str, str] = {lbl: k for k, lbl in UNITY_INSPE
 class UnityGameProfile:
     game_root: str
     data_dir: Optional[str]
-    backend: str                # "il2cpp" | "mono"
-    arch: str                   # "x64" | "x86"
-    unity_version: str          # e.g. "6000.0.50f1", "2022.3.20f1", or ""
-    unity_major: int            # e.g. 6000, 2022, 2021, 0
+    backend: str
+    arch: str
+    unity_version: str
+    unity_major: int
     has_bepinex: bool
     has_xunity: bool
     is_full_game_dir: bool
@@ -220,11 +203,8 @@ class UnityInstallReport:
     notes: List[str] = field(default_factory=list)
 
 
-# ============================================================================
 # 1. 自动识别 Unity 架构、位数与引擎版本号（只读无执行）
-# ============================================================================
 def detect_pe_arch(pe_path: str) -> Optional[str]:
-    """只读读取 Windows PE COFF Machine 头，判定 x64 (0x8664) 或 x86 (0x014C)。"""
     try:
         with open(pe_path, "rb") as f:
             dos = f.read(64)
@@ -251,7 +231,6 @@ _UNITY_VER_RE = re.compile(rb"((?:20\d{2}|60\d{2}|5)\.\d+\.\d+[a-z]\d+)")
 
 
 def detect_unity_version(data_dir: Optional[str]) -> Tuple[str, int]:
-    """从 *_Data 下的 data.unity3d / globalgamemanagers / level0 头部只读识别 Unity 引擎版本号。"""
     if not data_dir or not os.path.isdir(data_dir):
         return "", 0
     probes = [
@@ -278,7 +257,6 @@ def detect_unity_version(data_dir: Optional[str]) -> Tuple[str, int]:
 
 
 def inspect_unity_game(game_dir: str) -> UnityGameProfile:
-    """全面检查 Unity 游戏目录，识别 Mono/IL2CPP、x64/x86、Unity 版本及现有 BepInEx/XUnity 状态。"""
     game_root = os.path.abspath(game_dir)
     data_dir: Optional[str] = None
     try:
@@ -321,7 +299,6 @@ def inspect_unity_game(game_dir: str) -> UnityGameProfile:
     has_xunity = os.path.isdir(os.path.join(game_root, "BepInEx", "plugins", "XUnity.AutoTranslator"))
     is_full = bool(data_dir) or os.path.isfile(os.path.join(game_root, "UnityPlayer.dll")) or has_game_assembly
 
-    # 检测游戏是否包含 TextMeshPro（旧版 Unity 2017/2018 经典 UGUI 游戏通常不含 TMP）
     has_tmp = True
     if backend == "mono" and data_dir:
         managed_dir = os.path.join(data_dir, "Managed")
@@ -348,9 +325,7 @@ def inspect_unity_game(game_dir: str) -> UnityGameProfile:
     )
 
 
-# ============================================================================
 # 2. SHA-256 强校验下载与本地缓存（严格落在 20_env/unity_runtime）
-# ============================================================================
 def _sha256_file(path: str) -> str:
     h = hashlib.sha256()
     with open(path, "rb") as f:
@@ -369,7 +344,6 @@ def ensure_runtime_zip(
     progress_cb: Optional[Callable[[float, str], None]] = None,
     cancel_event: Optional[threading.Event] = None,
 ) -> str:
-    """确保指定官方运行包已通过 SHA-256 校验并缓存到本地目录，优先走 33Turbo v1.6.1 静默加速并联动进度条。"""
     if package_key not in UNITY_RUNTIME_CATALOG:
         raise ValueError(f"未知的 Unity 运行包标识: {package_key}")
 
@@ -395,7 +369,6 @@ def ensure_runtime_zip(
         except OSError:
             pass
 
-    # 优先走 33Turbo v1.6.1 静默多连接加速（多镜像 + 进度条联动 + SHA-256 双重校验）
     try:
         from .turbo_dl import download_with_33turbo
 
@@ -475,27 +448,65 @@ def ensure_runtime_zip(
     )
 
 
+def _copy_zip_entry_bounded(
+    zf: zipfile.ZipFile,
+    info: zipfile.ZipInfo,
+    target_abs: str,
+    total_written: int,
+    max_total_bytes: int,
+) -> int:
+    try:
+        with zf.open(info, "r") as src, open(target_abs, "wb") as dst:
+            while True:
+                buf = src.read(1024 * 1024)
+                if not buf:
+                    break
+                total_written += len(buf)
+                if total_written > max_total_bytes:
+                    raise RuntimeError("ZIP 解压总大小超过安全上限")
+                dst.write(buf)
+    except RuntimeError:
+        try:
+            os.remove(target_abs)
+        except OSError:
+            pass
+        raise
+    return total_written
+
+
 def safe_extract_zip_tracked(
     zip_path: str,
     dest_dir: str,
     overwrite_existing: bool = False,
+    *,
+    max_entries: int = 10000,
+    max_total_bytes: int = 512 * 1024 * 1024,
 ) -> List[str]:
-    """防 Zip Slip 安全解压 ZIP 到 dest_dir，仅记录本次新写入文件的相对路径（绝不破坏已有 Mod）。"""
     dest_real = os.path.realpath(dest_dir)
     os.makedirs(dest_real, exist_ok=True)
     created: List[str] = []
+    total_written = 0
 
     with zipfile.ZipFile(zip_path, "r") as zf:
-        for info in zf.infolist():
+        infos = zf.infolist()
+        if len(infos) > max_entries:
+            raise RuntimeError(f"ZIP 条目数量超过安全上限（{len(infos)} > {max_entries}）")
+        for info in infos:
             raw_name = info.filename.replace("\\", "/")
             if not raw_name or raw_name.startswith("/") or re.match(r"^[A-Za-z]:", raw_name):
                 raise RuntimeError(f"ZIP 路径非法（绝对路径）: {info.filename}")
+            if stat.S_ISLNK(info.external_attr >> 16):
+                raise RuntimeError(f"ZIP 包含符号链接条目（已拒绝）: {info.filename}")
             norm_rel = os.path.normpath(raw_name)
             if norm_rel in (".", "..") or norm_rel.startswith(".." + os.sep):
                 raise RuntimeError(f"ZIP 路径穿越风险: {info.filename}")
 
             target_abs = os.path.realpath(os.path.join(dest_real, norm_rel))
-            if os.path.commonpath([dest_real, target_abs]) != dest_real:
+            try:
+                within = os.path.commonpath([dest_real, target_abs]) == dest_real
+            except ValueError:
+                within = False
+            if not within:
                 raise RuntimeError(f"ZIP 路径穿越目标目录: {info.filename}")
 
             if info.is_dir():
@@ -507,19 +518,15 @@ def safe_extract_zip_tracked(
             if existed and not overwrite_existing:
                 continue
 
-            with zf.open(info, "r") as src, open(target_abs, "wb") as dst:
-                shutil.copyfileobj(src, dst)
+            total_written = _copy_zip_entry_bounded(zf, info, target_abs, total_written, max_total_bytes)
             if not existed:
                 created.append(os.path.relpath(target_abs, dest_real))
 
     return created
 
 
-# ============================================================================
 # 3. 黑体字体锚定 + TMP 黑体资源包匹配 + 纯离线 AutoTranslatorConfig.ini
-# ============================================================================
 def _is_tmp_bundle_file(path: str) -> bool:
-    """粗校验文件是否为 UnityFS AssetBundle（而非普通 .ttf/.txt/.json）。"""
     low = path.lower()
     if low.endswith((".ttf", ".otf", ".ttc", ".txt", ".json", ".md", ".ini", ".zip", ".7z")):
         return False
@@ -535,7 +542,6 @@ def find_matching_tmp_heiti_bundle(
     unity_major: int,
     fonts_dir: Optional[str] = None,
 ) -> Optional[str]:
-    """在 20_env/fonts/（含 tmp_heiti/ 子目录）查找与当前游戏 Unity 主版本匹配的 TMP 黑体 SDF 资源包。"""
     base = os.path.abspath(fonts_dir or CUSTOM_FONT_DIR)
     search_dirs = [os.path.join(base, "tmp_heiti"), base]
     candidates: List[Tuple[int, str]] = []
@@ -549,7 +555,6 @@ def find_matching_tmp_heiti_bundle(
                 if not os.path.isfile(full) or not _is_tmp_bundle_file(full):
                     continue
                 low = fn.lower()
-                # 若文件名包含版本标识（如 u2022 / 2022 / u6000 / 6000），要求与游戏主版本一致
                 ver_tags = re.findall(r"(?:u)?(20\d{2}|60\d{2})", low)
                 if ver_tags and unity_major > 0:
                     if str(unity_major) not in ver_tags:
@@ -572,7 +577,6 @@ def find_matching_tmp_heiti_bundle(
 
 
 def guess_source_lang_for_xunity(keys: Iterable[str]) -> str:
-    """根据译文原文键快速判定 XUnity 的 FromLanguage（ja / ko / ru / en）。"""
     ja = ko = ru = total = 0
     for k in keys:
         if not isinstance(k, str):
@@ -604,7 +608,6 @@ def build_offline_xunity_ini(
     enable_tmp: bool = True,
     enable_ui_resizing: bool = True,
 ) -> str:
-    """生成纯离线、黑体锚定且防破坏 UI 命中区与 C# get_text 逻辑的 AutoTranslatorConfig.ini。"""
     tmp_flag = "True" if enable_tmp else "False"
     tmp_font_line = tmp_fallback_font if enable_tmp else ""
     resize_flag = "True" if enable_ui_resizing else "False"
@@ -653,7 +656,6 @@ def merge_xunity_ini_text(
     existing_text: str,
     updates: Dict[str, Dict[str, str]],
 ) -> str:
-    """在保留用户已有自定义项的前提下，精确更新 INI 中指定 Section/Key。"""
     lines = existing_text.splitlines()
     out: List[str] = []
     cur_sec: Optional[str] = None
@@ -690,7 +692,6 @@ def merge_xunity_ini_text(
 
     _flush_missing(cur_sec)
 
-    # 追加原本不存在的 Section
     existing_secs = {m.group(1).strip().lower() for l in lines for m in [sec_re.match(l)] if m}
     for sec, kv_map in updates.items():
         if sec.lower() not in existing_secs:
@@ -703,9 +704,7 @@ def merge_xunity_ini_text(
     return "\n".join(out) + "\n"
 
 
-# ============================================================================
 # 4. 一键无损部署 BepInEx + XUnity.AutoTranslator + 黑体配置
-# ============================================================================
 def install_unity_runtime_and_config(
     game_dir: str,
     source_keys: Iterable[str],
@@ -716,7 +715,6 @@ def install_unity_runtime_and_config(
     progress_cb: Optional[Callable[[float, str], None]] = None,
     cancel_event: Optional[threading.Event] = None,
 ) -> UnityInstallReport:
-    """自动识别并向 Unity 游戏无损部署 BepInEx + XUnity.AutoTranslator + 纯离线黑体配置。"""
     profile = inspect_unity_game(game_dir)
     from_lang = guess_source_lang_for_xunity(source_keys)
     report = UnityInstallReport(profile=profile, from_language=from_lang)
@@ -758,9 +756,6 @@ def install_unity_runtime_and_config(
         else:
             report.notes.append("检测到原有 XUnity.AutoTranslator，已保留插件本体")
 
-    # 字体全部锚定黑体：
-    # - 若游戏本身不包含 TextMeshPro（常见于 Unity 2017/2018 经典 UGUI 游戏），关闭 TMP 字体加载避免红字报错；
-    # - 若包含 TMP，优先挂载 20_env/fonts 中匹配主版本的黑体 TMP SDF 资源包，否则锚定系统黑体 SimHei。
     is_legacy_unity = 0 < profile.unity_major <= 2018
     enable_tmp = bool(profile.has_tmp)
     enable_ui_resizing = not is_legacy_unity
@@ -784,7 +779,6 @@ def install_unity_runtime_and_config(
         emit(f"[Unity字体] 检测到无 TextMeshPro（经典 UGUI），已锚定系统黑体 ({ANCHOR_FONT_NAME}) 并关闭 TMP 钩子")
     report.tmp_font_value = tmp_font_value
 
-    # 写入或无损合并纯离线 AutoTranslatorConfig.ini（备份已有配置）
     cfg_dir = os.path.join(profile.game_root, "BepInEx", "config")
     os.makedirs(cfg_dir, exist_ok=True)
     cfg_path = os.path.join(cfg_dir, "AutoTranslatorConfig.ini")
@@ -840,7 +834,6 @@ def install_unity_runtime_and_config(
             )
         report.created_files.append(rel_cfg)
 
-    # 旧版 Unity (<=2018) 自动设置 BepInEx.cfg 的 HideManagerGameObject = true，防止 BepInEx_Manager 干扰场景对象查找与操作
     if is_legacy_unity and profile.backend == "mono" and profile.is_full_game_dir:
         bep_cfg_path = os.path.join(cfg_dir, "BepInEx.cfg")
         rel_bep_cfg = os.path.relpath(bep_cfg_path, profile.game_root)
@@ -862,11 +855,8 @@ def install_unity_runtime_and_config(
     return report
 
 
-# ============================================================================
 # 5. 可选 Unity 实时渲染去码插件（按需拉取、单选热切换、清单追踪无损卸载）
-# ============================================================================
 def detect_installed_demosaic_dlls(game_dir: str) -> List[str]:
-    """检测目标 Unity 游戏 BepInEx/plugins 下当前已安装的 UniversalUnityDemosaics DLL。"""
     plugins_dir = os.path.join(os.path.abspath(game_dir), "BepInEx", "plugins")
     if not os.path.isdir(plugins_dir):
         return []
@@ -886,10 +876,6 @@ def apply_unity_demosaic_plugin(
     progress_cb: Optional[Callable[[float, str], None]] = None,
     cancel_event: Optional[threading.Event] = None,
 ) -> Tuple[List[str], List[str], List[str], List[str]]:
-    """按所选模式在 Unity 游戏中安装、切换或移除 UniversalUnityDemosaics 插件。
-
-    返回: (installed_dll_names, created_rel_files, removed_rel_files, notes)
-    """
     if mode not in DEMOSAIC_MODE_BY_KEY:
         raise ValueError(f"不支持的 Unity 去码模式: {mode}")
 
@@ -906,7 +892,6 @@ def apply_unity_demosaic_plugin(
         if log_cb:
             log_cb(m)
 
-    # 先清理此前安装过的任意已知去码 DLL，确保切换模式无冲突残留
     if os.path.isdir(plugins_dir):
         for dll in ALL_DEMOSAIC_DLLS:
             old_p = os.path.join(plugins_dir, dll)
@@ -921,7 +906,6 @@ def apply_unity_demosaic_plugin(
             emit("[Unity去码] 当前未安装去码插件，无需清理。")
         return installed_dlls, created_rel, removed_rel, notes
 
-    # 需要安装去码插件时，若游戏尚无 BepInEx 框架则先自动无损补齐
     if ensure_bepinex and profile.is_full_game_dir and not profile.has_bepinex:
         bep_key = f"bepinex_{profile.backend}_{profile.arch}"
         bep_zip = ensure_runtime_zip(
@@ -945,16 +929,30 @@ def apply_unity_demosaic_plugin(
         pkg_key, cache_dir=cache_dir, log_cb=log_cb, progress_cb=progress_cb, cancel_event=cancel_event
     )
     want_set = set(want_dlls)
+    total_written = 0
+    max_total_bytes = 512 * 1024 * 1024
+    max_entries = 10000
+    plugins_real = os.path.realpath(plugins_dir)
     with zipfile.ZipFile(dm_zip, "r") as zf:
-        for info in zf.infolist():
+        infos = zf.infolist()
+        if len(infos) > max_entries:
+            raise RuntimeError(f"ZIP 条目数量超过安全上限（{len(infos)} > {max_entries}）")
+        for info in infos:
             if info.is_dir():
                 continue
+            if stat.S_ISLNK(info.external_attr >> 16):
+                raise RuntimeError(f"ZIP 包含符号链接条目（已拒绝）: {info.filename}")
             bname = os.path.basename(info.filename.replace("\\", "/"))
             if bname not in want_set:
                 continue
-            dst = os.path.join(plugins_dir, bname)
-            with zf.open(info, "r") as src, open(dst, "wb") as out_f:
-                shutil.copyfileobj(src, out_f)
+            dst = os.path.realpath(os.path.join(plugins_real, bname))
+            try:
+                within = os.path.commonpath([plugins_real, dst]) == plugins_real
+            except ValueError:
+                within = False
+            if not within:
+                raise RuntimeError(f"ZIP 路径穿越目标目录: {info.filename}")
+            total_written = _copy_zip_entry_bounded(zf, info, dst, total_written, max_total_bytes)
             installed_dlls.append(bname)
             created_rel.append(os.path.relpath(dst, game_root))
 
@@ -966,11 +964,8 @@ def apply_unity_demosaic_plugin(
     return installed_dlls, created_rel, removed_rel, notes
 
 
-# ============================================================================
 # 6. 可选 Unity 通用对象/字段检查器桥接（RuntimeUnityEditor / UnityExplorer）
-# ============================================================================
 def detect_installed_unity_inspector(game_dir: str) -> str:
-    """检测目标 Unity 游戏 BepInEx/plugins 下已安装的通用检查器类型。"""
     plugins_dir = os.path.join(os.path.abspath(game_dir), "BepInEx", "plugins")
     if not os.path.isdir(plugins_dir):
         return "none"
@@ -984,13 +979,32 @@ def detect_installed_unity_inspector(game_dir: str) -> str:
     return "none"
 
 
-def _safe_extract_inspector_zip(zip_path: str, game_root: str) -> List[str]:
-    """智能识别检查器压缩包根目录结构并防路径穿越解压，返回相对 game_root 的新增文件列表。"""
+def _safe_extract_inspector_zip(
+    zip_path: str,
+    game_root: str,
+    *,
+    max_entries: int = 10000,
+    max_total_bytes: int = 512 * 1024 * 1024,
+) -> List[str]:
     created: List[str] = []
     game_real = os.path.realpath(game_root)
+    total_written = 0
     with zipfile.ZipFile(zip_path, "r") as zf:
-        file_infos = [info for info in zf.infolist() if not info.is_dir()]
-        norm_names = [info.filename.replace("\\", "/").lstrip("/") for info in file_infos]
+        infos = zf.infolist()
+        if len(infos) > max_entries:
+            raise RuntimeError(f"ZIP 条目数量超过安全上限（{len(infos)} > {max_entries}）")
+        file_infos = []
+        norm_names = []
+        for info in infos:
+            if info.is_dir():
+                continue
+            raw_name = info.filename.replace("\\", "/")
+            if not raw_name or raw_name.startswith("/") or re.match(r"^[A-Za-z]:", raw_name):
+                raise RuntimeError(f"ZIP 路径非法（绝对路径）: {info.filename}")
+            if stat.S_ISLNK(info.external_attr >> 16):
+                raise RuntimeError(f"ZIP 包含符号链接条目（已拒绝）: {info.filename}")
+            file_infos.append(info)
+            norm_names.append(raw_name.lstrip("/"))
         if any(n.lower().startswith("bepinex/") for n in norm_names):
             target_base = game_root
         elif any(n.lower().startswith("plugins/") for n in norm_names):
@@ -1002,16 +1016,18 @@ def _safe_extract_inspector_zip(zip_path: str, game_root: str) -> List[str]:
         for info, rel in zip(file_infos, norm_names):
             parts = [p for p in rel.split("/") if p]
             if not parts or ".." in parts:
-                continue
+                raise RuntimeError(f"ZIP 路径穿越风险: {info.filename}")
             dst_abs = os.path.realpath(os.path.join(target_base, *parts))
-            if os.path.commonpath([target_real, dst_abs]) != target_real:
-                continue
-            if os.path.commonpath([game_real, dst_abs]) != game_real:
-                continue
+            try:
+                in_target = os.path.commonpath([target_real, dst_abs]) == target_real
+                in_game = os.path.commonpath([game_real, dst_abs]) == game_real
+            except ValueError:
+                in_target = in_game = False
+            if not in_target or not in_game:
+                raise RuntimeError(f"ZIP 路径穿越目标目录: {info.filename}")
             os.makedirs(os.path.dirname(dst_abs), exist_ok=True)
             existed = os.path.exists(dst_abs)
-            with zf.open(info, "r") as src, open(dst_abs, "wb") as out_f:
-                shutil.copyfileobj(src, out_f)
+            total_written = _copy_zip_entry_bounded(zf, info, dst_abs, total_written, max_total_bytes)
             if not existed:
                 created.append(os.path.relpath(dst_abs, game_root))
     return created
@@ -1027,10 +1043,6 @@ def apply_unity_inspector_plugin(
     progress_cb: Optional[Callable[[float, str], None]] = None,
     cancel_event: Optional[threading.Event] = None,
 ) -> Tuple[str, List[str], List[str], List[str]]:
-    """按所选模式在 Unity 游戏中安装、热切换或移除通用字段检查器插件。
-
-    返回: (installed_label, created_rel_files, removed_rel_files, notes)
-    """
     if mode not in UNITY_INSPECTOR_LABEL_BY_KEY:
         raise ValueError(f"不支持的 Unity 检查器模式: {mode}")
 
@@ -1047,7 +1059,6 @@ def apply_unity_inspector_plugin(
         if log_cb:
             log_cb(m)
 
-    # 先清理此前清单登记的检查器文件与已知检查器子目录（绝不触碰 XUnity / 去码 / 玩家原有 Mod）
     if previous_files:
         for rel in previous_files:
             full = os.path.realpath(os.path.join(game_root, str(rel)))

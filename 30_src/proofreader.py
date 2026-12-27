@@ -1,12 +1,5 @@
 # -*- coding: utf-8 -*-
-"""轻量化译文校对器与一键热更新模块。
-
-功能：
-- 加载已翻译 .zh.json（兼容 MTool ManualTransFile.json）及对应 60_logs/*_review.txt / *_report.json；
-- 自动识别源语言并按「占位符警告 / 重试失败 / 译文长度异常 / 疑似未翻 / 关键字 / 本次已改」快速筛选；
-- 内置「自动翻译当前条 / 自动翻译全部异常条」（复用本地 HY-MT1.5 或已配置的外部 API，单条精翻 + 标签保护）；
-- 界面内直接编辑译文并原子保存，支持一键热更新到已打补丁的游戏目录，无需重新翻译。
-"""
+"""轻量化译文校对器与一键热更新模块。"""
 from __future__ import annotations
 
 import asyncio
@@ -57,7 +50,6 @@ class ProofreadEntry:
 
 
 def load_review_reasons(review_path: str | None) -> Dict[str, str]:
-    """解析 60_logs/*_review.txt，返回 {原文: 失败原因} 映射。"""
     if not review_path or not os.path.isfile(review_path):
         return {}
     try:
@@ -101,7 +93,6 @@ def guess_report_path(json_path: str) -> str | None:
 
 
 def detect_proofread_primary_lang(json_path: str | None, data: Dict[str, str]) -> str:
-    """优先从 60_logs/*_report.json 读取真实主语言；若无报告则抽样原文自动识别，避免日语游戏被误按英语校验。"""
     rep = guess_report_path(json_path or "")
     if rep and os.path.isfile(rep):
         try:
@@ -137,10 +128,6 @@ def auto_retranslate_entries(
     log_cb: Callable[[str], None] | None = None,
     cancel_event: threading.Event | None = None,
 ) -> Tuple[int, int, List[str]]:
-    """使用本地模型或已配置的外部 API 自动重译指定校对条目，并原地更新译文与异常标记。
-
-    返回 (成功条数, 仍异常条数, 失败摘要列表)。
-    """
     if not entries:
         return 0, 0, []
 
@@ -154,7 +141,6 @@ def auto_retranslate_entries(
 
     base_cfg = cfg or load_config()
     run_cfg = copy.copy(base_cfg)
-    # 校对重译固定单条精翻（关闭短句微打包），吃满外层/前导标签剥离与针对性重试
     run_cfg.micro_batch_size = 1
     gl = glossary or Glossary.load(run_cfg.glossary_abs_path)
 
@@ -277,7 +263,6 @@ def _recompute_flags(entry: ProofreadEntry, primary_lang: str, review_map: Dict[
         flags.append("failed_review")
         reasons.append(f"review:{review_map[src]}")
 
-    # 占位符校验
     src_phs = extract_placeholders(src)
     if src_phs:
         tgt_phs = extract_placeholders(tgt)
@@ -287,14 +272,12 @@ def _recompute_flags(entry: ProofreadEntry, primary_lang: str, review_map: Dict[
                 reasons.append(f"missing_placeholder:{ph}")
                 break
 
-    # 长度比例异常检测（过长复读或极度截断）
     s_len = len(src.strip())
     t_len = len(tgt.strip())
     if t_len > max(s_len * 3 + 40, 100) or (s_len >= 35 and t_len < max(4, int(s_len * 0.14))):
         flags.append("length_anomaly")
         reasons.append(f"len:{s_len}->{t_len}")
 
-    # 通用质量与未翻检测
     ok, v_reason = validate_translation(src, tgt, primary_lang=primary_lang)
     if not ok:
         if v_reason.startswith("missing_placeholder"):
@@ -323,7 +306,6 @@ def analyze_translations(
     primary_lang: str = "en",
     review_map: Dict[str, str] | None = None,
 ) -> List[ProofreadEntry]:
-    """扫描译文字典并生成带异常标记的校对列表（自动跳过元数据与代码键）。"""
     rmap = review_map or {}
     entries: List[ProofreadEntry] = []
     idx = 0
@@ -344,7 +326,6 @@ def filter_entries(
     mode: str = "issues",
     keyword: str = "",
 ) -> List[ProofreadEntry]:
-    """按筛选类别与关键字（匹配原文或译文）过滤校对条目。"""
     kw = (keyword or "").strip().lower()
     out: List[ProofreadEntry] = []
     for e in entries:
@@ -371,7 +352,6 @@ def save_and_hot_patch(
     data: Dict[str, str],
     game_dir: str | None = None,
 ) -> Tuple[str, str | None]:
-    """原子保存译文 JSON，并在提供有效游戏目录时一键热更新补丁。"""
     abs_json = os.path.abspath(json_path)
     tmp = abs_json + ".tmp"
     with open(tmp, "w", encoding="utf-8") as f:
@@ -390,7 +370,6 @@ def open_proofreader_window(
     initial_game_dir: str | None = None,
     log_cb: Callable[[str], None] | None = None,
 ):
-    """打开轻量级译文校对与热更新窗口（支持大文件分页秒开）。"""
     import tkinter as tk
     from tkinter import filedialog, messagebox, scrolledtext, ttk
     from .ui_theme import style_dark_text, style_dark_toplevel
@@ -419,7 +398,6 @@ def open_proofreader_window(
     main = ttk.Frame(win, padding=10)
     main.pack(fill=tk.BOTH, expand=True)
 
-    # 1) 顶部文件栏
     top1 = ttk.Frame(main)
     top1.pack(fill=tk.X, pady=(0, 6))
     ttk.Label(top1, text="译文 JSON:").pack(side=tk.LEFT)
@@ -457,7 +435,6 @@ def open_proofreader_window(
 
     ttk.Button(top2, text="选择游戏目录...", command=_browse_game).pack(side=tk.LEFT)
 
-    # 2) 筛选与统计栏
     flt = ttk.Frame(main)
     flt.pack(fill=tk.X, pady=(0, 6))
     ttk.Label(flt, text="筛选:").pack(side=tk.LEFT)
@@ -499,7 +476,6 @@ def open_proofreader_window(
     stats_var = tk.StringVar(value="请打开 50_output\\*.zh.json 开始校对")
     ttk.Label(flt, textvariable=stats_var).pack(side=tk.RIGHT)
 
-    # 3) 中间分页表格
     tbl_frame = ttk.Frame(main)
     tbl_frame.pack(fill=tk.BOTH, expand=True)
     cols = ("idx", "badge", "src", "tgt")
@@ -518,7 +494,6 @@ def open_proofreader_window(
     tree.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
     vsb.pack(side=tk.RIGHT, fill=tk.Y)
 
-    # 分页栏
     pg_bar = ttk.Frame(main)
     pg_bar.pack(fill=tk.X, pady=(4, 6))
     page_lbl_var = tk.StringVar(value="第 0 / 0 页")
@@ -528,7 +503,6 @@ def open_proofreader_window(
     reason_var = tk.StringVar(value="")
     ttk.Label(pg_bar, textvariable=reason_var, style="Warn.TLabel").pack(side=tk.RIGHT)
 
-    # 4) 底部编辑与热更新区
     ed = ttk.LabelFrame(main, text=" 当前条目编辑（Ctrl+Enter 应用修改） ", padding=8)
     ed.pack(fill=tk.X)
 
@@ -715,7 +689,6 @@ def open_proofreader_window(
                 def _finish_ok():
                     for ent in targets:
                         state["raw_data"][ent.src] = ent.tgt
-                    # 保留当前选中项编辑框同步更新
                     sel = state["selected"]
                     if sel is not None:
                         _flt_idx, sel_ent = sel
@@ -876,7 +849,6 @@ def open_proofreader_window(
     tree.bind("<<TreeviewSelect>>", _on_select)
     tgt_box.bind("<Control-Return>", _apply_edit)
 
-    # 自动载入最新译文 JSON
     if not json_var.get().strip():
         try:
             json_var.set(pick_latest_translated_json())

@@ -1,11 +1,5 @@
 # -*- coding: utf-8 -*-
-"""纯 Python RPG Maker MV (.rpgsave) / MZ (.rmmzsave) 离线存档修改器（M4，零第三方依赖）。
-
-安全特性：
-- 首次保存前强制备份 `<save>.orig.bak`（永不覆盖，随时一键还原原始存档）；
-- 每次保存前更新 `<save>.last.bak`；
-- 同目录临时文件原子替换（`os.replace`），防止写入中断毁档。
-"""
+"""纯 Python RPG Maker MV (.rpgsave) / MZ (.rmmzsave) 离线存档修改器（M4，零第三方依赖）。"""
 from __future__ import annotations
 
 import json
@@ -97,7 +91,6 @@ def _lz_compress(uncompressed: str, bits_per_char: int, get_char_from_int: Calla
     if context_w != "":
         _emit_w()
 
-    # End-of-stream marker (2)
     _write_bits(context_num_bits, 2)
 
     while True:
@@ -189,7 +182,6 @@ def _lz_decompress(length: int, reset_value: int, get_next_value: Callable[[int]
 
 
 def lzstring_compress_to_base64(text: str) -> str:
-    """编码为与 RPG Maker MV LZString.compressToBase64 完全一致的 Base64 字符串。"""
     if text == "":
         return ""
     res = _lz_compress(text, 6, lambda a: _KEY_STR_B64[a])
@@ -200,7 +192,6 @@ def lzstring_compress_to_base64(text: str) -> str:
 
 
 def lzstring_decompress_from_base64(encoded: str) -> str:
-    """解码 RPG Maker MV LZString.compressToBase64 字符串。"""
     s = (encoded or "").strip()
     if not s:
         return ""
@@ -222,34 +213,46 @@ def _try_parse_json_dict(text: str) -> Dict[str, Any]:
     return obj
 
 
-def load_rpgm_save(save_path: str) -> Tuple[str, Dict[str, Any]]:
-    """自动识别并解析 RPG Maker MV (.rpgsave) / MZ (.rmmzsave) / 明文 JSON 存档。
+_MAX_SAVE_FILE_BYTES = 64 * 1024 * 1024
+_MAX_SAVE_ZLIB_BYTES = 32 * 1024 * 1024
 
-    返回: (format_name, save_dict)，format_name 为 "rmmz" | "rpgm_mv" | "json"。
-    """
+
+def _safe_zlib_decompress(data: bytes, max_bytes: int = _MAX_SAVE_ZLIB_BYTES, wbits: int = zlib.MAX_WBITS) -> bytes:
+    dec = zlib.decompressobj(wbits)
+    out = dec.decompress(data, max_bytes + 1)
+    if len(out) > max_bytes or dec.unconsumed_tail:
+        raise ValueError("压缩数据超过安全大小上限")
+    tail = dec.flush()
+    if len(out) + len(tail) > max_bytes:
+        raise ValueError("压缩数据超过安全大小上限")
+    return out + tail
+
+
+def load_rpgm_save(save_path: str) -> Tuple[str, Dict[str, Any]]:
     if not save_path or not os.path.isfile(save_path):
         raise FileNotFoundError(f"存档文件不存在: {save_path}")
+    if os.path.getsize(save_path) > _MAX_SAVE_FILE_BYTES:
+        raise ValueError("存档文件超过安全大小上限。")
     with open(save_path, "rb") as f:
-        raw = f.read()
+        raw = f.read(_MAX_SAVE_FILE_BYTES + 1)
+    if len(raw) > _MAX_SAVE_FILE_BYTES:
+        raise ValueError("存档文件超过安全大小上限。")
     if not raw:
         raise ValueError("存档文件为空。")
 
     low = save_path.lower()
-    # 1) 明文 JSON
     stripped = raw.lstrip()
     if stripped.startswith(b"{"):
         return "json", _try_parse_json_dict(raw.decode("utf-8-sig"))
 
-    # 2) RPG Maker MZ (.rmmzsave): zlib 或 raw deflate 字节流
     if low.endswith(".rmmzsave") or raw[:1] == b"\x78":
         for wbits in (zlib.MAX_WBITS, -zlib.MAX_WBITS):
             try:
-                dec = zlib.decompress(raw, wbits=wbits).decode("utf-8")
+                dec = _safe_zlib_decompress(raw, max_bytes=_MAX_SAVE_ZLIB_BYTES, wbits=wbits).decode("utf-8")
                 return "rmmz", _try_parse_json_dict(dec)
             except Exception:
                 continue
 
-    # 3) RPG Maker MV (.rpgsave): LZString Base64 文本
     try:
         b64_text = raw.decode("utf-8-sig").strip()
         dec = lzstring_decompress_from_base64(b64_text)
@@ -258,10 +261,9 @@ def load_rpgm_save(save_path: str) -> Tuple[str, Dict[str, Any]]:
     except Exception:
         pass
 
-    # 4) 兜底尝试 MZ zlib（以防扩展名被改）
     for wbits in (zlib.MAX_WBITS, -zlib.MAX_WBITS):
         try:
-            dec = zlib.decompress(raw, wbits=wbits).decode("utf-8")
+            dec = _safe_zlib_decompress(raw, max_bytes=_MAX_SAVE_ZLIB_BYTES, wbits=wbits).decode("utf-8")
             return "rmmz", _try_parse_json_dict(dec)
         except Exception:
             continue
@@ -270,7 +272,6 @@ def load_rpgm_save(save_path: str) -> Tuple[str, Dict[str, Any]]:
 
 
 def save_rpgm_save(save_path: str, fmt: str, data: Dict[str, Any]) -> Tuple[str, str]:
-    """原子回写存档并自动维护 .orig.bak（首次原始备份）与 .last.bak（上次备份）。"""
     if not isinstance(data, dict):
         raise ValueError("存档数据必须是 dict。")
     abs_path = os.path.abspath(save_path)
@@ -310,7 +311,6 @@ def save_rpgm_save(save_path: str, fmt: str, data: Dict[str, Any]) -> Tuple[str,
 
 
 def restore_rpgm_save_backup(save_path: str) -> str:
-    """优先从 .orig.bak 还原原始存档（若无则尝试 .last.bak）。"""
     abs_path = os.path.abspath(save_path)
     for cand in (abs_path + ".orig.bak", abs_path + ".last.bak"):
         if os.path.isfile(cand):
@@ -320,7 +320,6 @@ def restore_rpgm_save_backup(save_path: str) -> str:
 
 
 def discover_save_files(game_dir: str) -> List[str]:
-    """扫描 RPG Maker MV/MZ 游戏目录下的存档文件（排除 config/global 与备份）。"""
     root = os.path.abspath(game_dir)
     found: List[str] = []
     for sub in ("save", os.path.join("www", "save")):
@@ -341,7 +340,6 @@ def discover_save_files(game_dir: str) -> List[str]:
 
 
 def load_rpgm_name_tables(save_path: str) -> Dict[str, Any]:
-    """自动读取同级 data/*.json 与可选 zh_patch.json 以展示中文名称。"""
     save_dir = os.path.dirname(os.path.abspath(save_path))
     web_root = os.path.dirname(save_dir)
     data_dir = os.path.join(web_root, "data")
@@ -405,7 +403,6 @@ def load_rpgm_name_tables(save_path: str) -> Dict[str, Any]:
 
 
 def extract_save_summary(data: Dict[str, Any]) -> Dict[str, Any]:
-    """提取存档中的金币、角色、物品/武器/防具、开关与变量快照。"""
     party = data.get("party") if isinstance(data.get("party"), dict) else {}
     gold = int(party.get("_gold") or 0)
 

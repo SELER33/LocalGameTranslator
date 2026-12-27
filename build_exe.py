@@ -1,10 +1,5 @@
 # -*- coding: utf-8 -*-
-"""公开可重现的单文件 EXE 构建脚本（基于 Nuitka 原生 C 编译，无 UPX）。
-
-用法：
-  pip install -r requirements.txt nuitka zstandard ordered-set
-  python build_exe.py --version 2.1.1
-"""
+"""公开可重现的单文件 EXE 构建脚本（基于 Nuitka 原生 C 编译，无 UPX）。"""
 from __future__ import annotations
 
 import argparse
@@ -30,7 +25,6 @@ def sha256_file(path: str) -> str:
 
 
 def _to_pe_4part_version(version: str) -> str:
-    """将三段语义化版本（如 2.1.1）自动补齐为 Windows PE 所需的四段格式（2.1.1.0）。"""
     v = version.strip().lstrip("vV")
     parts = [p for p in v.split(".") if p.isdigit()]
     while len(parts) < 4:
@@ -51,7 +45,6 @@ def build(version: str = "2.1.1", jobs: int = 0, compiler: str = "mingw64", keep
     os.makedirs(out_dir, exist_ok=True)
     os.makedirs(cache_dir, exist_ok=True)
 
-    # Nuitka 生成 C 结构体标识符不能以数字开头，因此暂存映射 30_src -> gt_core
     for fn in os.listdir(SRC_DIR):
         if fn.endswith(".py"):
             shutil.copy2(os.path.join(SRC_DIR, fn), os.path.join(stage, "gt_core", fn))
@@ -117,7 +110,6 @@ def build(version: str = "2.1.1", jobs: int = 0, compiler: str = "mingw64", keep
 
     built_exe = os.path.join(out_dir, "GameTranslator.exe")
     final_exe = os.path.join(ROOT, "GameTranslator.exe")
-    # Never truncate a working executable if the copy is interrupted.
     pending = os.path.join(out_dir, "GameTranslator.ready.exe")
     shutil.copy2(built_exe, pending)
     os.replace(pending, final_exe)

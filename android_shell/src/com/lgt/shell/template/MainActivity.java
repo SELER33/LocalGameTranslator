@@ -42,9 +42,7 @@ import java.util.Locale;
 import java.util.Map;
 
 /**
- * Lightweight MITNC-1.0 Android WebView shell for Tier-1 HTML5 games
- * (RPG Maker MV/MZ, TyranoBuilder, Twine, general HTML5).
- * Pure Android Framework APIs only — zero AndroidX / zero external dependencies.
+ * Lightweight MITNC-1.0 Android WebView shell for Tier-1 HTML5 games.
  */
 public class MainActivity extends Activity {
     private static final String VIRTUAL_HOST = "appassets.androidplatform.net";
@@ -738,7 +736,7 @@ public class MainActivity extends Activity {
     private void buildVirtualOverlay(FrameLayout root) {
         wasdMode = getPreferences(MODE_PRIVATE).getBoolean("wasd", false);
         opacityIndex = getPreferences(MODE_PRIVATE).getInt("opacity", 0);
-        // 1) Left ergonomic 3x3 cross D-Pad (Arrow / WASD switchable)
+        // Left D-Pad
         dpadPanel = new LinearLayout(this);
         dpadPanel.setOrientation(LinearLayout.VERTICAL);
         dpadPanel.setGravity(Gravity.CENTER);
@@ -791,7 +789,7 @@ public class MainActivity extends Activity {
         dpadLp.setMargins(dp(10), 0, 0, dp(48));
         root.addView(dpadPanel, dpadLp);
 
-        // 2) Right 2x4 primary action cluster
+        // Right action cluster
         actionPanel = new LinearLayout(this);
         actionPanel.setOrientation(LinearLayout.VERTICAL);
         actionPanel.setGravity(Gravity.END);
@@ -825,7 +823,7 @@ public class MainActivity extends Activity {
         actLp.setMargins(0, 0, dp(10), dp(8));
         root.addView(actionPanel, actLp);
 
-        // 3) Top-center scrollable extra-keys strip (22 compact keys)
+        // Extra keys strip
         extraScroll = new HorizontalScrollView(this);
         extraScroll.setHorizontalScrollBarEnabled(false);
         LinearLayout extraRow = new LinearLayout(this);
@@ -866,7 +864,7 @@ public class MainActivity extends Activity {
         exLp.setMargins(dp(10), dp(8), dp(10), 0);
         root.addView(extraScroll, exLp);
 
-        // 4) Bottom-left master control bar: 键 / 更多 / 透
+        // Master control bar
         LinearLayout ctrlBar = new LinearLayout(this);
         ctrlBar.setOrientation(LinearLayout.HORIZONTAL);
         ctrlBar.setGravity(Gravity.CENTER_VERTICAL);

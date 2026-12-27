@@ -42,11 +42,8 @@ from .quality import (
 from .server import LlamaServer, query_gpu_vram_mb
 
 BATCH_LINE_RE = re.compile(r"^\[(\d+)\]\s*(.*)$")
-# 复合 PascalCase 枚举名（如 UniqueStarter / ElementalLock / SmallParty），送翻前拆词助译、落盘保留原键
 _PASCAL_ENUM_RE = re.compile(r"^[A-Z][a-z]{1,14}(?:[A-Z][a-z]{1,14}){1,2}$")
-# 短横线包裹标题（如 -SexSkills- / -Bodyfeatures- / -Quests-）
 _HYPHEN_WRAP_RE = re.compile(r"^-([A-Z][A-Za-z]{2,22})-$")
-# 复合 PascalCase 冒号属性标签（如 LustDamage: / LustResistance:）
 _PASCAL_COLON_RE = re.compile(r"^([A-Z][a-z]{1,14}(?:[A-Z][a-z]{1,14}){1,2})(:)$")
 
 
@@ -131,7 +128,6 @@ def unmask_placeholders(s: str, phs: List[str]) -> Tuple[str, bool]:
 
 
 def normalize_openai_chat_url(base_url: str) -> str:
-    """将用户输入的 OpenAI 兼容 Base URL 规范化为 /chat/completions 端点。"""
     u = (base_url or "").strip().rstrip("/")
     if not u:
         return ""
@@ -155,7 +151,6 @@ def test_external_api_connection(
     model_name: str,
     timeout: float = 15.0,
 ) -> Tuple[bool, str]:
-    """测试外部 OpenAI 兼容 API 连通性（返回 (成功, 简明提示)，绝不回显密钥）。"""
     chat_url = normalize_openai_chat_url(base_url)
     if not chat_url:
         return False, "请先填写外部 API Base URL（例如 http://127.0.0.1:11434/v1）。"
@@ -186,7 +181,6 @@ def test_external_api_connection(
 
 
 def load_speaker_metadata(src_json_path: str) -> Dict[str, str]:
-    """读取可选的侧车说话人元数据 <stem>.meta.json（若存在），格式 {原文: 说话人} 或 {原文: {speaker: ...}}。"""
     if not src_json_path:
         return {}
     stem, _ = os.path.splitext(src_json_path)
@@ -217,7 +211,6 @@ def build_context_map(
     speaker_meta: Dict[str, str] | None = None,
     window_size: int = 2,
 ) -> Dict[str, Tuple[List[str], str | None]]:
-    """按原文顺序为待译条目构造滑窗前文与说话人提示：{text_hash: ([prev1, prev2], speaker)}。"""
     w = max(0, min(5, int(window_size)))
     s_meta = speaker_meta or {}
     ctx_map: Dict[str, Tuple[List[str], str | None]] = {}
@@ -252,7 +245,6 @@ async def call_llm(
     api_key: str = "",
     model_name: str = "local",
 ) -> Tuple[str, int]:
-    """主通道使用纯贪婪解码（最快最稳）；重试通道使用轻度采样脱困避免原地循环。支持本地 llama-server 与外部 OpenAI 兼容 API。"""
     headers: Dict[str, str] = {}
     if is_external:
         if api_key:
@@ -308,8 +300,6 @@ async def translate_one(
     api_key: str = "",
     model_name: str = "local",
 ) -> Tuple[str, bool, str, int]:
-    """单条翻译 + 针对性脱困重试（支持外层样式标签自动剥离复原、上下文增强与外部 OpenAI 兼容 API）。"""
-    # 外层平衡样式标签（如 {size=-8}...{/size} / {font=...}...{/font}）先剥离送翻再包回，大幅降低标签丢失率
     outer_pre, outer_inner, outer_suf = strip_outer_style_tags(src)
     if (outer_pre or outer_suf) and outer_inner.strip():
         inner_zh, ok, reason, toks = await translate_one(
@@ -319,7 +309,6 @@ async def translate_one(
         )
         return (outer_pre + inner_zh + outer_suf if ok else src), ok, reason, toks
 
-    # 结构化前导英文方括号标签（如 [stage1][古い塔の記録]）先剥离送翻再原样拼回，避免模型误翻 [stage1]
     b_pre, b_inner, b_suf = strip_leading_bracket_tags(src)
     if (b_pre or b_suf) and b_inner.strip():
         inner_zh, ok, reason, toks = await translate_one(
@@ -333,7 +322,6 @@ async def translate_one(
             if v_ok:
                 return joined, True, reason, toks
 
-    # 短横线包裹标题（如 -SexSkills- / -Quests-）先剥离 `-` 并拆词助译，复原时保留 `-...-` 外框
     if primary_lang == "en":
         hm = _HYPHEN_WRAP_RE.match(src)
         if hm:
@@ -356,7 +344,6 @@ async def translate_one(
             if ok and zh.strip() and zh.strip() != label_spaced:
                 return zh, True, reason, toks
 
-    # 复合 PascalCase 枚举名（如 UniqueStarter / ElementalLock）送翻前拆词为 "Unique Starter" 助译，保留原键供 XUnity 精确匹配
     if primary_lang == "en" and _PASCAL_ENUM_RE.match(src):
         spaced = re.sub(r"(?<=[a-z])(?=[A-Z])", " ", src)
         if spaced != src:
@@ -377,7 +364,6 @@ async def translate_one(
     )
     max_toks = estimate_max_tokens(src, cfg.min_max_tokens, cfg.cap_max_tokens)
 
-    # 第 1 次：纯贪婪解码
     try:
         raw, toks = await call_llm(
             client, api_url, prompt, max_toks, cfg,
@@ -391,7 +377,6 @@ async def translate_one(
     except Exception as e:
         cand, reason = "", f"http_err:{type(e).__name__}"
 
-    # 第 2 次 A：多行文本异常 -> 逐行切分翻译再拼回
     if "\n" in src and reason in ("truncated", "too_long", "repeat_loop", "empty"):
         parts = src.split("\n")
         out_parts: List[str] = []
@@ -423,7 +408,6 @@ async def translate_one(
         if j_ok and all_ok:
             return joined, True, "ok_multiline_retry", total_toks
 
-    # 第 2 次 B：占位符丢失 -> 掩码 [[P0]] 后重译并还原；若仍失败且含前导 [tag] 则剥离前导兜底
     if reason.startswith("missing_placeholder"):
         masked, phs = mask_placeholders(src)
         m_prompt = glossary.build_prompt(masked, cfg.target_lang, speaker=speaker)
@@ -459,7 +443,6 @@ async def translate_one(
             except Exception:
                 pass
 
-    # 第 2 次 C：轻度采样 + 高重复惩罚脱困重试（摆脱贪婪循环，去掉上下文防止干扰）
     tgt_name = TARGET_DISPLAY_ZH.get(cfg.target_lang.lower(), "简体中文")
     plain_prompt = f"将以下文本翻译为{tgt_name}，注意只需要输出翻译后的结果，不要额外解释：\n{src}"
     try:
@@ -484,7 +467,6 @@ async def translate_one(
 
 
 def _parse_numbered_batch(raw: str, expected_n: int) -> List[str] | None:
-    """严格解析 [1] ... [N] 逐行输出；行数或编号稍有错位即返回 None 触发单条兜底。"""
     lines = [ln.strip() for ln in (raw or "").splitlines() if ln.strip()]
     if len(lines) != expected_n:
         return None
@@ -511,9 +493,6 @@ async def translate_micro_batch(
     api_key: str = "",
     model_name: str = "local",
 ) -> Tuple[List[Tuple[str, str, str, bool, str]], int, bool]:
-    """将 2~6 条无换行短句微打包成 1 次请求，严格逐条校验；错位或单项失败自动单条兜底。
-    返回 ([(h, src, zh, ok, reason), ...], total_tokens, batch_aligned)。
-    """
     tgt_name = TARGET_DISPLAY_ZH.get(cfg.target_lang.lower(), "简体中文")
     body = "\n".join(f"[{j + 1}] {src}" for j, (_, src) in enumerate(batch))
     prompt = (
@@ -537,7 +516,6 @@ async def translate_micro_batch(
 
     outputs: List[Tuple[str, str, str, bool, str]] = []
     if parsed is not None:
-        # 对齐成功：逐条做质量与占位符校验；仅对未通过的个别条目单条兜底
         for (h, src), cand_raw in zip(batch, parsed):
             cand = clean_output(cand_raw, src)
             ok, reason = validate_translation(src, cand, primary_lang)
@@ -552,7 +530,6 @@ async def translate_micro_batch(
                 outputs.append((h, src, zh, s_ok, s_reason))
         return outputs, total_toks, True
 
-    # 批次未对齐：安全回退为逐条独立翻译，绝不串行
     for h, src in batch:
         zh, s_ok, s_reason, s_toks = await translate_one(
             client, api_url, src, primary_lang, glossary, cfg,
@@ -568,9 +545,6 @@ def build_work_units(
     glossary: Glossary,
     cfg: AppConfig,
 ) -> List[List[Tuple[str, str]]]:
-    """把待翻列表拆成“短句微包”+“长句/多行/命中术语单条”。
-    开启 context_mode（说话人与滑窗上下文增强）时，为保证每句携带精确上下文，关闭短句微打包。
-    """
     if cfg.context_mode:
         units = [[(h, src)] for h, src in todo_items]
         units.sort(key=lambda u: len(u[0][1]), reverse=True)
@@ -605,7 +579,6 @@ def build_work_units(
             units.append([(h, src)])
 
     flush_cur()
-    # LPT 降序：最长的单句/大微包先跑，短包收尾
     units.sort(key=lambda u: sum(len(s) for _, s in u), reverse=True)
     return units
 
@@ -626,7 +599,6 @@ async def run_batch_async(
     api_key: str = "",
     model_name: str = "local",
 ) -> Tuple[Dict[str, str], List[Tuple[str, str, str]], Dict[str, int]]:
-    """异步高并发调度（支持短句微打包 + 上下文增强 + 外部 OpenAI 兼容 API）。"""
     api_url = normalize_openai_chat_url(base_url) if is_external else f"{base_url.rstrip('/')}/v1/chat/completions"
     results: Dict[str, str] = {}
     failed_reviews: List[Tuple[str, str, str]] = []
@@ -773,7 +745,6 @@ async def refine_failed_with_external_api(
     log_cb: Callable[[str], None] | None = None,
     cancel_event: threading.Event | None = None,
 ) -> Tuple[Dict[str, str], List[Tuple[str, str, str]], int]:
-    """混合模式二段精修：仅将本地质检未通过的异常长句送往外部 OpenAI 兼容 API 重译并复检。"""
     chat_url = normalize_openai_chat_url(cfg.external_api_base_url)
     model_name = (cfg.external_api_model or "").strip()
     api_key = resolve_external_api_key(cfg)
@@ -977,7 +948,6 @@ def main():
 
     glossary = Glossary.load(cfg.glossary_abs_path)
 
-    # 抽样测试模式
     if args.sample_test is not None:
         pool = [keys[i] for i in scan.to_translate_indices]
         random.seed(42)
@@ -1014,7 +984,6 @@ def main():
         print(f"试跑结果已保存: {out_txt}", flush=True)
         return
 
-    # 正式翻译模式
     ckpt_path = os.path.join(WORK_DIR, f"{safe_stem}_{file_sig}.jsonl")
     out_path = os.path.abspath(args.output) if args.output else os.path.join(OUTPUT_DIR, f"{safe_stem}.zh.json")
     report_path = os.path.join(LOGS_DIR, f"{safe_stem}_report.json")
@@ -1195,7 +1164,6 @@ def main():
     with open(report_path, "w", encoding="utf-8") as f:
         json.dump(report, f, ensure_ascii=False, indent=2)
 
-    # 自动生成便携中文补丁包（或直接安装到指定游戏目录）
     patch_mode = args.patch_engine if args.patch_engine is not None else cfg.auto_build_patch
     patch_outputs: List[str] = []
     if args.game_dir:

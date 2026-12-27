@@ -9,14 +9,12 @@ from typing import Dict, List, Tuple
 
 ASCII_WORD_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9 '\-]*[A-Za-z0-9]$|^[A-Za-z0-9]$")
 
-# 常见游戏对白说话人前缀识别（RPG Maker Yanfly/SRD 名字框、剧本【角色】、Name: 对话）
 _SPEAKER_NAMEBOX_RE = re.compile(r"^\s*(?:\\|\x1b)n[clr]?<([^>\n]{1,40})>", re.I)
 _SPEAKER_BRACKET_RE = re.compile(r"^\s*[【\[]([^】\]\n]{1,28})[】\]]\s*(?=\S)")
 _SPEAKER_COLON_RE = re.compile(r"^\s*([A-Z][A-Za-z0-9 .'\-]{1,24})\s*[:：]\s+(?=\S)")
 
 
 def extract_speaker_hint(text: str) -> str | None:
-    """从单条台词中提取说话人提示（若无则返回 None）。"""
     if not isinstance(text, str) or not text.strip():
         return None
     m = _SPEAKER_NAMEBOX_RE.match(text)
@@ -30,7 +28,6 @@ def extract_speaker_hint(text: str) -> str | None:
     m = _SPEAKER_COLON_RE.match(text)
     if m:
         cand = m.group(1).strip()
-        # 排除明显不是人名的系统标签
         if cand.lower() not in ("http", "https", "note", "tip", "warning", "error", "info", "mission", "quest", "objective"):
             return cand
     return None
@@ -79,7 +76,6 @@ class Glossary:
                 pat = re.compile(re.escape(kk))
             self.term_rules.append((len(kk), pat, kk, vv))
 
-        # 长词优先，避免短词抢占
         self.term_rules.sort(key=lambda x: -x[0])
 
     @classmethod
@@ -122,7 +118,6 @@ class Glossary:
         context_lines: List[str] | None = None,
         speaker: str | None = None,
     ) -> str:
-        """按 HY-MT1.5 官方模板构造提示词；支持术语表注入及可选的说话人+滑窗上文增强。"""
         tgt_name = TARGET_DISPLAY_ZH.get(target_lang.lower(), "中文")
         hits = self.match_terms(text)
 

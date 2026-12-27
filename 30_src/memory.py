@@ -1,10 +1,5 @@
 # -*- coding: utf-8 -*-
-"""增量翻译与游戏版本升级迁移模块（Translation Memory 记忆库）。
-
-当游戏从旧版本升级到新版本（例如 v0.5 -> v0.6）时：
-- 从一份或多份旧版已翻译 .zh.json（兼容 MTool ManualTransFile.json 格式）构建精确 + 空白规范化译文记忆库；
-- 仅对新增或改动的条目触发模型翻译，已有译文秒级直接复用，并保留原文首尾空白与缩进。
-"""
+"""增量翻译与游戏版本升级迁移模块（Translation Memory 记忆库）。"""
 from __future__ import annotations
 
 import json
@@ -62,7 +57,6 @@ class TranslationMemory:
 
 
 def load_translation_memory(paths: Iterable[str]) -> TranslationMemory:
-    """加载一份或多份旧版译文 JSON（后传入的文件优先级更高，可覆盖旧译文）。"""
     exact: Dict[str, str] = {}
     normalized: Dict[str, str] = {}
     loaded: List[str] = []

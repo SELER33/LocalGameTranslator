@@ -1,11 +1,5 @@
 # -*- coding: utf-8 -*-
-"""原生游戏汉化补丁生成与无损安装器（支持 Ren'Py 与 NW.js [RPG Maker MV/MZ + HTML5]）。
-
-设计原则：
-1. 不改动游戏原始打包文件（.rpa / data/*.json），所有补丁独立存放并附带一键卸载脚本；
-2. 仅写入实际译文（k != v），体积小、加载快，绝不误改未翻译的代码/资源键；
-3. 自动检测引擎类型（支持从 JSON 特征猜测，或从游戏目录结构精确识别）。
-"""
+"""原生游戏汉化补丁生成与无损安装器（支持 Ren'Py 与 NW.js [RPG Maker MV/MZ + HTML5]）。"""
 from __future__ import annotations
 
 import argparse
@@ -31,18 +25,16 @@ from .quality import strip_outer_style_tags
 
 CUSTOM_FONT_DIR = os.path.join(ROOT, "20_env", "fonts")
 SYSTEM_FONT_CANDIDATES = [
-    r"C:\Windows\Fonts\simhei.ttf",     # 黑体（全分辨率通用锚定，单字面 .ttf，Ren'Py 6/7/8 兼容性极佳）
-    r"C:\Windows\Fonts\Deng.ttf",       # 等线（备用无衬线黑体）
-    r"C:\Windows\Fonts\msyh.ttc",       # 微软雅黑（备用无衬线黑体）
-    r"C:\Windows\Fonts\simsun.ttc",     # 宋体（最终兜底）
+    r"C:\Windows\Fonts\simhei.ttf",
+    r"C:\Windows\Fonts\Deng.ttf",
+    r"C:\Windows\Fonts\msyh.ttc",
+    r"C:\Windows\Fonts\simsun.ttc",
 ]
 
 PATCH_TAG_START = "<!-- ZH_PATCH_START -->"
 PATCH_TAG_END = "<!-- ZH_PATCH_END -->"
 
-# ============================================================================
 # Ren'Py 无损运行时补丁模板（同时兼容 Ren'Py 7 [Python 2] 与 Ren'Py 8 [Python 3]）
-# ============================================================================
 RENPY_PATCH_RPY = r'''# -*- coding: utf-8 -*-
 # 自动生成：Ren'Py 原生中文补丁（无损可逆，删掉本文件与 zh_patch.json 即还原）
 
@@ -272,9 +264,7 @@ init 999 python:
                 pass
 '''
 
-# ============================================================================
 # NW.js 通用无损运行时补丁模板（覆盖 RPG Maker MV/MZ + YEP 等插件兼容 + 通用 HTML5 / DOM / Canvas / PixiJS）
-# ============================================================================
 NWJS_PATCH_JS = r'''/* 自动生成：NW.js 通用中文补丁（支持 RPG Maker MV/MZ 含插件兼容、转义符分段、多行合并匹配，及 HTML5/DOM/Canvas/PixiJS） */
 (function () {
   "use strict";
@@ -598,7 +588,7 @@ NWJS_PATCH_JS = r'''/* 自动生成：NW.js 通用中文补丁（支持 RPG Make
 
   window.__ZH_PATCH_TR__ = tr;
 
-  // ---------------- 模块 A：RPG Maker MV / MZ 全链路无损挂钩（抗插件覆写） ----------------
+  // 模块 A：RPG Maker MV / MZ 全链路无损挂钩（抗插件覆写）
   function isRPGMaker() {
     return !!(window.Window_Base || window.Game_Message || window.DataManager || window.SceneManager);
   }
@@ -912,7 +902,7 @@ NWJS_PATCH_JS = r'''/* 自动生成：NW.js 通用中文补丁（支持 RPG Make
     }
   }
 
-  // ---------------- 模块 B：通用 HTML5 / DOM / Canvas / PixiJS 挂钩 ----------------
+  // 模块 B：通用 HTML5 / DOM / Canvas / PixiJS 挂钩
   var SKIP_TAGS = { SCRIPT: 1, STYLE: 1, NOSCRIPT: 1, TEXTAREA: 1, CODE: 1, PRE: 1 };
   var translatedNodes = new WeakMap();
 
@@ -1030,7 +1020,7 @@ NWJS_PATCH_JS = r'''/* 自动生成：NW.js 通用中文补丁（支持 RPG Make
     } catch (e) {}
   }
 
-  // ---------------- 模块 C：TyranoBuilder / TyranoScript 专用运行时挂钩 ----------------
+  // 模块 C：TyranoBuilder / TyranoScript 专用运行时挂钩
   function ensureTyranoHooks() {
     try {
       if (!window.TYRANO || !TYRANO.kag) return;
@@ -1070,7 +1060,7 @@ NWJS_PATCH_JS = r'''/* 自动生成：NW.js 通用中文补丁（支持 RPG Make
     } catch (e) {}
   }
 
-  // ---------------- 模块 D：Twine / SugarCube 章节渲染挂钩 ----------------
+  // 模块 D：Twine / SugarCube 章节渲染挂钩
   var twineHooked = false;
   function ensureTwineHooks() {
     if (twineHooked) return;
@@ -1147,9 +1137,7 @@ NWJS_PATCH_JS = r'''/* 自动生成：NW.js 通用中文补丁（支持 RPG Make
 })();
 '''
 
-# ============================================================================
 # RPG Maker XP / VX / VX Ace (RGSS1/2/3) 轻量无损 Ruby 运行时挂钩模板
-# ============================================================================
 RGSS_PATCH_RB = r'''# -*- coding: utf-8 -*-
 # 自动生成：RPG Maker XP / VX / VX Ace (RGSS) 无损中文运行时补丁脚本
 # 用法：将本文件与 zh_patch.json 放到游戏目录，并在脚本编辑器 Main 之前新建一页粘贴本脚本（或通过脚本加载器加载）。
@@ -1238,7 +1226,6 @@ end
 
 
 def _safe_join_within(base_dir: str, rel_path: str) -> str | None:
-    """安全拼接相对路径，严格阻止 ../ 路径穿越与绝对路径逃逸。"""
     if not rel_path or not isinstance(rel_path, str):
         return None
     cleaned = rel_path.strip()
@@ -1276,7 +1263,6 @@ def _write_uninstall_bat(
     rel_restore_pairs: List[Tuple[str, str]] | None = None,
     rel_rm_empty_dirs: List[str] | None = None,
 ):
-    """生成纯 ASCII+CRLF 卸载脚本；支持多备份还原、大清单分行删除与空目录清理（绝不删除非空目录）；含非 ASCII 路径自动切 UTF-16LE Base64 PowerShell。"""
     restores: List[Tuple[str, str]] = []
     if rel_restore_pair:
         restores.append(rel_restore_pair)
@@ -1291,12 +1277,10 @@ def _write_uninstall_bat(
         lines = ["@echo off", "setlocal", 'cd /d "%~dp0"']
         for src_bak, dst_orig in restores:
             lines.append(f'if exist "{src_bak}" move /y "{src_bak}" "{dst_orig}" >nul')
-        # 按 8 个文件一组分行删除，避免超过 cmd.exe 8191 字符单行上限
         for i in range(0, len(rel_deletes), 8):
             chunk = rel_deletes[i : i + 8]
             quoted = " ".join(f'"{p}"' for p in chunk)
             lines.append(f"del /f /q {quoted} 2>nul")
-        # 仅删除已变空的目录（不带 /s，绝不误删玩家非空 Mod 目录）
         for rd in rm_dirs:
             lines.append(f'rd /q "{rd}" 2>nul')
         lines.append(f"echo [OK] {done_msg}")
@@ -1304,7 +1288,6 @@ def _write_uninstall_bat(
         _write_bat_ascii_crlf(bat_path, lines)
         return
 
-    # 含中文/日文等非 ASCII 相对路径：在纯 ASCII bat 中通过 Base64 EncodedCommand 执行安全 PowerShell
     def _ps_quote(s: str) -> str:
         return "'" + s.replace("'", "''") + "'"
 
@@ -1350,7 +1333,6 @@ def pick_chinese_font() -> str | None:
 
 
 def filter_changed_translations(data: Dict[str, str]) -> Dict[str, str]:
-    """仅保留实际已翻译条目（k != v），大幅减小补丁体积并防止误改未翻译代码键。"""
     out: Dict[str, str] = {}
     for k, v in data.items():
         if isinstance(k, str) and isinstance(v, str) and v.strip() and v != k:
@@ -1359,7 +1341,6 @@ def filter_changed_translations(data: Dict[str, str]) -> Dict[str, str]:
 
 
 def guess_engine_from_json(keys: List[str]) -> str:
-    """从译文 JSON 原文特征推断游戏引擎（renpy / nwjs / both）。"""
     renpy_hits = 0
     nwjs_hits = 0
     for k in keys[:20000]:
@@ -1450,8 +1431,6 @@ def _detect_wolf_root_patch(game_dir: str) -> bool:
 
 
 def _detect_game_engine_exact(game_dir: str) -> Tuple[str, str] | None:
-    """精确检测单个目录的游戏引擎，不匹配返回 None。"""
-    # 1) 检查 Ren'Py：存在 game/ 目录且内部有 .rpa / .rpy / .rpyc 或同级有 renpy/ 目录
     sub_game = os.path.join(game_dir, "game")
     if os.path.isdir(sub_game):
         try:
@@ -1467,7 +1446,6 @@ def _detect_game_engine_exact(game_dir: str) -> Tuple[str, str] | None:
     if os.path.basename(game_dir).lower() == "game" and os.path.isdir(os.path.join(os.path.dirname(game_dir), "renpy")):
         return ("renpy", game_dir)
 
-    # 2) 检查 NW.js：存在 package.json（严格防路径穿越读取 main 指向的 html）
     pkg_path = os.path.join(game_dir, "package.json")
     has_pkg = os.path.isfile(pkg_path)
     if has_pkg:
@@ -1493,7 +1471,6 @@ def _detect_game_engine_exact(game_dir: str) -> Tuple[str, str] | None:
                 return ("twine", cand)
             return ("nwjs", cand)
 
-    # 3) 独立单文件 Twine HTML（如 MyStory.html）
     try:
         for fn in sorted(os.listdir(game_dir)):
             if fn.lower().endswith((".html", ".htm")):
@@ -1503,21 +1480,17 @@ def _detect_game_engine_exact(game_dir: str) -> Tuple[str, str] | None:
     except OSError:
         pass
 
-    # 4) Unity（BepInEx + XUnity.AutoTranslator）
     if _detect_unity_root_patch(game_dir):
         return ("unity", game_dir)
 
-    # 5) Kirikiri / KAG（.ks 剧本目录）
     ks_dir = _detect_kirikiri_ks_dir_patch(game_dir)
     if ks_dir:
         return ("kirikiri", ks_dir)
 
-    # 6) RPG Maker XP / VX / VX Ace（Ruby RGSS）
     ruby_data = _detect_rpgm_ruby_data_patch(game_dir)
     if ruby_data:
         return ("rpgm_ruby", ruby_data)
 
-    # 7) Wolf RPG Editor
     if _detect_wolf_root_patch(game_dir):
         return ("wolf", game_dir)
 
@@ -1525,7 +1498,6 @@ def _detect_game_engine_exact(game_dir: str) -> Tuple[str, str] | None:
 
 
 def resolve_game_engine(game_dir: str) -> Tuple[str, str, str]:
-    """检测目标游戏目录引擎（含上下 2 层自动寻根与未解压压缩包提醒），返回 (engine, entry_detail, resolved_root)。"""
     from .extractor import _has_unextracted_archives, _iter_nearby_game_dirs
 
     game_dir = os.path.abspath(game_dir)
@@ -1554,13 +1526,11 @@ def resolve_game_engine(game_dir: str) -> Tuple[str, str, str]:
 
 
 def detect_game_engine(game_dir: str) -> Tuple[str, str]:
-    """检测目标游戏目录引擎，返回 (engine, entry_detail)。"""
     eng, detail, _root = resolve_game_engine(game_dir)
     return eng, detail
 
 
 def find_running_game_exes(game_dir: str) -> List[str]:
-    """检测目标游戏目录下的主程序 .exe 当前是否正在运行（防文件被锁导致半残补丁）。"""
     if sys.platform != "win32":
         return []
     base = os.path.abspath(game_dir)
@@ -1625,14 +1595,12 @@ def check_translation_match_and_completeness(
     game_dir: str,
     logs_dir: Optional[str] = None,
 ) -> Dict[str, Any]:
-    """检查待安装译文是否与目标游戏匹配，以及是否为中途暂停的半成品译文。"""
     stem = os.path.basename(json_path)
     for suf in (".zh.json", ".json"):
         if stem.lower().endswith(suf):
             stem = stem[: -len(suf)]
             break
 
-    # MTool 默认通用文件名不做名称失配误报
     is_generic = stem.lower() in ("manualtransfile", "manualtransfile_extracted", "translations", "output")
     resolved_dir = os.path.abspath(game_dir)
     try:
@@ -1654,7 +1622,6 @@ def check_translation_match_and_completeness(
     if not is_generic and json_toks and game_toks and json_toks.isdisjoint(game_toks):
         name_mismatch = True
 
-    # 检查对应翻译报告是否标记为中途暂停（completed == False）
     incomplete = False
     translated_total = 0
     total_entries = 0
@@ -1686,7 +1653,6 @@ def inject_script_into_html(
     script_name: str = "zh_patch_nwjs.js",
     inline_dict: Dict[str, str] | None = None,
 ) -> str:
-    """无损向 NW.js / 独立 Twine HTML 注入补丁脚本，首次注入自动备份为 *.zh_bak。"""
     bak_path = html_path + ".zh_bak"
     if not os.path.isfile(bak_path):
         shutil.copy2(html_path, bak_path)
@@ -1694,13 +1660,11 @@ def inject_script_into_html(
     with open(html_path, "r", encoding="utf-8", errors="replace") as f:
         html_src = f.read()
 
-    # 若之前已注入过，先移除旧标记块保证幂等
     block_re = re.compile(re.escape(PATCH_TAG_START) + r".*?" + re.escape(PATCH_TAG_END), re.S)
     html_src = block_re.sub("", html_src)
 
     inline_tag = ""
     if inline_dict is not None:
-        # 防止 </script> 破坏 HTML 脚本块
         dumped = json.dumps(inline_dict, ensure_ascii=False, separators=(",", ":")).replace("</", "<\\/")
         inline_tag = f"<script>window.__ZH_PATCH_INLINE_DICT__={dumped};</script>"
 
@@ -1718,7 +1682,6 @@ def inject_script_into_html(
 
 
 def escape_xunity_str(s: str) -> str:
-    """按 XUnity.AutoTranslator 规范转义反斜杠、换行符与等号。"""
     return (
         s.replace("\\", "\\\\")
         .replace("\r", "\\r")
@@ -1731,12 +1694,10 @@ _XUNITY_RICH_TAG_RE = re.compile(
     r"</?(?:color|b|i|u|s|size|material|quad|sprite|link|align|indent|margin|mspace|nobr|noparse|page|pos|rotate|space|style|sub|sup|voffset|width|alpha|cspace|font|line-height|line-indent|lowercase|uppercase|smallcaps|br)(?:=[^>\n]{0,40})?>",
     re.I,
 )
-# 至少含 2 个连续英文字母或任一中日韩/俄文字符（严禁纯数字/符号如 "+30%" / "4" / "(" 写入全局替换表）
 _XUNITY_HAS_WORD_RE = re.compile(r"[\u3040-\u30ff\u4e00-\u9fff\uac00-\ud7af\u0400-\u04ff]|[A-Za-z]{2,}")
 
 
 def format_xunity_dict(changed_map: Dict[str, str]) -> str:
-    """生成 XUnity.AutoTranslator 离线词典，含精确键、富文本去外框兜底、多行拆行兜底、短冒号动态 r: 正则与多行 sr: 分割规则。"""
     lines = [
         "// Generated by LocalGameTranslator for BepInEx + XUnity.AutoTranslator",
         f"// Entries: {len(changed_map)}",
@@ -1762,14 +1723,12 @@ def format_xunity_dict(changed_map: Dict[str, str]) -> str:
             continue
         _emit_pair(k, v)
 
-        # a) 富文本外框剥离兜底（XUnity HandleRichText=True 时会剥离外层 <color=...>...</color> 后查表）
         kp, ki, ks = strip_outer_style_tags(k)
         if kp.startswith("<") and ki.strip():
             _vp, vi, _vs = strip_outer_style_tags(v)
             if vi.strip() and vi.strip() != ki.strip():
                 extra_fallbacks.append((ki.strip(), vi.strip()))
 
-        # b) 多行块等行拆行兜底 + 短/中多行对白空白折叠兜底（兼容运行时将 " \n" 折成单/双空格）
         if "\n" in k:
             k_norm = k.replace("\r\n", "\n")
             v_norm = v.replace("\r\n", "\n")
@@ -1802,7 +1761,6 @@ def format_xunity_dict(changed_map: Dict[str, str]) -> str:
                         if k_2sp and k_2sp != k_1sp and k_2sp != k and k_2sp != v_joined:
                             extra_fallbacks.append((k_2sp, v_joined))
 
-        # c) 短冒号标签动态正则兜底（同时兼容 "Highest score: " 与末尾带富文本的 "Selected: <color=yellow>"）
         if "\n" not in k:
             k_s = k.strip()
             v_s = v.strip()
@@ -1833,7 +1791,6 @@ def format_xunity_dict(changed_map: Dict[str, str]) -> str:
                     seen_regex_keys.add(r_key)
                     pat_esc = pat.replace("=", "\\=").replace('"', '\\"').replace("\r", "\\r").replace("\n", "\\n")
                     val_esc = escape_xunity_str(r_val)
-                    # 使用递归分割器 sr: 而非 r:，确保左侧标签和右侧动态值（如 Species: Centaur / Max: Medium）均被翻译
                     regex_candidates.append((len(k_words), len(r_key), f'sr:"{pat_esc}"={val_esc}$1'))
 
     for fk, fv in extra_fallbacks:
@@ -1845,28 +1802,20 @@ def format_xunity_dict(changed_map: Dict[str, str]) -> str:
     if emitted_keys:
         lines.append("")
         lines.append("// Inline rich-text, quote, multi-line & UI dynamic splitters")
-        # 1) Raw inline <color=...> splitters FIRST so \n inside <color> is never split across tags
         lines.append(r'sr:"^([^\n]+?)(<color=[^>\n]+>[\s\S]+?</color>)([\s\S]*)$"=$1$2$3')
         lines.append(r'sr:"^(<color=[^>\n]+>[\s\S]+?</color>)([^\n]+)$"=$1$2')
-        # 2) Multi-line splitters
         lines.append(r'sr:"^([^\n]+)\n\n([\s\S]+)$"=$1\n\n$2')
         lines.append(r'sr:"^([^\n]+)\n([\s\S]+)$"=$1\n$2')
-        # 3) XUnity RichTextParser placeholder ({{A}}, {{B}}...) & raw inline <b>...</b> splitters
         lines.append(r'sr:"^([^\n]+?)(\{\{[A-Z]+\}\})([^\n]*)$"=$1$2$3')
         lines.append(r'sr:"^(\{\{[A-Z]+\}\})([^\n]+)$"=$1$2')
         lines.append(r'sr:"^([^\n]+?)(<b>[^<\n]+</b>)([^\n]*)$"=$1$2$3')
         lines.append(r'sr:"^(<b>[^<\n]+</b>)([^\n]+)$"=$1$2')
-        # 4) Outer double-quote dialogue unwrapper (handles quoted spoken lines)
         lines.append(r'sr:"^\"([\s\S]+)\"$"="$1"')
-        # 5) Multi-space column splitter (never splits English prose after . / ! / ?)
         lines.append(r'sr:"^([^\n.!?]+?)\s{2,}([^\n]+)$"=$1  $2')
-        # 6) Shop item quantity suffix splitter (e.g. ManaPotion x3, Net x1)
         lines.append(r'sr:"^([^\n]+?)\s+([x×]\d+)$"=$1 $2')
-        # 7) Parenthetical cost/bonus/status splitters (e.g. Learn trait (20 sta), Ritual (+0), Mouth(Bad))
         lines.append(r'sr:"^([^\n(]+?)\s*(\([+\-]?\d[\d.,%a-zA-Z\s]{0,12}\))$"=$1 $2')
         lines.append(r'sr:"^([^\n(]+?)\(([A-Z][a-z]{1,16})\)$"=$1($2)')
         lines.append(r'sr:"^\(([A-Z][a-z]{1,16})\)$"=($1)')
-        # 8) Space-joined TitleCase-only trait/tag lists (2-5 TitleCase words, no lowercase/punctuation)
         lines.append(r'sr:"^([A-Z][a-z]{2,18})\s+([A-Z][a-z]{2,18}(?:\s+[A-Z][a-z]{2,18}){0,3})$"=$1 $2')
 
     if regex_rules:
@@ -1878,7 +1827,6 @@ def format_xunity_dict(changed_map: Dict[str, str]) -> str:
 
 
 def build_unity_xunity_patch_package(changed_map: Dict[str, str], out_dir: str) -> str:
-    """导出 BepInEx + XUnity.AutoTranslator 标准词典补丁包。"""
     txt_dir = os.path.join(out_dir, "BepInEx", "Translation", "zh", "Text")
     os.makedirs(txt_dir, exist_ok=True)
     dict_path = os.path.join(txt_dir, "_LocalGameTranslator.txt")
@@ -1898,7 +1846,6 @@ def build_unity_xunity_patch_package(changed_map: Dict[str, str], out_dir: str) 
 
 
 def build_rpgm_ruby_patch_package(changed_map: Dict[str, str], out_dir: str) -> str:
-    """导出 RPG Maker XP / VX / VX Ace (RGSS) 无损脚本与词典补丁包。"""
     os.makedirs(out_dir, exist_ok=True)
     with open(os.path.join(out_dir, "zh_patch.json"), "w", encoding="utf-8") as f:
         json.dump(changed_map, f, ensure_ascii=False, separators=(",", ":"))
@@ -1916,7 +1863,6 @@ def build_rpgm_ruby_patch_package(changed_map: Dict[str, str], out_dir: str) -> 
 
 
 def build_wolf_patch_package(changed_map: Dict[str, str], out_dir: str) -> str:
-    """导出 Wolf RPG Editor 便携词典与补丁包。"""
     os.makedirs(out_dir, exist_ok=True)
     with open(os.path.join(out_dir, "zh_patch.json"), "w", encoding="utf-8") as f:
         json.dump(changed_map, f, ensure_ascii=False, separators=(",", ":"))
@@ -1937,7 +1883,6 @@ _KAG_PATCH_SPEAKER_RE = re.compile(r"^(\s*【)([^】]{1,32})(】\s*)(.*)$")
 
 
 def _patch_kirikiri_ks_text(content: str, changed_map: Dict[str, str]) -> Tuple[str, int]:
-    """保留所有 KAG 标签（[l]/[p]/[r]/[ruby] 等）与 @ 指令，仅替换命中的对话、说话人与按钮文案。"""
     norm_map = {k.strip(): v for k, v in changed_map.items() if k.strip()}
     hits = 0
     out_lines: List[str] = []
@@ -1987,7 +1932,6 @@ def _patch_kirikiri_ks_text(content: str, changed_map: Dict[str, str]) -> Tuple[
             out_lines.append(raw_line)
             continue
 
-        # 替换标签属性中的 text="..." / caption="..."
         def _rep_attr(m: re.Match[str]) -> str:
             nonlocal hits
             tr_v = lookup(m.group(2))
@@ -2001,7 +1945,6 @@ def _patch_kirikiri_ks_text(content: str, changed_map: Dict[str, str]) -> Tuple[
             out_lines.append(new_line + nl)
             continue
 
-        # 先尝试剥离首尾标签后的整行/说话人替换（保留行尾标签如 [l][r]）
         m_lead_tags = re.match(r"^(\s*(?:\[[^\]]*\]\s*)*)", new_line)
         m_trail_tags = re.search(r"((?:\s*\[[^\]]*\])+\s*)$", new_line)
         lead_t = m_lead_tags.group(1) if m_lead_tags else ""
@@ -2014,7 +1957,6 @@ def _patch_kirikiri_ks_text(content: str, changed_map: Dict[str, str]) -> Tuple[
                 out_lines.append(lead_t + tr_mid + trail_t + nl)
                 continue
 
-        # 按 [tag] 分段替换文本段
         parts = _KAG_PATCH_SPLIT_RE.split(new_line)
         for i in range(0, len(parts), 2):
             seg = parts[i]
@@ -2049,7 +1991,6 @@ def _patch_json_tree_strings(obj: Any, changed_map: Dict[str, str]) -> int:
 
 
 def build_renpy_patch_package(changed_map: Dict[str, str], out_dir: str, include_font: bool = True) -> str:
-    """在 out_dir 生成便携式 Ren'Py 补丁包（可直接整体复制到游戏目录）。"""
     game_dir = os.path.join(out_dir, "game")
     os.makedirs(game_dir, exist_ok=True)
 
@@ -2083,7 +2024,6 @@ def build_renpy_patch_package(changed_map: Dict[str, str], out_dir: str, include
 
 
 def build_nwjs_patch_package(changed_map: Dict[str, str], out_dir: str) -> str:
-    """在 out_dir 生成便携式 NW.js 补丁包（含说明与手动/自动安装脚本）。"""
     os.makedirs(out_dir, exist_ok=True)
 
     with open(os.path.join(out_dir, "zh_patch.json"), "w", encoding="utf-8") as f:
@@ -2107,7 +2047,6 @@ def build_nwjs_patch_package(changed_map: Dict[str, str], out_dir: str) -> str:
 
 
 def _read_text_for_patch(path: str) -> Tuple[str, str]:
-    """读取待回写文本并记住原始编码，确保 Kirikiri UTF-16LE/Shift-JIS 回写不乱码。"""
     with open(path, "rb") as f:
         raw = f.read()
     if raw.startswith(b"\xff\xfe"):
@@ -2138,7 +2077,6 @@ def install_patch_to_game(
     progress_cb: Optional[Callable[[float, str], None]] = None,
     cancel_event: Optional[Any] = None,
 ) -> Tuple[str, str]:
-    """直接将翻译 JSON 无损安装进指定游戏目录，并生成一键卸载脚本。"""
     with open(json_path, "r", encoding="utf-8") as f:
         raw = json.load(f)
     changed = filter_changed_translations(raw)
@@ -2222,8 +2160,6 @@ def install_patch_to_game(
         )
 
         profile = inspect_unity_game(game_root)
-        # 默认对完整 Unity 游戏目录自动部署 BepInEx + XUnity + 黑体离线配置；
-        # 仅当目标只是纯 BepInEx 词典目录或显式传入 install_unity_runtime=False 时只写词典
         want_runtime = profile.is_full_game_dir if install_unity_runtime is None else bool(install_unity_runtime)
 
         created_files: List[str] = []
@@ -2309,7 +2245,6 @@ def install_patch_to_game(
         with open(dict_path, "w", encoding="utf-8") as f:
             f.write(format_xunity_dict(changed))
 
-        # 预创建空的 _AutoGeneratedTranslations.txt，防止 Unity 2017 (.NET 3.5 Mono) 下 XUnity 重载抛 IsolatedStorageException
         autogen_path = os.path.join(txt_dir, "_AutoGeneratedTranslations.txt")
         rel_autogen = os.path.relpath(autogen_path, game_root)
         if not os.path.exists(autogen_path):
@@ -2318,7 +2253,6 @@ def install_patch_to_game(
             if rel_autogen not in created_files:
                 created_files.append(rel_autogen)
 
-        # 合并已有 manifest（防止重复安装/热更新覆盖掉首次安装记录的 created_files）
         manifest_path = os.path.join(game_root, "zh_patch_manifest.json")
         if os.path.isfile(manifest_path):
             try:
@@ -2362,7 +2296,6 @@ def install_patch_to_game(
                 indent=2,
             )
 
-        # 生成与软件「卸载补丁」完全等价的完整清单卸载 .bat（删除全部新增文件 + 还原备份 + 仅清理空目录）
         empty_dirs_rel: List[str] = []
         seen_d = set()
         for cf in created_files:
@@ -2410,7 +2343,6 @@ def install_patch_to_game(
                 if hits > 0 and new_content != content:
                     if not os.path.isfile(bak):
                         shutil.copy2(full, bak)
-                    # 中文译文写入 UTF-16LE BOM（Kirikiri KAG 完美兼容 Unicode）或保留 UTF-8
                     write_enc = "utf-16" if orig_enc in ("utf-16", "cp932") else orig_enc
                     with open(full, "w", encoding=write_enc, newline="") as wf:
                         wf.write(new_content)
@@ -2444,7 +2376,6 @@ def install_patch_to_game(
         )
 
     if engine == "wolf":
-        # 优先无损回写已解包的 JSON 数据表，同时落地 zh_patch.json 供 WolfTrans 使用
         backups_w: List[Tuple[str, str]] = []
         patched_json = 0
         total_hits_w = 0
@@ -2483,7 +2414,6 @@ def install_patch_to_game(
             f"已安装 Wolf RPG 补丁到 {game_root}（写入 zh_patch.json {len(changed):,} 条，无损回写 JSON 表 {patched_json} 个 / {total_hits_w:,} 处；可用「卸载补丁」一键还原）。",
         )
 
-    # NW.js 或独立单文件 Twine HTML 安装
     html_path = target
     html_dir = os.path.dirname(html_path)
     is_standalone_twine = engine == "twine"
@@ -2539,7 +2469,6 @@ def apply_unity_demosaic_to_game(
     progress_cb: Optional[Callable[[float, str], None]] = None,
     cancel_event: Optional[Any] = None,
 ) -> str:
-    """单独对 Unity 游戏安装、热切换或移除可选去码插件，并同步维护 zh_patch_manifest.json 以支持无损卸载。"""
     eng, _detail, resolved_root = resolve_game_engine(game_dir)
     if eng != "unity":
         raise RuntimeError(f"当前目录识别为 {eng}，并非 Unity 游戏，无法应用 Unity 去码插件。")
@@ -2609,7 +2538,6 @@ def apply_unity_inspector_to_game(
     progress_cb: Optional[Callable[[float, str], None]] = None,
     cancel_event: Optional[Any] = None,
 ) -> str:
-    """单独对 Unity 游戏安装、热切换或移除通用对象/字段检查器，并维护 zh_patch_manifest.json。"""
     eng, _detail, resolved_root = resolve_game_engine(game_dir)
     if eng != "unity":
         raise RuntimeError(f"当前目录识别为 {eng}，并非 Unity 游戏，无法应用 Unity 检查器插件。")
@@ -2679,7 +2607,6 @@ def apply_unity_inspector_to_game(
 
 
 def uninstall_patch_from_game(game_dir: str) -> Tuple[str, str]:
-    """纯 Python 安全卸载游戏目录中的中文补丁（绝不执行外部 .bat，完整支持非 ASCII 路径与上下层自动寻根）。"""
     try:
         engine, target, resolved_root = resolve_game_engine(game_dir)
     except Exception:
@@ -2758,7 +2685,6 @@ def uninstall_patch_from_game(game_dir: str) -> Tuple[str, str]:
                 created_dirs_to_prune.append(os.path.dirname(full))
                 _safe_rm(full)
 
-        # 按深度由浅到深反向清理仅由本工具新建后已变空的子目录（绝不删非空用户 Mod 目录）
         game_real = os.path.realpath(game_root)
         seen_dirs = sorted(set(created_dirs_to_prune), key=lambda d: len(d), reverse=True)
         for d in seen_dirs:
@@ -2809,7 +2735,6 @@ def uninstall_patch_from_game(game_dir: str) -> Tuple[str, str]:
             return (engine, f"未在 {game_root} 中检测到已安装的 {engine} 中文补丁。")
         return (engine, f"已安全移除 {engine} 中文补丁（还原 {restored} 个原文件，清理 {len(removed)} 个补丁文件）。")
 
-    # NW.js / 独立 Twine HTML 安全卸载
     html_path = target
     html_dir = os.path.dirname(html_path)
     bak_path = html_path + ".zh_bak"
@@ -2843,7 +2768,6 @@ def uninstall_patch_from_game(game_dir: str) -> Tuple[str, str]:
 
 
 def build_patches_for_output(json_path: str, engine: str = "auto") -> List[str]:
-    """翻译完成后自动在 50_output 下生成对应的便携中文补丁包目录。"""
     with open(json_path, "r", encoding="utf-8") as f:
         raw = json.load(f)
     changed = filter_changed_translations(raw)

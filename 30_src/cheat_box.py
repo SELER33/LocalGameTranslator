@@ -1,11 +1,5 @@
 # -*- coding: utf-8 -*-
-"""轻量化可选 RPG 数据修改箱（M1/M2/M3，纯 MITNC-1.0 自研，默认关闭，无损卸载）。
-
-支持：
-- 第一梯队：RPG Maker MV / MZ（PC 版 + Android APK 双端通用）
-- 第一梯队：Twine / SugarCube（PC 版 + Android APK 双端通用）
-- 第二梯队：Ren'Py（PC 版 + APK 注入双端通用，含官方开发者控制台解锁 + store 变量修改面板）
-"""
+"""轻量化可选 RPG 数据修改箱（M1/M2/M3，纯 MITNC-1.0 自研，默认关闭，无损卸载）。"""
 from __future__ import annotations
 
 import re
@@ -774,7 +768,6 @@ screen lgt_cheat_box():
 
 
 def strip_cheat_box_from_html(html_src: str) -> str:
-    """幂等移除 HTML 中的修改箱脚本块。"""
     pat = re.compile(r"\n?" + re.escape(CHEAT_BOX_TAG_START) + r".*?" + re.escape(CHEAT_BOX_TAG_END) + r"\n?", re.S)
     return pat.sub("", html_src)
 
@@ -784,7 +777,6 @@ def inject_cheat_box_into_html(
     include_cheat_box: bool,
     inline_js: bool = False,
 ) -> str:
-    """幂等注入或移除 HTML 游戏入口中的修改箱脚本。"""
     cleaned = strip_cheat_box_from_html(html_src)
     if not include_cheat_box:
         return cleaned

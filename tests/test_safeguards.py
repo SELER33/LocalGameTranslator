@@ -262,6 +262,74 @@ class TestSafeguardsAndFoolproofing(unittest.TestCase):
         self.assertNotIn("Welcome to the village, hero.", kept)
         self.assertNotIn("Raymarcher Adaptive PrePass", kept)
 
+    def test_redos_patterns_run_in_linear_time(self):
+        import time
+        from gt_core import detector
+
+        t0 = time.perf_counter()
+        self.assertIsNone(detector.PY_FRAG_RE.search("Aa" + "B" * 60 + "!"))
+        self.assertLess(time.perf_counter() - t0, 0.1)
+        self.assertIsNotNone(detector.PY_FRAG_RE.search("SetField("))
+
+        t1 = time.perf_counter()
+        self.assertIsNone(unity_extractor._CODE_LOG_NOISE_RE.search("Aa" + "B" * 60 + "!"))
+        self.assertLess(time.perf_counter() - t1, 0.1)
+        self.assertIsNotNone(unity_extractor._CODE_LOG_NOISE_RE.search("AudioManager: hi"))
+
+    def test_bounded_zlib_decompression_rejects_bomb(self):
+        import zlib
+        from gt_core import rpgm_save_editor
+
+        bomb = zlib.compress(b"A" * (1024 * 256), level=9)
+        self.assertLess(len(bomb), 2048)
+
+        with self.assertRaises(ValueError):
+            extractor._safe_zlib_decompress(bomb, max_bytes=4096)
+        with self.assertRaises(ValueError):
+            rpgm_save_editor._safe_zlib_decompress(bomb, max_bytes=4096)
+
+        small = zlib.compress(b'{"gold": 100}')
+        self.assertEqual(extractor._safe_zlib_decompress(small, max_bytes=4096), b'{"gold": 100}')
+        self.assertEqual(rpgm_save_editor._safe_zlib_decompress(small, max_bytes=4096), b'{"gold": 100}')
+
+    def test_zip_extract_rejects_symlink_traversal_and_size_bomb(self):
+        import stat
+
+        tmp = tempfile.mkdtemp(prefix="lgt_zip_sec_")
+        try:
+            sym_zip = os.path.join(tmp, "sym.zip")
+            with zipfile.ZipFile(sym_zip, "w") as zf:
+                zi = zipfile.ZipInfo("link.txt")
+                zi.external_attr = (stat.S_IFLNK | 0o777) << 16
+                zf.writestr(zi, b"target.txt")
+
+            with self.assertRaises(ValueError):
+                deployer.safe_extract_zip(sym_zip, os.path.join(tmp, "d1"))
+            with self.assertRaises(RuntimeError):
+                unity_runtime.safe_extract_zip_tracked(sym_zip, os.path.join(tmp, "d2"))
+            with self.assertRaises(RuntimeError):
+                unity_runtime._safe_extract_inspector_zip(sym_zip, os.path.join(tmp, "d3"))
+
+            trav_zip = os.path.join(tmp, "trav.zip")
+            with zipfile.ZipFile(trav_zip, "w") as zf:
+                zf.writestr("../escape.dll", b"evil")
+            with self.assertRaises(RuntimeError):
+                unity_runtime._safe_extract_inspector_zip(trav_zip, os.path.join(tmp, "d4"))
+
+            bomb_zip = os.path.join(tmp, "bomb.zip")
+            with zipfile.ZipFile(bomb_zip, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+                zf.writestr("big.bin", b"X" * 16384)
+            with self.assertRaises(ValueError):
+                deployer.safe_extract_zip(bomb_zip, os.path.join(tmp, "d5"), max_total_bytes=1024)
+            self.assertFalse(os.path.exists(os.path.join(tmp, "d5", "big.bin")))
+            with self.assertRaises(RuntimeError):
+                unity_runtime.safe_extract_zip_tracked(bomb_zip, os.path.join(tmp, "d6"), max_total_bytes=1024)
+            self.assertFalse(os.path.exists(os.path.join(tmp, "d6", "big.bin")))
+            with self.assertRaises(RuntimeError):
+                unity_runtime._safe_extract_inspector_zip(bomb_zip, os.path.join(tmp, "d7"), max_total_bytes=1024)
+        finally:
+            shutil.rmtree(tmp, ignore_errors=True)
+
 
 if __name__ == "__main__":
     unittest.main()

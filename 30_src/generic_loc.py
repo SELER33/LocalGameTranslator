@@ -1,14 +1,5 @@
 # -*- coding: utf-8 -*-
-"""通用明文 / 多语言包翻译适配器（Phase 1，100% Python 标准库，MITNC-1.0）。
-
-专为小众 / 自研游戏引擎及独立游戏外置语言包设计：
-- 支持结构化格式：.json / .csv / .tsv / .po / .pot / .ini / .cfg / .lang / .properties / .xml / .resx / .yaml / .yml
-- 支持轻量明文剧本：.scene / .yarn / .ink / .dlg（保护 [命令]、<<命令>>、缩进分支、说话人前缀与占位符，并导出侧车说话人表）
-- 严格保留每个文件的原始编码（含无 BOM UTF-8）与换行符（如 Unix LF），防止剧本解析报错
-- 提供两种安全回填模式：
-  1) 独立语言包目录 / .zip（推荐，零破坏原文件，自动更新 manifest.json 语言声明）
-  2) 原地无损覆写（自动备份 .zh_bak 并生成 zh_patch_manifest.json 支持一键还原）
-"""
+"""通用明文 / 多语言包翻译适配器（Phase 1，100% Python 标准库，MITNC-1.0）。"""
 from __future__ import annotations
 
 import argparse
@@ -191,7 +182,6 @@ def _detect_source_root(target_dir: str, excludes: set[str]) -> Tuple[str, str]:
     if not os.path.isdir(base):
         return base, base
 
-    # 1) 已知常见本地化子目录优先级探测
     for rel in _PROBE_SUBDIRS:
         cand = os.path.join(base, *rel.split("/"))
         if os.path.isdir(cand):
@@ -199,7 +189,6 @@ def _detect_source_root(target_dir: str, excludes: set[str]) -> Tuple[str, str]:
             if fs:
                 return base, cand
 
-    # 2) Unity *_Data/StreamingAssets/Localization(/source)
     try:
         for nm in sorted(os.listdir(base)):
             if nm.endswith("_Data"):
@@ -212,10 +201,8 @@ def _detect_source_root(target_dir: str, excludes: set[str]) -> Tuple[str, str]:
     except OSError:
         pass
 
-    # 3) 用户直接选择了语言包目录本身
     fs_here, _ = _scan_supported_files(base, excludes)
     if fs_here:
-        # 尽量把 game_root 上溯到包含 content/ 或主程序的目录以探测字体
         game_root = base
         cur = base
         for _ in range(4):
@@ -234,7 +221,6 @@ def inspect_generic_loc_dir(
     target_dir: str,
     exclude_names: Optional[Iterable[str]] = None,
 ) -> GenericLocInspectResult:
-    """探测目标目录是否包含可通用的明文 / 语言包本地化文件，并检测内置中文字体。"""
     if not target_dir or not os.path.isdir(target_dir):
         return GenericLocInspectResult(
             supported=False,
@@ -333,7 +319,6 @@ def _is_translatable_value(text: str, key_hint: str = "") -> bool:
         return True
     if not _LATIN_RE.search(core):
         return False
-    # 跳过明显无空格的纯程序标识符（snake_case、ALL_CAPS_CONST、dotted.key）
     if " " not in core and "\t" not in core:
         if "_" in core or "/" in core or "\\" in core:
             return False
@@ -543,7 +528,6 @@ def _apply_to_po(text: str, recs: Sequence[Dict[str, Any]], trans: Dict[str, str
             hits += 1
     if hits == 0:
         return text, 0
-    # 倒序替换行号区间，防止偏移变化
     for b_idx in sorted(repls.keys(), reverse=True):
         b = blocks[b_idx]
         esc = _escape_po(repls[b_idx])
@@ -746,7 +730,6 @@ def _extract_from_script(text: str, ext: str) -> Tuple[List[Dict[str, Any]], Dic
                 recs.append({"kind": "script", "line": idx, "prefix": indent + sp_tag, "suffix": "", "text": body})
                 speakers[body] = cast_map.get(alias, alias)
             continue
-        # 纯叙事 / 旁白行（完整保留前导缩进）
         mp = re.match(r"^([ \t]*)(.+?)([ \t]*)$", line)
         if mp:
             prefix, body, suffix = mp.group(1), mp.group(2), mp.group(3)
@@ -776,7 +759,6 @@ def extract_generic_loc(
     exclude_names: Optional[Iterable[str]] = None,
     log_cb: Optional[Callable[[str], None]] = None,
 ) -> GenericLocExtractResult:
-    """从通用明文 / 语言包目录提取原文并生成标准 {原文: 原文} JSON 与位置映射表。"""
     insp = inspect_generic_loc_dir(target_dir, exclude_names=exclude_names)
     if not insp.supported:
         raise RuntimeError(insp.summary)
@@ -930,7 +912,6 @@ def rebuild_generic_loc(
     lang_name: str = "简体中文",
     log_cb: Optional[Callable[[str], None]] = None,
 ) -> GenericLocRebuildResult:
-    """将译文 .zh.json 按位置映射表回填为独立中文语言包 (.zip / 目录) 或原地无损覆写。"""
     if mode not in ("zip", "dir", "inplace"):
         raise ValueError(f"不支持的回填模式: {mode}")
     with open(zh_json_path, "r", encoding="utf-8-sig") as jf:
@@ -1025,7 +1006,6 @@ def rebuild_generic_loc(
             warnings=warnings,
         )
 
-    # mode == "zip" or "dir"
     if not out_path:
         os.makedirs(OUTPUT_DIR, exist_ok=True)
         out_path = os.path.join(OUTPUT_DIR, f"{safe_stem}_{lang_code}.zip" if mode == "zip" else f"{safe_stem}_{lang_code}")
@@ -1091,7 +1071,6 @@ def rebuild_generic_loc(
 
 
 def restore_generic_loc_inplace(target_dir: str) -> str:
-    """按 zh_patch_manifest.json 还原通用明文原地覆写的所有 .zh_bak 备份。"""
     insp = inspect_generic_loc_dir(target_dir)
     cands = [os.path.abspath(target_dir)]
     if insp.source_root and os.path.abspath(insp.source_root) not in cands:

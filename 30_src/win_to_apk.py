@@ -1,19 +1,5 @@
 # -*- coding: utf-8 -*-
-"""第一梯队 Windows HTML5 游戏一键转独立 Android APK 模块（实验性，纯 Python 零 Java/SDK 依赖）。
-
-当前支持（第一梯队）：
-- 独立 Twine HTML（SugarCube 等单文件 HTML5）
-- RPG Maker MV / MZ（NW.js）
-- TyranoBuilder
-- 通用 NW.js / HTML5 游戏
-
-核心能力：
-- 纯 Python 二进制 AXML（AndroidManifest.xml）字符串池无损重写：按游戏生成唯一包名与桌面显示名；
-- 自动生成大小写不敏感索引（_lgt_case_map.json），彻底解决 Windows → Android 资源 404 黑屏；
-- 自动注入 NW.js / WebView 兼容垫片（屏蔽桌面 fs/nw.gui 报错，自动走 WebView 本地存档模式）；
-- 可选同步注入已翻译 .zh.json（安卓端使用系统默认字体，不捆绑字库）；
-- 复用 apk_patcher.py 纯 Python 4K zipalign + RSA-2048 v1/v2 双签名与验签。
-"""
+"""第一梯队 Windows HTML5 游戏一键转独立 Android APK 模块（实验性，纯 Python 零 Java/SDK 依赖）。"""
 from __future__ import annotations
 
 import base64
@@ -209,9 +195,7 @@ class WinToApkInspectResult:
     warnings: List[str] = field(default_factory=list)
 
 
-# ============================================================================
 # 1. 纯 Python 二进制 AndroidManifest.xml (AXML) 字符串池读写与改包名
-# ============================================================================
 _RES_XML_TYPE = 0x0003
 _RES_STRING_POOL_TYPE = 0x0001
 _UTF8_FLAG = 0x0100
@@ -298,12 +282,10 @@ def _parse_axml_string_pool(axml_bytes: bytes) -> Dict[str, Any]:
 
 
 def read_axml_strings(axml_bytes: bytes) -> List[str]:
-    """只读提取二进制 AndroidManifest.xml 字符串池中的所有字符串。"""
     return list(_parse_axml_string_pool(axml_bytes)["strings"])
 
 
 def patch_axml_strings(axml_bytes: bytes, replacements: Dict[str, str]) -> bytes:
-    """无损替换二进制 AndroidManifest.xml 字符串池中的精确字符串，自动重算偏移、对齐与总长度。"""
     if not replacements:
         return axml_bytes
     info = _parse_axml_string_pool(axml_bytes)
@@ -374,9 +356,7 @@ def patch_axml_strings(axml_bytes: bytes, replacements: Dict[str, str]) -> bytes
     return bytes(out)
 
 
-# ============================================================================
 # 2. 第一梯队 Win 游戏检测与资源统计
-# ============================================================================
 def _should_skip_file(rel_posix: str) -> bool:
     parts = [p for p in rel_posix.split("/") if p]
     if not parts:
@@ -394,7 +374,6 @@ def _should_skip_file(rel_posix: str) -> bool:
 
 
 def _guess_default_app_name(game_root: str, web_root: str) -> str:
-    # 优先读取 RPG Maker System.json 的 gameTitle
     for rel in ("data/System.json", "www/data/System.json"):
         p = os.path.join(web_root, rel)
         if not os.path.isfile(p):
@@ -408,7 +387,6 @@ def _guess_default_app_name(game_root: str, web_root: str) -> str:
                     return t
             except Exception:
                 pass
-    # 其次读 package.json name
     pkg = os.path.join(game_root, "package.json")
     if os.path.isfile(pkg):
         try:
@@ -461,7 +439,6 @@ def _scan_patches(game_root, web_root):
 
 
 def _load_translation_dict_from_file(path: str, stats=None) -> Dict[str, str]:
-    """从 .json 或 zh_patch_data.js 加载并过滤出已翻译的 {原文: 译文} 字典。"""
     if os.fspath(path).lower().endswith(".js"):
         with open(path, "r", encoding="utf-8-sig") as f:
             src = f.read()
@@ -484,7 +461,6 @@ def _load_translation_dict_from_file(path: str, stats=None) -> Dict[str, str]:
 
 
 def inspect_win_game_for_apk(game_dir: str) -> WinToApkInspectResult:
-    """检查目标 Windows 游戏目录是否属于第一梯队可转 APK 引擎并统计资源风险。"""
     try:
         engine, entry_path, resolved_root = resolve_game_engine(game_dir)
     except Exception as exc:
@@ -616,11 +592,8 @@ def inspect_win_game_for_apk(game_dir: str) -> WinToApkInspectResult:
     )
 
 
-# ============================================================================
 # 3. WebView 壳模板校验与按需缓存下载
-# ============================================================================
 def _shell_identity(axml: bytes):
-    """Read attributes on the AXML manifest root only."""
     pool = _parse_axml_string_pool(axml)
     data, strings = pool["tail"], pool["strings"]
     pos = 0
@@ -658,7 +631,6 @@ def is_valid_shell_template(
     apk_path: str,
     min_version: Optional[Tuple[int, int, int]] = None,
 ) -> bool:
-    """检查 APK 是否为合法的 LGT WebView 壳模板（含 AXML 占位包名、classes.dex 与可选最低版本）。"""
     if not apk_path or not os.path.isfile(apk_path) or not zipfile.is_zipfile(apk_path):
         return False
     try:
@@ -686,7 +658,6 @@ def ensure_webview_shell_apk(
     progress_cb: Optional[Callable[[float, str], None]] = None,
     cancel_event: Optional[Any] = None,
 ) -> str:
-    """定位或按需下载轻量化 MITNC WebView 壳模板 APK（缓存在 20_env/android_shell/）。"""
     if template_apk_path:
         cand = os.path.abspath(template_apk_path)
         if not is_valid_shell_template(cand, min_version=None):
@@ -712,7 +683,6 @@ def ensure_webview_shell_apk(
             return True
         return False
 
-    # 优先走 33Turbo v1.6.1 静默多连接多镜像加速（零黑窗/零注册表/零驻留）
     try:
         from .turbo_dl import download_with_33turbo
 
@@ -812,15 +782,12 @@ def ensure_webview_shell_apk(
     )
 
 
-# ============================================================================
 # 4. HTML 垫片与中文补丁注入 + 主转换流程
-# ============================================================================
 def inject_android_shim_into_html(
     html_src: str,
     include_zh_patch: bool = False,
     include_cheat_box: bool = False,
 ) -> str:
-    """幂等注入移动端 viewport 与 NW.js 兼容垫片（可选同步挂接安卓系统默认字体中文补丁与 RPG 数据修改箱）。"""
     from .cheat_box import inject_cheat_box_into_html
 
     shim_re = re.compile(re.escape(SHIM_TAG_START) + r".*?" + re.escape(SHIM_TAG_END), re.S)
@@ -873,10 +840,6 @@ def build_apk_from_win_game(
     auto_detect_patch: bool = True,
     include_cheat_box: bool = False,
 ) -> Tuple[str, str, str]:
-    """将第一梯队 Windows HTML5 游戏目录打包为独立可安装 APK（可选内置中文补丁）。
-
-    返回 (sub_engine, abs_out_apk, summary_msg)。
-    """
     def _log(msg: str):
         if log_cb:
             log_cb(msg)
@@ -960,7 +923,6 @@ def build_apk_from_win_game(
     signed = None
     try:
         stored = 0
-        # 收集待写入的资产列表
         asset_files: List[Tuple[str, str]] = []
         case_map: Dict[str, str] = {}
         for cur_dir, dir_names, file_names in os.walk(info.web_root):
@@ -998,7 +960,6 @@ def build_apk_from_win_game(
             entry_digests.append((name, base64.b64encode(hashlib.sha256(data).digest()).decode("ascii")))
 
         with zipfile.ZipFile(shell_apk, "r") as src_shell, _AlignedApkZipWriter(tmp_unsigned) as dst_zf:
-            # 1) 写入壳模板（改写 AXML 包名与桌面应用名 + 可选替换图标）
             for zi in src_shell.infolist():
                 nm = zi.filename
                 if nm.endswith("/") or nm.startswith("META-INF/"):
@@ -1020,7 +981,6 @@ def build_apk_from_win_game(
                 else:
                     _put_entry(dst_zf, nm, raw, zi.compress_type)
 
-            # 2) 写入游戏前端资源（媒体文件 ZIP_STORED 以支持 Range 流式拖动）
             total_assets = max(1, len(asset_files))
             entry_low = info.html_entry_rel.lower()
             for idx, (full, rel_posix) in enumerate(asset_files):
@@ -1047,7 +1007,6 @@ def build_apk_from_win_game(
                 if idx % 100 == 0 or idx == total_assets - 1:
                     _prog(0.18 + 0.56 * ((idx + 1) / total_assets), f"正在封装游戏资源 ({idx + 1}/{total_assets})...")
 
-            # 3) 写入大小写索引清单与可选中文补丁（安卓系统默认字体）
             entry_dir = info.html_entry_rel.rsplit("/", 1)[0] + "/" if "/" in info.html_entry_rel else ""
             if changed_dict:
                 dumped = (
@@ -1081,14 +1040,12 @@ def build_apk_from_win_game(
             ).encode("utf-8")
             _put_entry(dst_zf, "assets/www/_lgt_case_map.json", case_map_bytes, zipfile.ZIP_DEFLATED)
 
-            # 4) 写入 v1 JAR PKCS#7 签名
             _prog(0.78, "正在写入 v1 JAR 签名...")
             mf_bytes, sf_bytes, rsa_bytes = _build_v1_signatures(entry_digests, signer)
             _write_aligned_zip_entry(dst_zf, "META-INF/MANIFEST.MF", mf_bytes, zipfile.ZIP_DEFLATED)
             _write_aligned_zip_entry(dst_zf, "META-INF/CERT.SF", sf_bytes, zipfile.ZIP_DEFLATED)
             _write_aligned_zip_entry(dst_zf, "META-INF/CERT.RSA", rsa_bytes, zipfile.ZIP_DEFLATED)
 
-        # 5) 写入 APK Signature Scheme v2 并验签
         _prog(0.88, "正在写入 APK Signature Scheme v2 签名...")
         if cancel_event and cancel_event.is_set():
             raise RuntimeError("用户已取消转换")

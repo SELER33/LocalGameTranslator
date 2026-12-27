@@ -1,14 +1,5 @@
 # -*- coding: utf-8 -*-
-"""33Turbo v1.6.1 静默多连接下载调度模块（无黑窗 / 不写注册表 / 不驻留后台 / SHA-256 双重校验 / 无感回退）。
-
-安全与绿色约束：
-1. 仅允许调用 `33Turbo.exe get <url> [--mirror ...] [--sha256 ...] -o <dest> -t <N>` 纯下载子命令；
-   绝不执行无参启动、install、setup-ai 或 register-host，确保 0 注册表写入、0 浏览器扩展释放、0 后台常驻服务；
-2. 强制使用 Windows `CREATE_NO_WINDOW` + `SW_HIDE` 静默执行，彻底杜绝黑窗闪烁；
-3. 按需首次下载至 `20_env/tools/33Turbo.exe` 并严格校验官方 v1.6.1 SHA-256（绝不打包进主 EXE 避免套娃误报）；
-4. 实时解析 `\\r` 分隔的百分比、已下体积、实时速率与线程数，平滑驱动 GUI 进度条，并支持取消信号秒级终止；
-5. 下载完成后 Python 端再次独立校验 SHA-256；若任何环节不可用或失败，自动无缝回退至内置 Python 多线程下载器。
-"""
+"""33Turbo v1.6.1 静默多连接下载调度模块（无黑窗 / 不写注册表 / 不驻留后台 / SHA-256 双重校验 / 无感回退）。"""
 from __future__ import annotations
 
 import hashlib
@@ -36,8 +27,6 @@ TURBO_DOWNLOAD_URLS: Tuple[str, ...] = (
     "https://gh-proxy.com/https://github.com/SELER33/33Turbo/releases/download/v1.6.1/33Turbo.exe",
 )
 
-# 解析 33Turbo `get` 的实时 \r 输出：
-# 例如: [ 40.3%] 18.84 KB / 46.80 KB | 12.50 MB/s | 线程 16/32 | 分片 4
 _PROGRESS_RE = re.compile(
     r"\[\s*(\d+(?:\.\d+)?)%\s*\]\s*([^|\r\n]+)\|\s*([^|\r\n]+)(?:\|\s*(线程\s*\d+/\d+))?"
 )
@@ -56,19 +45,17 @@ def _sha256_file(path: str) -> str:
 
 
 def _hidden_subprocess_kwargs() -> dict:
-    """构造 Windows 绝对无黑窗的子进程参数。"""
     kwargs: dict = {}
     if sys.platform == "win32":
         kwargs["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)
         si = subprocess.STARTUPINFO()
         si.dwFlags |= subprocess.STARTF_USESHOWWINDOW
-        si.wShowWindow = 0  # SW_HIDE
+        si.wShowWindow = 0
         kwargs["startupinfo"] = si
     return kwargs
 
 
 def parse_33turbo_progress(segment: str, display_name: str) -> Optional[Tuple[float, str]]:
-    """解析 33Turbo CLI 的单条进度文本，返回 (0.0~1.0, 展示文案)。"""
     s = segment.strip()
     if not s:
         return None
@@ -90,19 +77,16 @@ def parse_33turbo_progress(segment: str, display_name: str) -> Optional[Tuple[fl
 
 
 def find_existing_33turbo(tools_dir: Optional[str] = None) -> Optional[str]:
-    """优先查找本地缓存（经 SHA-256 校验）或系统 PATH 中已有的 33Turbo.exe。"""
     tdir = os.path.abspath(tools_dir or TURBO_TOOLS_DIR)
     local_exe = os.path.join(tdir, TURBO_EXE_NAME)
     if os.path.isfile(local_exe):
         if _sha256_file(local_exe) == TURBO_EXPECTED_SHA256:
             return local_exe
-        # 本地缓存损坏或过期版本，移除后走按需刷新
         try:
             os.remove(local_exe)
         except OSError:
             pass
 
-    # 若用户环境 PATH 已装有 33Turbo.exe，也直接零下载复用
     for name in ("33Turbo.exe", "33Turbo"):
         hit = shutil.which(name)
         if hit and os.path.isfile(hit):
@@ -116,7 +100,6 @@ def ensure_33turbo_exe(
     progress_cb: Optional[Callable[[float, str], None]] = None,
     cancel_event: Optional[threading.Event] = None,
 ) -> Optional[str]:
-    """查找或按需静默拉取官方 33Turbo v1.6.1（4.38 MB，强制 SHA-256 校验）；不可用时返回 None 交由内置下载器兜底。"""
     if sys.platform != "win32":
         return None
     existing = find_existing_33turbo(tools_dir=tools_dir)
@@ -192,12 +175,6 @@ def download_with_33turbo(
     progress_cb: Optional[Callable[[float, str], None]] = None,
     cancel_event: Optional[threading.Event] = None,
 ) -> bool:
-    """使用 33Turbo v1.6.1 纯 CLI `get` 子命令静默高速下载（支持多镜像与进度条联动）。
-
-    返回 True 表示 33Turbo 下载并经双重 SHA-256 校验成功；
-    返回 False 表示 33Turbo 不可用或执行失败，调用方应无感回退到内置下载器。
-    若用户主动触发 cancel_event，则直接抛出 RuntimeError("用户取消下载")。
-    """
     clean_urls = [u.strip() for u in urls if isinstance(u, str) and u.strip()]
     if not clean_urls:
         return False
@@ -215,9 +192,8 @@ def download_with_33turbo(
     os.makedirs(os.path.dirname(dest_abs), exist_ok=True)
     fname = os.path.basename(dest_abs)
 
-    # 严格仅调用 `get` 子命令：绝不触碰注册表、不释放扩展、不拉起后台常驻服务
     cmd: List[str] = [turbo_exe, "get", clean_urls[0]]
-    for mirror_url in clean_urls[1:9]:  # 33Turbo 支持最多 8 个 --mirror
+    for mirror_url in clean_urls[1:9]:
         cmd.extend(["--mirror", mirror_url])
     if expected_sha256:
         cmd.extend(["--sha256", expected_sha256.lower()])
@@ -303,7 +279,6 @@ def download_with_33turbo(
         th.join(timeout=2.0)
 
     rc = proc.returncode
-    # 清理 33Turbo 校验不通过可能生成的 .invalid 隔离文件
     invalid_file = dest_abs + ".invalid"
     if os.path.isfile(invalid_file):
         try:
@@ -317,7 +292,6 @@ def download_with_33turbo(
             log_cb(f"[33Turbo] 下载未完成 ({err_hint})，自动回退至内置多线程下载器...")
         return False
 
-    # 纵深防御：Python 端再次独立复核 SHA-256，绝不盲信外部进程返回值
     if expected_sha256:
         actual = _sha256_file(dest_abs)
         if actual != expected_sha256.lower():

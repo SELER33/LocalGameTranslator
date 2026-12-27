@@ -1,4 +1,14 @@
-# LocalGameTranslator `v2.1.2` 发布说明 — APK 注入译文防呆与脚本加载顺序修复
+# LocalGameTranslator `v2.1.3` 发布说明 — 安全边界加固与源码精简
+
+## 本次 `v2.1.3` 加固与优化
+1. **修复指数级 ReDoS 正则回溯**：重构 `30_src/detector.py` 与 `30_src/unity_extractor.py` 中高危嵌套量词正则为等价线性时间 $O(n)$ 形式，消除畸形输入导致的 CPU 卡死风险。
+2. **补齐有界解压防内存炸弹**：在 `30_src/extractor.py`（`.rpa`/`.rpyc`）与 `30_src/rpgm_save_editor.py`（`.rmmzsave`/deflate）统一接入 `_safe_zlib_decompress()` 分块限额解压，并对存档文件读取施加 64 MiB 上限。
+3. **统一收紧 ZIP 解压与路径校验（Fail-Closed）**：在 `30_src/deployer.py` 与 `30_src/unity_runtime.py` 中补齐条目数上限、真实流式解压字节上限、符号链接拒绝及 `os.path.realpath` + `os.path.commonpath` 校验；`check_deploy_location_safety()` 升级为规范化路径比对；检查器 ZIP 遇到 `..`/路径穿越改为直接抛错阻断。
+4. **源码精简去噪与对抗测试**：清理各模块函数内冗长解说注释与装饰性横幅（仅保留模块说明与代码块头注释），并在 `tests/test_safeguards.py` 新增 ReDoS、zlib 炸弹与 ZIP 符号链接/路径穿越/超限解压对抗测试。
+
+---
+
+## `v2.1.2` 历史发布说明 — APK 注入译文防呆与脚本加载顺序修复
 
 ## 本次 `v2.1.2` 问题修复
 1. **APK 注入按游戏名精准匹配译文，彻底杜绝自动填错其他游戏词典**：移除「注入到 APK」打开时盲目自动填入 `50_output` 中最新 `.json` 的行为；改为在选中 APK 后结合文件名与内部标题（`System.json` `gameTitle` / `<title>`）按核心词元精准匹配对应译文，未匹配到时保持留空并明确提示。

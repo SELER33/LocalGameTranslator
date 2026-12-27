@@ -712,7 +712,7 @@ def ensure_webview_shell_apk(
             return True
         return False
 
-    # 优先走 33Turbo v1.5.2 静默多连接多镜像加速（零黑窗/零注册表/零驻留）
+    # 优先走 33Turbo v1.6.1 静默多连接多镜像加速（零黑窗/零注册表/零驻留）
     try:
         from .turbo_dl import download_with_33turbo
 

@@ -1,11 +1,11 @@
 # -*- coding: utf-8 -*-
-"""33Turbo v1.5.2 静默多连接下载调度模块（无黑窗 / 不写注册表 / 不驻留后台 / SHA-256 双重校验 / 无感回退）。
+"""33Turbo v1.6.1 静默多连接下载调度模块（无黑窗 / 不写注册表 / 不驻留后台 / SHA-256 双重校验 / 无感回退）。
 
 安全与绿色约束：
 1. 仅允许调用 `33Turbo.exe get <url> [--mirror ...] [--sha256 ...] -o <dest> -t <N>` 纯下载子命令；
    绝不执行无参启动、install、setup-ai 或 register-host，确保 0 注册表写入、0 浏览器扩展释放、0 后台常驻服务；
 2. 强制使用 Windows `CREATE_NO_WINDOW` + `SW_HIDE` 静默执行，彻底杜绝黑窗闪烁；
-3. 按需首次下载至 `20_env/tools/33Turbo.exe` 并严格校验官方 v1.5.2 SHA-256（绝不打包进主 EXE 避免套娃误报）；
+3. 按需首次下载至 `20_env/tools/33Turbo.exe` 并严格校验官方 v1.6.1 SHA-256（绝不打包进主 EXE 避免套娃误报）；
 4. 实时解析 `\\r` 分隔的百分比、已下体积、实时速率与线程数，平滑驱动 GUI 进度条，并支持取消信号秒级终止；
 5. 下载完成后 Python 端再次独立校验 SHA-256；若任何环节不可用或失败，自动无缝回退至内置 Python 多线程下载器。
 """
@@ -25,15 +25,15 @@ import httpx
 
 from .config import ROOT
 
-TURBO_VERSION = "v1.5.2"
+TURBO_VERSION = "v1.6.1"
 TURBO_EXE_NAME = "33Turbo.exe"
-TURBO_EXPECTED_SHA256 = "986c4f6c4a071feb5dbf134537aa10617cbde51897aa36ecc9a102cab96512db"
+TURBO_EXPECTED_SHA256 = "8ac376843e25be2313c67e96e71aac89cc84793e13c72cdbf3cdd310d746267c"
 TURBO_TOOLS_DIR = os.path.join(ROOT, "20_env", "tools")
 
 TURBO_DOWNLOAD_URLS: Tuple[str, ...] = (
-    "https://github.com/SELER33/33Turbo/releases/download/v1.5.2/33Turbo.exe",
-    "https://ghfast.top/https://github.com/SELER33/33Turbo/releases/download/v1.5.2/33Turbo.exe",
-    "https://gh-proxy.com/https://github.com/SELER33/33Turbo/releases/download/v1.5.2/33Turbo.exe",
+    "https://github.com/SELER33/33Turbo/releases/download/v1.6.1/33Turbo.exe",
+    "https://ghfast.top/https://github.com/SELER33/33Turbo/releases/download/v1.6.1/33Turbo.exe",
+    "https://gh-proxy.com/https://github.com/SELER33/33Turbo/releases/download/v1.6.1/33Turbo.exe",
 )
 
 # 解析 33Turbo `get` 的实时 \r 输出：
@@ -116,7 +116,7 @@ def ensure_33turbo_exe(
     progress_cb: Optional[Callable[[float, str], None]] = None,
     cancel_event: Optional[threading.Event] = None,
 ) -> Optional[str]:
-    """查找或按需静默拉取官方 33Turbo v1.5.2（4.24 MB，强制 SHA-256 校验）；不可用时返回 None 交由内置下载器兜底。"""
+    """查找或按需静默拉取官方 33Turbo v1.6.1（4.38 MB，强制 SHA-256 校验）；不可用时返回 None 交由内置下载器兜底。"""
     if sys.platform != "win32":
         return None
     existing = find_existing_33turbo(tools_dir=tools_dir)
@@ -128,12 +128,12 @@ def ensure_33turbo_exe(
     dest = os.path.join(tdir, TURBO_EXE_NAME)
     part = dest + ".part"
 
-    headers = {"User-Agent": "LocalGameTranslator/1.7"}
+    headers = {"User-Agent": "LocalGameTranslator/2.1"}
     for url in TURBO_DOWNLOAD_URLS:
         if cancel_event and cancel_event.is_set():
             raise RuntimeError("用户取消下载")
         if log_cb:
-            log_cb(f"[33Turbo] 首次引导高速下载引擎 ({TURBO_VERSION}，4.24 MB): {url}")
+            log_cb(f"[33Turbo] 首次引导高速下载引擎 ({TURBO_VERSION}，4.38 MB): {url}")
         try:
             with httpx.Client(follow_redirects=True, timeout=httpx.Timeout(15.0, read=45.0)) as client:
                 with client.stream("GET", url, headers=headers) as resp:
@@ -192,7 +192,7 @@ def download_with_33turbo(
     progress_cb: Optional[Callable[[float, str], None]] = None,
     cancel_event: Optional[threading.Event] = None,
 ) -> bool:
-    """使用 33Turbo v1.5.2 纯 CLI `get` 子命令静默高速下载（支持多镜像与进度条联动）。
+    """使用 33Turbo v1.6.1 纯 CLI `get` 子命令静默高速下载（支持多镜像与进度条联动）。
 
     返回 True 表示 33Turbo 下载并经双重 SHA-256 校验成功；
     返回 False 表示 33Turbo 不可用或执行失败，调用方应无感回退到内置下载器。

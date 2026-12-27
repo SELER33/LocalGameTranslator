@@ -2680,7 +2680,17 @@ def apply_unity_inspector_to_game(
 
 def uninstall_patch_from_game(game_dir: str) -> Tuple[str, str]:
     """纯 Python 安全卸载游戏目录中的中文补丁（绝不执行外部 .bat，完整支持非 ASCII 路径与上下层自动寻根）。"""
-    engine, target, resolved_root = resolve_game_engine(game_dir)
+    try:
+        engine, target, resolved_root = resolve_game_engine(game_dir)
+    except Exception:
+        from .generic_loc import restore_generic_loc_inplace
+
+        try:
+            msg = restore_generic_loc_inplace(game_dir)
+            return ("generic_loc", msg)
+        except FileNotFoundError:
+            pass
+        raise
     game_root = (
         os.path.dirname(target)
         if engine == "renpy" and os.path.basename(target).lower() == "game"

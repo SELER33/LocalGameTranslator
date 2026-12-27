@@ -47,6 +47,13 @@ from .deployer import (
 )
 from .detector import scan_entries
 from .extractor import detect_extractable_engine, extract_from_game_dir, resolve_extractable_game_dir
+from .generic_loc import (
+    DEFAULT_EXCLUDE_NAMES,
+    extract_generic_loc,
+    inspect_generic_loc_dir,
+    rebuild_generic_loc,
+    restore_generic_loc_inplace,
+)
 from .glossary import Glossary, LANG_DISPLAY_ZH
 from .memory import load_translation_memory, parse_memory_paths
 from .patcher import (
@@ -266,7 +273,7 @@ def _apply_app_icon(root: tk.Tk) -> bool:
 class TranslatorApp:
     def __init__(self, root: tk.Tk):
         self.root = root
-        self.root.title("LocalGameTranslator  2.0.0    |    本地游戏翻译")
+        self.root.title("LocalGameTranslator  2.1.0    |    本地游戏翻译")
         _apply_app_icon(self.root)
         self.root.geometry("1080x760")
         self.root.minsize(820, 650)
@@ -429,7 +436,7 @@ class TranslatorApp:
         sidebar.pack(side="left", fill="y")
         ttk.Label(sidebar, text="游戏翻译", style="Brand.TLabel", font=(face, 14, "bold")).pack(anchor="w", padx=12)
         ttk.Label(sidebar, text="LocalGameTranslator", style="Rail.TLabel").pack(anchor="w", padx=12)
-        ttk.Label(sidebar, text="v2.0.0", style="Rail.TLabel").pack(anchor="w", padx=12, pady=(2, 20))
+        ttk.Label(sidebar, text="v2.1.0", style="Rail.TLabel").pack(anchor="w", padx=12, pady=(2, 20))
         main = ttk.Frame(self.root, padding=(22, 14, 22, 12))
         main.pack(side="left", fill="both", expand=True)
         header = row(main)
@@ -578,6 +585,10 @@ class TranslatorApp:
         check(row(apk), "附带 RPG 数据修改箱（与游戏汉化页同步）", self.include_cheat_box_var)
         self.btn_save_editor = action(row(tools), "RPG 存档修改箱...", self._open_rpgm_save_editor_dialog, "Primary")
         hint(tools, "离线编辑 MV / MZ 存档，保存前自动备份 .orig.bak。")
+        rule(tools)
+        caption(tools, "小众 / 自研引擎（通用明文 / 语言包）")
+        self.btn_generic_loc = action(row(tools), "通用明文 / 语言包工具...", self._open_generic_loc_dialog, "Primary")
+        hint(tools, "支持 .json / .csv / .po / .ini / .xml / .yaml 与 .scene / .yarn 剧本；可导出独立中文 .zip 语言包或原地无损回写。")
         rule(tools)
         caption(tools, "Unity 插件")
         for title, values, cb, btn, callback in (
@@ -1230,7 +1241,11 @@ class TranslatorApp:
             if "未解压的压缩包" in (ext_err + patch_err):
                 self.engine_hint_var.set("提示：检测到目录内含未解压的压缩包（.zip/.rar/.7z），请先解压后再选择游戏根目录")
             else:
-                self.engine_hint_var.set("未识别为已知引擎目录，请确认选择了游戏根目录")
+                gl = inspect_generic_loc_dir(d)
+                if gl.supported:
+                    self.engine_hint_var.set(f"{gl.summary} — 可前往「04 游戏工具 → 通用明文 / 语言包工具...」提取与回填")
+                else:
+                    self.engine_hint_var.set("未识别为已知引擎目录，请确认选择了游戏根目录")
 
     # -------------------- 动作 1：基地车展开部署 --------------------
     def _start_deploy(self):
@@ -2806,6 +2821,218 @@ class TranslatorApp:
         if save_var.get().strip():
             _load_selected()
         self._fit_dialog_window(win, min_w=700, min_h=520)
+
+    def _open_generic_loc_dialog(self):
+        """通用明文 / 语言包翻译工具（小众与自研游戏引擎 Phase 1）。"""
+        win = tk.Toplevel(self.root)
+        win.title("通用明文 / 语言包工具（Phase 1 · 小众 / 自研引擎）")
+        win.transient(self.root)
+        win.grab_set()
+        style_dark_toplevel(win)
+
+        wrap_w = min(680, max(520, win.winfo_screenwidth() - 180))
+        frm = ttk.Frame(win, padding=14)
+        frm.pack(fill=tk.BOTH, expand=True)
+
+        btns = ttk.Frame(frm)
+        btns.pack(side=tk.BOTTOM, fill=tk.X, pady=(10, 0))
+
+        dir_var = tk.StringVar(value=self.game_dir_var.get().strip())
+        info_var = tk.StringVar(value="请选择游戏根目录或明文语言包目录")
+        excl_var = tk.StringVar(value=", ".join(DEFAULT_EXCLUDE_NAMES))
+        zh_var = tk.StringVar(value="")
+        map_var = tk.StringVar(value="")
+        mode_var = tk.StringVar(value="zip")
+        update_mf_var = tk.BooleanVar(value=True)
+        st_var = tk.StringVar(value="就绪")
+
+        def _refresh_info(*_args):
+            d = dir_var.get().strip()
+            if not d or not os.path.isdir(d):
+                info_var.set("请选择有效的游戏根目录或明文语言包目录")
+                return
+            ex = [x.strip() for x in excl_var.get().split(",") if x.strip()]
+            res = inspect_generic_loc_dir(d, exclude_names=ex)
+            msg = res.summary
+            if res.warnings:
+                msg += "\n" + "；".join(res.warnings)
+            info_var.set(msg)
+
+        r1 = ttk.Frame(frm)
+        r1.pack(fill=tk.X, pady=(0, 4))
+        ttk.Label(r1, text="游戏/语言包目录:", width=15).pack(side=tk.LEFT)
+        ttk.Entry(r1, textvariable=dir_var).pack(side=tk.LEFT, fill=tk.X, expand=True, padx=6)
+
+        def _browse_dir():
+            d = filedialog.askdirectory(parent=win, title="选择游戏根目录或明文语言包目录")
+            if d:
+                dir_var.set(d)
+                _refresh_info()
+
+        ttk.Button(r1, text="浏览...", command=_browse_dir).pack(side=tk.LEFT)
+        ttk.Label(frm, textvariable=info_var, style="Sub.TLabel", wraplength=wrap_w, justify=tk.LEFT).pack(
+            anchor=tk.W, pady=(0, 8)
+        )
+
+        r2 = ttk.Frame(frm)
+        r2.pack(fill=tk.X, pady=(0, 8))
+        ttk.Label(r2, text="排除文件名:", width=15).pack(side=tk.LEFT)
+        ttk.Entry(r2, textvariable=excl_var).pack(side=tk.LEFT, fill=tk.X, expand=True, padx=6)
+        ttk.Button(r2, text="重扫", command=_refresh_info).pack(side=tk.LEFT)
+
+        r3 = ttk.Frame(frm)
+        r3.pack(fill=tk.X, pady=(0, 6))
+        ttk.Label(r3, text="已翻 .zh.json:", width=15).pack(side=tk.LEFT)
+        ttk.Entry(r3, textvariable=zh_var).pack(side=tk.LEFT, fill=tk.X, expand=True, padx=6)
+
+        def _browse_zh():
+            p = filedialog.askopenfilename(
+                parent=win,
+                title="选择已翻译的 .zh.json",
+                initialdir=OUTPUT_DIR if os.path.isdir(OUTPUT_DIR) else ROOT,
+                filetypes=[("JSON 译文", "*.json"), ("所有文件", "*.*")],
+            )
+            if p:
+                zh_var.set(p)
+                if not map_var.get().strip():
+                    stem = os.path.basename(p).replace(".zh.json", ".json")
+                    guess = os.path.join(INPUT_DIR, stem + ".loc_map.json")
+                    if os.path.isfile(guess):
+                        map_var.set(guess)
+
+        ttk.Button(r3, text="浏览...", command=_browse_zh).pack(side=tk.LEFT)
+
+        r4 = ttk.Frame(frm)
+        r4.pack(fill=tk.X, pady=(0, 8))
+        ttk.Label(r4, text="位置映射表:", width=15).pack(side=tk.LEFT)
+        ttk.Entry(r4, textvariable=map_var).pack(side=tk.LEFT, fill=tk.X, expand=True, padx=6)
+
+        def _browse_map():
+            p = filedialog.askopenfilename(
+                parent=win,
+                title="选择提取时生成的 .loc_map.json",
+                initialdir=INPUT_DIR if os.path.isdir(INPUT_DIR) else ROOT,
+                filetypes=[("映射表 JSON", "*.loc_map.json;*.json")],
+            )
+            if p:
+                map_var.set(p)
+
+        ttk.Button(r4, text="浏览...", command=_browse_map).pack(side=tk.LEFT)
+
+        r5 = ttk.Frame(frm)
+        r5.pack(fill=tk.X, pady=(0, 6))
+        ttk.Label(r5, text="回填输出模式:", width=15).pack(side=tk.LEFT)
+        ttk.Radiobutton(r5, text="独立中文 .zip（推荐）", variable=mode_var, value="zip").pack(side=tk.LEFT, padx=(4, 10))
+        ttk.Radiobutton(r5, text="独立中文目录", variable=mode_var, value="dir").pack(side=tk.LEFT, padx=(0, 10))
+        ttk.Radiobutton(r5, text="原地覆写（备份 .zh_bak）", variable=mode_var, value="inplace").pack(side=tk.LEFT)
+
+        ttk.Checkbutton(
+            frm,
+            text="自动将 manifest.json 中的语言标记更新为 zh-Hans（简体中文）",
+            variable=update_mf_var,
+        ).pack(anchor=tk.W, pady=(0, 8))
+
+        ttk.Label(frm, textvariable=st_var, style="Sub.TLabel", wraplength=wrap_w, justify=tk.LEFT).pack(
+            anchor=tk.W, pady=(0, 6)
+        )
+
+        def _do_extract():
+            d = dir_var.get().strip()
+            if not d or not os.path.isdir(d):
+                messagebox.showwarning("提示", "请先选择有效的游戏目录或语言包目录。", parent=win)
+                return
+            ex = [x.strip() for x in excl_var.get().split(",") if x.strip()]
+            try:
+                res = extract_generic_loc(d, exclude_names=ex, log_cb=self._log)
+                map_var.set(res.loc_map_path)
+                self.input_var.set(res.out_json_path)
+                st_var.set(f"已提取 {res.extracted_count:,} 条去重文本（{res.record_count:,} 处位置），已自动填入「02 文件翻译」")
+                if messagebox.askyesno(
+                    "提取完成",
+                    f"已从 {res.files_scanned} 个文件提取 {res.extracted_count:,} 条原文。\n"
+                    f"输出：{res.out_json_path}\n映射表：{res.loc_map_path}\n\n是否立即前往「02 文件翻译」开始翻译？",
+                    parent=win,
+                ):
+                    win.destroy()
+                    self._show_page(1)
+            except Exception as exc:
+                messagebox.showerror("提取失败", str(exc), parent=win)
+
+        def _do_rebuild():
+            zp = zh_var.get().strip()
+            mp = map_var.get().strip()
+            if not zp or not os.path.isfile(zp):
+                messagebox.showwarning("提示", "请先选择已翻译的 .zh.json 文件。", parent=win)
+                return
+            if not mp or not os.path.isfile(mp):
+                messagebox.showwarning("提示", "请先选择对应的 .loc_map.json 位置映射表。", parent=win)
+                return
+            mode = mode_var.get()
+            out_p = None
+            if mode == "zip":
+                out_p = filedialog.asksaveasfilename(
+                    parent=win,
+                    title="保存中文语言包 .zip",
+                    initialdir=OUTPUT_DIR if os.path.isdir(OUTPUT_DIR) else ROOT,
+                    initialfile="zh-Hans_pack.zip",
+                    defaultextension=".zip",
+                    filetypes=[("ZIP 语言包", "*.zip")],
+                )
+                if not out_p:
+                    return
+            elif mode == "dir":
+                out_p = filedialog.askdirectory(parent=win, title="选择中文语言包输出目录")
+                if not out_p:
+                    return
+            try:
+                res = rebuild_generic_loc(
+                    zp,
+                    mp,
+                    mode=mode,
+                    out_path=out_p,
+                    update_manifest_zh=update_mf_var.get(),
+                    log_cb=self._log,
+                )
+                st_var.set(f"完成：{res.output_path}（修改 {res.files_modified} 个文件 / {res.strings_applied:,} 处）")
+                messagebox.showinfo(
+                    "回填完成",
+                    f"模式：{res.mode}\n输出：{res.output_path}\n"
+                    f"共处理 {res.files_copied or res.files_modified} 个文件，汉化写入 {res.files_modified} 个（{res.strings_applied:,} 处）。",
+                    parent=win,
+                )
+            except Exception as exc:
+                messagebox.showerror("回填失败", str(exc), parent=win)
+
+        def _do_restore():
+            d = dir_var.get().strip()
+            if not d or not os.path.isdir(d):
+                messagebox.showwarning("提示", "请先选择原游戏或语言包目录。", parent=win)
+                return
+            try:
+                msg = restore_generic_loc_inplace(d)
+                st_var.set(msg)
+                messagebox.showinfo("还原完成", msg, parent=win)
+            except Exception as exc:
+                messagebox.showwarning("还原失败", str(exc), parent=win)
+
+        def _refit(*_args):
+            try:
+                if win.winfo_exists():
+                    self._fit_dialog_window(win, min_w=720, min_h=440, grow_only=True)
+            except Exception:
+                pass
+
+        info_var.trace_add("write", _refit)
+        st_var.trace_add("write", _refit)
+
+        ttk.Button(btns, text="1. 提取原文 JSON", style="Secondary.TButton", command=_do_extract).pack(side=tk.LEFT, padx=(0, 6))
+        ttk.Button(btns, text="2. 生成语言包 / 回填", style="Primary.TButton", command=_do_rebuild).pack(side=tk.LEFT, padx=(0, 6))
+        ttk.Button(btns, text="还原原地备份", style="Danger.TButton", command=_do_restore).pack(side=tk.LEFT)
+        ttk.Button(btns, text="关闭", command=win.destroy).pack(side=tk.RIGHT)
+
+        if dir_var.get().strip():
+            _refresh_info()
+        self._fit_dialog_window(win, min_w=720, min_h=440)
 
     def _export_patch_pkg(self):
         try:

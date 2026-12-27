@@ -651,7 +651,7 @@ def _download_verified_from_mirrors(
     if not expected:
         raise RuntimeError(f"拒绝下载未登记官方 SHA-256 哈希的文件: {filename}")
 
-    # 优先通过 33Turbo v1.5.2 静默多连接加速（多镜像测速回退 + 进度条联动 + SHA-256 双重校验）
+    # 优先通过 33Turbo v1.6.1 静默多连接加速（多镜像测速回退 + 进度条联动 + SHA-256 双重校验）
     try:
         from .turbo_dl import download_with_33turbo
 

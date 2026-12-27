@@ -369,7 +369,7 @@ def ensure_runtime_zip(
     progress_cb: Optional[Callable[[float, str], None]] = None,
     cancel_event: Optional[threading.Event] = None,
 ) -> str:
-    """确保指定官方运行包已通过 SHA-256 校验并缓存到本地目录，优先走 33Turbo v1.5.2 静默加速并联动进度条。"""
+    """确保指定官方运行包已通过 SHA-256 校验并缓存到本地目录，优先走 33Turbo v1.6.1 静默加速并联动进度条。"""
     if package_key not in UNITY_RUNTIME_CATALOG:
         raise ValueError(f"未知的 Unity 运行包标识: {package_key}")
 
@@ -395,7 +395,7 @@ def ensure_runtime_zip(
         except OSError:
             pass
 
-    # 优先走 33Turbo v1.5.2 静默多连接加速（多镜像 + 进度条联动 + SHA-256 双重校验）
+    # 优先走 33Turbo v1.6.1 静默多连接加速（多镜像 + 进度条联动 + SHA-256 双重校验）
     try:
         from .turbo_dl import download_with_33turbo
 

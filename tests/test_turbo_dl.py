@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""33Turbo v1.5.2 静默多连接下载调度与安全边界单元测试。"""
+"""33Turbo v1.6.1 静默多连接下载调度与安全边界单元测试。"""
 from __future__ import annotations
 
 import hashlib
@@ -71,6 +71,11 @@ class TestTurboDlIntegration(unittest.TestCase):
 
     def tearDown(self):
         shutil.rmtree(self.tmp, ignore_errors=True)
+
+    def test_turbo_version_and_sha256_pinned(self):
+        self.assertEqual(turbo_dl.TURBO_VERSION, "v1.6.1")
+        self.assertEqual(turbo_dl.TURBO_EXPECTED_SHA256, "8ac376843e25be2313c67e96e71aac89cc84793e13c72cdbf3cdd310d746267c")
+        self.assertTrue(all("/v1.6.1/" in u for u in turbo_dl.TURBO_DOWNLOAD_URLS))
 
     def test_parse_33turbo_progress_formats(self):
         r1 = turbo_dl.parse_33turbo_progress(

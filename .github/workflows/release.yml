@@ -7,9 +7,9 @@ on:
   workflow_dispatch:
     inputs:
       version:
-        description: "Semver version (3-part, e.g. 1.11.3)"
+        description: "Semver version (3-part, e.g. 1.12.0)"
         required: true
-        default: "1.11.3"
+        default: "1.12.0"
 
 permissions:
   contents: write
@@ -65,6 +65,11 @@ jobs:
           '@ | python -
       - name: Run unit tests before build
         run: python -m unittest discover -s tests -v
+      - name: Select Java for the Android shell
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
       - name: Build Android WebView shell template
         shell: pwsh
         run: python android_shell/build_shell.py --out lgt_webview_shell.apk
@@ -74,7 +79,7 @@ jobs:
           $tag = "${{ github.ref_name }}"
           if ($tag -match "^v(\d+\.\d+\.\d+)$") { $ver = "$($Matches[1])" }
           elseif ("${{ inputs.version }}") { $ver = "${{ inputs.version }}" }
-          else { $ver = "1.11.3" }
+          else { $ver = "1.12.0" }
           python build_exe.py --version $ver --compiler mingw64
       - name: Generate SHA256 checksum
         shell: pwsh

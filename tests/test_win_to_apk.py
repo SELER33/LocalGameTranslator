@@ -11,6 +11,8 @@ import struct
 import sys
 import tempfile
 import unittest
+from unittest.mock import patch
+from pathlib import Path
 import xml.etree.ElementTree as ET
 import zipfile
 
@@ -57,7 +59,12 @@ def _build_synthetic_axml(strings: list[str], utf8: bool = True, tail: bytes = b
     return bytes(out)
 
 
-def _make_fake_shell_apk(path: str, utf8: bool = True, version: str = "1.1.0") -> None:
+def _make_fake_shell_apk(path: str, utf8: bool = True, version: str = "1.2.0") -> None:
+    code = {"1.0.0": 1, "1.1.0": 2, "1.2.0": 3}[version]
+    root = struct.pack("<HHIIIIIHHHHHH", 0x102, 16, 96, 1, 0xffffffff, 0xffffffff, 0, 20, 20, 3, 0, 0, 0)
+    root += struct.pack("<IIIHBBI", 0xffffffff, 1, 2, 8, 0, 3, 2)
+    root += struct.pack("<IIIHBBI", 8, 6, 5, 8, 0, 3, 5)
+    root += struct.pack("<IIIHBBI", 8, 7, 0xffffffff, 8, 0, 16, code)
     axml = _build_synthetic_axml(
         [
             "manifest",
@@ -65,9 +72,10 @@ def _make_fake_shell_apk(path: str, utf8: bool = True, version: str = "1.1.0") -
             win_to_apk.TEMPLATE_PACKAGE_NAME,
             win_to_apk.TEMPLATE_APP_LABEL,
             "com.lgt.shell.template.MainActivity",
-            version,
+            version, "versionName", "versionCode", "http://schemas.android.com/apk/res/android",
+            "9.9.9",  # unrelated string must never override the manifest version
         ],
-        utf8=utf8,
+        utf8=utf8, tail=root,
     )
     with zipfile.ZipFile(path, "w") as zf:
         zf.writestr("AndroidManifest.xml", axml)
@@ -82,6 +90,98 @@ class TestWinToApk(unittest.TestCase):
 
     def tearDown(self):
         shutil.rmtree(self.tmp, ignore_errors=True)
+
+    def test_real_attributes_override_decoy(self):
+        for utf8 in (True, False):
+            shell = os.path.join(self.tmp, "legacy.apk")
+            _make_fake_shell_apk(shell, utf8=utf8, version="1.1.0")
+            self.assertTrue(win_to_apk.is_valid_shell_template(shell))
+            self.assertFalse(win_to_apk.is_valid_shell_template(shell, (1, 2, 0)))
+        with self.assertRaises(ValueError):
+            win_to_apk._shell_identity(_build_synthetic_axml(["9.9.9"]))
+
+    def test_candidate_fallback_and_js_suffix(self):
+        base = Path(self.tmp)
+        www = base / "www"
+        www.mkdir()
+        (www / "zh_patch.json").write_text("{bad")
+        (base / "zh_patch.json").write_text('{"same":"same"}')
+        js = base / "zh_patch_data.js"
+        js.write_text('window.__ZH_PATCH_INLINE_DICT__={"A":"中}文","x":{"b":2}}; function f(){return {}}', encoding="utf-8-sig")
+        candidates, errors = win_to_apk._scan_patches(str(base), str(www))
+        self.assertEqual(candidates, [(str(js), 1)])
+        self.assertEqual(len(errors), 2)
+        self.assertEqual(win_to_apk._load_translation_dict_from_file(str(js)), {"A": "中}文"})
+
+    def test_patch_before_engine_entry_and_idempotent(self):
+        html = '<html><head></head><body><script src="js/main.js?v=1"></script></body></html>'
+        for _ in range(2):
+            html = win_to_apk.inject_android_shim_into_html(html, True)
+        self.assertEqual(html.count("zh_patch_data.js"), 1)
+        self.assertLess(html.index("zh_patch_data.js"), html.index("zh_patch_nwjs.js"))
+        self.assertLess(html.index("zh_patch_nwjs.js"), html.index("js/main.js"))
+
+    def test_invalid_auto_patch_does_not_silently_build(self):
+        base = Path(self.tmp)
+        (base / "index.html").write_text("<html></html>")
+        (base / "package.json").write_text('{"main":"index.html"}')
+        (base / "zh_patch.json").write_text("{bad")
+        with patch.object(win_to_apk, "ensure_webview_shell_apk") as download:
+            with self.assertRaisesRegex(ValueError, "不可用"):
+                win_to_apk.build_apk_from_win_game(str(base))
+            download.assert_not_called()
+
+    def test_failure_preserves_output(self):
+        base = Path(self.tmp)
+        game = base / "game"
+        game.mkdir()
+        (game / "index.html").write_text("<html></html>")
+        (game / "package.json").write_text('{"main":"index.html"}')
+        shell, out = str(base / "shell.apk"), game / "old.apk"
+        _make_fake_shell_apk(shell)
+        out.write_bytes(b"keep")
+        with patch.object(win_to_apk, "verify_apk_v2_signature", return_value=(False, "invalid")):
+            with self.assertRaisesRegex(RuntimeError, "验签失败"):
+                win_to_apk.build_apk_from_win_game(str(game), str(out), template_apk_path=shell,
+                                                    keystore_dir=str(base / "keys"))
+        self.assertEqual(out.read_bytes(), b"keep")
+        self.assertEqual(list(game.glob("lgt_*.apk")), [])
+
+    def test_large_media_is_mapped_and_preserved(self):
+        base = Path(self.tmp)
+        game = base / "media"
+        game.mkdir()
+        (game / "index.html").write_text("<html></html>")
+        (game / "package.json").write_text('{"main":"index.html"}')
+        with (game / "clip.mp4").open("wb") as fp:
+            fp.seek(16 * 1024 * 1024)
+            fp.write(b"END")
+        shell, out = str(base / "shell.apk"), game / "output.apk"
+        _make_fake_shell_apk(shell)
+        with patch.object(win_to_apk.mmap, "mmap", wraps=win_to_apk.mmap.mmap) as mapped:
+            win_to_apk.build_apk_from_win_game(str(game), str(out), template_apk_path=shell,
+                                               keystore_dir=str(base / "keys"))
+            self.assertTrue(mapped.called)
+        with zipfile.ZipFile(out) as zf:
+            self.assertIsNone(zf.testzip())
+            self.assertEqual(zf.read("assets/www/clip.mp4")[-3:], b"END")
+            self.assertFalse(any(n.endswith(".apk") for n in zf.namelist()))
+
+    def test_only_metadata_is_not_a_translation(self):
+        path = Path(self.tmp) / "test.json"
+        path.write_text('{"MTool_Meta_DO_NOT_REMOVE":"metadata"," ":"text","X":"X"}')
+        stats = {}
+        self.assertFalse(win_to_apk._load_translation_dict_from_file(path, stats))
+        self.assertEqual(stats, {"total": 3, "skipped": 3})
+
+    def test_shell_version_and_controller_controls(self):
+        java = Path(ROOT, "android_shell/src/com/lgt/shell/template/MainActivity.java").read_text(encoding="utf8")
+        for token in ("ACTION_MOVE", "ACTION_CANCEL", "ACTION_POINTER_UP", "releaseAllKeys()",
+                      "configureKeys()", "getPointerId", "isContentEditable", "pending.clear()"):
+            self.assertIn(token, java)
+        xml = ET.parse(os.path.join(ROOT, "android_shell", "AndroidManifest.xml")).getroot()
+        version = xml.attrib["{http://schemas.android.com/apk/res/android}versionName"]
+        self.assertEqual(tuple(map(int, version.split("."))), win_to_apk.MIN_SHELL_VERSION)
 
     def test_axml_patch_utf8_and_utf16_round_trip(self):
         tail = b"\x02\x01\x10\x00" + b"\xAA\xBB\xCC\xDD" * 5
@@ -289,8 +389,8 @@ class TestWinToApk(unittest.TestCase):
         root = tree.getroot()
         self.assertEqual(root.attrib.get("package"), win_to_apk.TEMPLATE_PACKAGE_NAME)
         ns = "{http://schemas.android.com/apk/res/android}"
-        self.assertEqual(root.attrib.get(f"{ns}versionCode"), "2")
-        self.assertEqual(root.attrib.get(f"{ns}versionName"), "1.1.0")
+        self.assertEqual(root.attrib.get(f"{ns}versionCode"), "3")
+        self.assertEqual(root.attrib.get(f"{ns}versionName"), "1.2.0")
         act = root.find("./application/activity")
         self.assertIsNotNone(act)
         self.assertEqual(act.attrib.get(f"{ns}name"), "com.lgt.shell.template.MainActivity")
@@ -425,7 +525,7 @@ class TestWinToApk(unittest.TestCase):
         self.assertIn("已自动检测到 PC 中文补丁", insp.summary)
 
         shell_apk = os.path.join(self.tmp, "shell_v2.apk")
-        _make_fake_shell_apk(shell_apk, utf8=True, version="1.1.0")
+        _make_fake_shell_apk(shell_apk, utf8=True, version="1.2.0")
         ks_dir = os.path.join(self.tmp, "ks_inherit")
         out_apk = os.path.join(self.tmp, "inherited.apk")
 
@@ -497,7 +597,7 @@ class TestWinToApk(unittest.TestCase):
         turbo_mod = importlib.import_module("30_src.turbo_dl")
 
         def _fake_turbo_upgrade(_urls, dest, **_kwargs):
-            _make_fake_shell_apk(dest, utf8=True, version="1.1.0")
+            _make_fake_shell_apk(dest, utf8=True, version="1.2.0")
             return True
 
         with mock.patch.object(turbo_mod, "download_with_33turbo", side_effect=_fake_turbo_upgrade) as m_turbo:

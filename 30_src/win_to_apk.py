@@ -22,6 +22,9 @@ import json
 import os
 import re
 import struct
+import shutil
+import uuid
+import mmap
 import tempfile
 import zipfile
 from dataclasses import dataclass, field
@@ -30,7 +33,7 @@ from typing import Any, Callable, Dict, List, Optional, Set, Tuple
 import httpx
 
 from .apk_patcher import (
-    ANDROID_APK_MAX_ENTRIES,
+    ANDROID_APK_MAX_ENTRIES, ANDROID_APK_MAX_U32, ANDROID_APK_SIG_RESERVE,
     _AlignedApkZipWriter,
     _build_v1_signatures,
     _write_aligned_zip_entry,
@@ -49,7 +52,7 @@ from .patcher import (
 
 TEMPLATE_PACKAGE_NAME = "com.lgt.shell.template"
 TEMPLATE_APP_LABEL = "LGT WebView Game"
-MIN_SHELL_VERSION = (1, 1, 0)
+MIN_SHELL_VERSION = (1, 2, 0)
 SHELL_APK_FILENAME = "lgt_webview_shell.apk"
 SHELL_CACHE_DIR = os.path.join(ROOT, "20_env", "android_shell")
 
@@ -139,6 +142,7 @@ _SKIP_DIR_NAMES = frozenset({
 })
 
 _SKIP_FILE_EXTS = frozenset({
+    ".apk",
     ".exe",
     ".dll",
     ".so",
@@ -165,6 +169,7 @@ _SKIP_FILE_NAMES = frozenset({
     "zh_patch_data.js",
     "zh_patch_nwjs.js",
     "zh_patch.json",
+    "lgt_cheat_box.js",
     "_lgt_case_map.json",
     "nwjs.json",
     "d3dcompiler_47.dll",
@@ -198,6 +203,8 @@ class WinToApkInspectResult:
     file_count: int = 0
     ogg_count: int = 0
     detected_patch_path: str = ""
+    patch_candidates: List[str] = field(default_factory=list)
+    patch_errors: List[str] = field(default_factory=list)
     summary: str = ""
     warnings: List[str] = field(default_factory=list)
 
@@ -435,38 +442,45 @@ def _make_unique_package_name(app_name: str, game_root: str) -> str:
     return f"com.lgt.g_{digest}"
 
 
-def _detect_existing_pc_patch(game_root: str, web_root: str) -> str:
-    """检测 PC 游戏目录中已安装的中文补丁词典（优先 web_root/zh_patch.json）。"""
-    candidates = (
-        os.path.join(web_root, "zh_patch.json"),
-        os.path.join(game_root, "zh_patch.json"),
-        os.path.join(web_root, "zh_patch_data.js"),
-    )
-    for cand in candidates:
-        if os.path.isfile(cand):
-            try:
-                if os.path.getsize(cand) > 2:
-                    return os.path.abspath(cand)
-            except OSError:
-                continue
-    return ""
+def _scan_patches(game_root, web_root):
+    valid, errors = [], []
+    paths = (os.path.abspath(os.path.join(folder, name))
+             for name in ("zh_patch.json", "zh_patch_data.js")
+             for folder in (web_root, game_root))
+    for path in dict.fromkeys(paths):
+        if not os.path.isfile(path):
+            continue
+        try:
+            data = _load_translation_dict_from_file(path)
+            if not data:
+                raise ValueError("无有效译文")
+            valid.append((path, len(data)))
+        except (OSError, ValueError, RecursionError) as exc:
+            errors.append(f"{path}（{exc}）")
+    return valid, errors
 
 
-def _load_translation_dict_from_file(path: str) -> Dict[str, str]:
+def _load_translation_dict_from_file(path: str, stats=None) -> Dict[str, str]:
     """从 .json 或 zh_patch_data.js 加载并过滤出已翻译的 {原文: 译文} 字典。"""
-    if path.lower().endswith(".js"):
+    if os.fspath(path).lower().endswith(".js"):
         with open(path, "r", encoding="utf-8-sig") as f:
             src = f.read()
-        m = re.search(r"window\.__ZH_PATCH_INLINE_DICT__\s*=\s*(\{.*\})\s*;?", src, re.S)
+        m = re.search(r"window\.__ZH_PATCH_INLINE_DICT__\s*=\s*(?=\{)", src, re.S)
         if not m:
             raise ValueError("所选 JS 文件中未找到 window.__ZH_PATCH_INLINE_DICT__ 字典对象。")
-        raw_dict = json.loads(m.group(1))
+        raw_dict, end = json.JSONDecoder().raw_decode(src, m.end())
+        if not re.match(r"[ \t]*(?:;|\r|\n|//|/\*|$)", src[end:]):
+            raise ValueError("JS 译文必须是独立的 JSON 对象赋值。")
     else:
         with open(path, "r", encoding="utf-8-sig") as f:
             raw_dict = json.load(f)
     if not isinstance(raw_dict, dict):
         raise ValueError("所选 JSON 文件顶层必须是 {原文: 译文} 字典对象。")
-    return filter_changed_translations(raw_dict)
+    changed = {k: v for k, v in filter_changed_translations(raw_dict).items()
+               if k.strip() and not k.startswith("MTool_Meta_DO_NOT_REMOVE")}
+    if stats is not None:
+        stats.update(total=len(raw_dict), skipped=len(raw_dict) - len(changed))
+    return changed
 
 
 def inspect_win_game_for_apk(game_dir: str) -> WinToApkInspectResult:
@@ -541,7 +555,7 @@ def inspect_win_game_for_apk(game_dir: str) -> WinToApkInspectResult:
 
     warnings: List[str] = []
     size_mb = total_bytes / (1024 * 1024)
-    if file_count > 65500:
+    if file_count + 4 > ANDROID_APK_MAX_ENTRIES:
         return WinToApkInspectResult(
             supported=False,
             engine=engine,
@@ -561,7 +575,12 @@ def inspect_win_game_for_apk(game_dir: str) -> WinToApkInspectResult:
 
     app_name = _guess_default_app_name(resolved_root, web_root)
     icon_path = _find_default_icon(resolved_root, web_root)
-    detected_patch = _detect_existing_pc_patch(resolved_root, web_root)
+    candidates, errors = _scan_patches(resolved_root, web_root)
+    detected_patch = candidates[0][0] if candidates else ""
+    if len(candidates) > 1:
+        warnings.append(f"共 {len(candidates)} 份有效补丁，可在指定文件中切换。")
+    if errors:
+        warnings.append("无效补丁：" + "；".join(errors))
     label_map = {
         "twine": "独立 Twine HTML",
         "rpgm_mv": "RPG Maker MV (NW.js)",
@@ -570,9 +589,9 @@ def inspect_win_game_for_apk(game_dir: str) -> WinToApkInspectResult:
         "html5": "通用 HTML5 (NW.js)",
     }
     patch_note = (
-        f" | 已自动检测到 PC 中文补丁（{os.path.basename(detected_patch)}）"
+        f" | 已自动检测到 PC 中文补丁（{os.path.basename(detected_patch)}，{candidates[0][1]:,} 条）"
         if detected_patch
-        else " | 未检测到内置译文（如需汉化请在下方选入 .zh.json）"
+        else (" | 已发现补丁但没有有效译文" if errors else " | 未发现补丁，自动模式将输出原文 APK")
     )
     summary = (
         f"[实验性] 识别为第一梯队：{label_map.get(sub_engine, sub_engine)} | "
@@ -591,6 +610,7 @@ def inspect_win_game_for_apk(game_dir: str) -> WinToApkInspectResult:
         file_count=file_count,
         ogg_count=ogg_count,
         detected_patch_path=detected_patch,
+        patch_candidates=[p for p, _ in candidates], patch_errors=errors,
         summary=summary,
         warnings=warnings,
     )
@@ -599,16 +619,39 @@ def inspect_win_game_for_apk(game_dir: str) -> WinToApkInspectResult:
 # ============================================================================
 # 3. WebView 壳模板校验与按需缓存下载
 # ============================================================================
-def _extract_shell_version(axml_strs: List[str]) -> Tuple[int, int, int]:
-    """从 AXML 字符串池提取最高三段语义化版本号（如 1.1.0 -> (1, 1, 0)）。"""
-    best = (0, 0, 0)
-    for s in axml_strs:
-        m = re.fullmatch(r"(\d+)\.(\d+)\.(\d+)", s.strip())
-        if m:
-            ver = (int(m.group(1)), int(m.group(2)), int(m.group(3)))
-            if ver > best:
-                best = ver
-    return best
+def _shell_identity(axml: bytes):
+    """Read attributes on the AXML manifest root only."""
+    pool = _parse_axml_string_pool(axml)
+    data, strings = pool["tail"], pool["strings"]
+    pos = 0
+    while pos + 8 <= len(data):
+        kind, header, size = struct.unpack_from("<HHI", data, pos)
+        if header < 8 or size < header or pos + size > len(data):
+            break
+        if kind == 0x0102:
+            ext = pos + header
+            _, name, start, step, count = struct.unpack_from("<IIHHH", data, ext)
+            if (strings[name] != "manifest" or start < 20 or step < 20
+                    or header + start + step * count > size):
+                break
+            attrs = {}
+            for i in range(count):
+                ns, idx, _, _, _, typ, val = struct.unpack_from(
+                    "<IIIHBBI", data, ext + start + i * step)
+                key = strings[idx]
+                if ns == 0xffffffff and key == "package" and typ == 3:
+                    attrs[key] = strings[val]
+                elif ns != 0xffffffff and strings[ns] == "http://schemas.android.com/apk/res/android":
+                    if key == "versionName" and typ == 3:
+                        attrs[key] = strings[val]
+                    elif key == "versionCode" and typ in (16, 17):
+                        attrs[key] = val
+            version = attrs.get("versionName", "")
+            if not re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+", version) or not attrs.get("versionCode"):
+                break
+            return attrs.get("package"), tuple(map(int, version.split("."))), attrs["versionCode"]
+        pos += size
+    raise ValueError("壳模板缺少有效的 Manifest 版本或包名")
 
 
 def is_valid_shell_template(
@@ -623,10 +666,13 @@ def is_valid_shell_template(
             names = set(zf.namelist())
             if "AndroidManifest.xml" not in names or "classes.dex" not in names:
                 return False
-            strs = read_axml_strings(zf.read("AndroidManifest.xml"))
-            if TEMPLATE_PACKAGE_NAME not in strs:
+            package, version, code = _shell_identity(zf.read("AndroidManifest.xml"))
+            if (package != TEMPLATE_PACKAGE_NAME or TEMPLATE_APP_LABEL not in read_axml_strings(zf.read("AndroidManifest.xml"))
+                    or not zf.read("classes.dex").startswith(b"dex\n") or zf.testzip() is not None):
                 return False
-            if min_version is not None and _extract_shell_version(strs) < min_version:
+            if version >= MIN_SHELL_VERSION and code < 3:
+                return False
+            if min_version is not None and version < min_version:
                 return False
             return True
     except Exception:
@@ -657,7 +703,7 @@ def ensure_webview_shell_apk(
         log_cb("[Win转APK] 检测到旧版 WebView 壳模板，正在自动拉取新版（增强虚拟手柄）...")
 
     os.makedirs(cdir, exist_ok=True)
-    tmp_part = cached + ".part"
+    tmp_part = cached + "." + uuid.uuid4().hex + ".part"
 
     def _accept_downloaded(path: str) -> bool:
         if is_valid_shell_template(path, min_version=MIN_SHELL_VERSION):
@@ -683,6 +729,8 @@ def ensure_webview_shell_apk(
             progress_cb=_turbo_prog if progress_cb else None,
             cancel_event=cancel_event,
         ):
+            if cancel_event and cancel_event.is_set():
+                raise RuntimeError("用户已取消下载 WebView 壳模板。")
             if _accept_downloaded(tmp_part):
                 os.replace(tmp_part, cached)
                 if log_cb:
@@ -733,6 +781,8 @@ def ensure_webview_shell_apk(
                             done += len(chunk)
                             if progress_cb and total > 0:
                                 progress_cb(0.05 + 0.1 * min(1.0, done / total), f"正在下载 WebView 壳模板 ({done // 1024} KB)...")
+            if cancel_event and cancel_event.is_set():
+                raise RuntimeError("用户已取消下载 WebView 壳模板。")
             if not _accept_downloaded(tmp_part):
                 raise RuntimeError("下载的壳模板校验失败或版本过旧")
             os.replace(tmp_part, cached)
@@ -765,8 +815,14 @@ def ensure_webview_shell_apk(
 # ============================================================================
 # 4. HTML 垫片与中文补丁注入 + 主转换流程
 # ============================================================================
-def inject_android_shim_into_html(html_src: str, include_zh_patch: bool = False) -> str:
-    """幂等注入移动端 viewport 与 NW.js 兼容垫片（可选同步挂接安卓系统默认字体中文补丁）。"""
+def inject_android_shim_into_html(
+    html_src: str,
+    include_zh_patch: bool = False,
+    include_cheat_box: bool = False,
+) -> str:
+    """幂等注入移动端 viewport 与 NW.js 兼容垫片（可选同步挂接安卓系统默认字体中文补丁与 RPG 数据修改箱）。"""
+    from .cheat_box import inject_cheat_box_into_html
+
     shim_re = re.compile(re.escape(SHIM_TAG_START) + r".*?" + re.escape(SHIM_TAG_END), re.S)
     html_src = shim_re.sub("", html_src)
 
@@ -789,12 +845,16 @@ def inject_android_shim_into_html(html_src: str, include_zh_patch: bool = False)
             '<script src="zh_patch_nwjs.js"></script>'
             f"{PATCH_TAG_END}\n"
         )
-        if re.search(r"</body>", html_src, re.I):
+        main = re.search(r"""<script\b[^>]*?\bsrc\s*=\s*["'](?:\./)?js/main\.js(?:[?#][^"']*)?["']""", html_src, re.I)
+        if main:
+            html_src = html_src[:main.start()] + tag + html_src[main.start():]
+        elif re.search(r"</body>", html_src, re.I):
             html_src = re.sub(r"</body>", lambda _m: tag + "</body>", html_src, count=1, flags=re.I)
         elif re.search(r"</html>", html_src, re.I):
             html_src = re.sub(r"</html>", lambda _m: tag + "</html>", html_src, count=1, flags=re.I)
         else:
             html_src = html_src + tag
+    html_src = inject_cheat_box_into_html(html_src, include_cheat_box=include_cheat_box, inline_js=False)
     return html_src
 
 
@@ -811,6 +871,7 @@ def build_apk_from_win_game(
     progress_cb: Optional[Callable[[float, str], None]] = None,
     cancel_event: Optional[Any] = None,
     auto_detect_patch: bool = True,
+    include_cheat_box: bool = False,
 ) -> Tuple[str, str, str]:
     """将第一梯队 Windows HTML5 游戏目录打包为独立可安装 APK（可选内置中文补丁）。
 
@@ -836,6 +897,23 @@ def build_apk_from_win_game(
         out_apk_path = os.path.join(os.path.dirname(info.game_root), f"{safe_stem}_android_exp.apk")
     abs_out = os.path.abspath(out_apk_path)
 
+    if not abs_out.lower().endswith(".apk"):
+        raise ValueError("输出文件必须使用 .apk 扩展名。")
+    source = json_path or (info.detected_patch_path if auto_detect_patch else "")
+    stats = {"total": 0, "skipped": 0}
+    changed_dict = {}
+    if source:
+        try:
+            changed_dict = _load_translation_dict_from_file(source, stats)
+            if not changed_dict:
+                raise ValueError("没有有效译文")
+        except (ValueError, OSError, RecursionError) as exc:
+            raise ValueError(f"无法读取译文 {source}：{exc}。请重新选择或明确选择不含译文。") from exc
+        _log(f"[Win转APK] 译文 {source}，读取 {stats['total']}，过滤 {stats['skipped']}，有效 {len(changed_dict)}")
+    elif auto_detect_patch and info.patch_errors:
+        raise ValueError("自动检测的补丁均不可用，请指定文件或选择不含译文。\n" + "\n".join(info.patch_errors))
+    if cancel_event and cancel_event.is_set():
+        raise RuntimeError("用户已取消转换")
     _prog(0.03, "正在准备轻量化 Android WebView 壳模板...")
     shell_apk = ensure_webview_shell_apk(
         template_apk_path=template_apk_path,
@@ -845,29 +923,27 @@ def build_apk_from_win_game(
         cancel_event=cancel_event,
     )
 
-    changed_dict: Optional[Dict[str, str]] = None
-    if json_path:
-        changed_dict = _load_translation_dict_from_file(json_path)
-        if not changed_dict:
-            raise ValueError("所选 JSON 文件中没有可用的已翻译条目。")
-    elif auto_detect_patch and info.detected_patch_path:
-        try:
-            detected_dict = _load_translation_dict_from_file(info.detected_patch_path)
-            if detected_dict:
-                changed_dict = detected_dict
-                _log(f"[Win转APK] 自动继承 PC 目录已有中文补丁: {info.detected_patch_path} ({len(changed_dict):,} 条)")
-            else:
-                _log(f"[Win转APK] 检测到 {info.detected_patch_path} 但无有效已翻译条目，跳过内嵌。")
-        except Exception as exc:
-            _log(f"[Win转APK] 警告：读取已有中文补丁失败，跳过内嵌 ({exc})")
-
+    if os.path.normcase(os.path.realpath(abs_out)) == os.path.normcase(os.path.realpath(shell_apk)):
+        raise ValueError("输出路径不能覆盖壳模板。")
+    with zipfile.ZipFile(shell_apk) as template:
+        _, version, code = _shell_identity(template.read("AndroidManifest.xml"))
+        shell_entries = sum(not n.endswith("/") and not n.startswith(("META-INF/", "assets/www/"))
+                            for n in template.namelist())
+    shell_label = ".".join(map(str, version)) + f" (code {code})"
+    if version < MIN_SHELL_VERSION:
+        info.warnings.append(f"已降级使用旧壳 {shell_label}，可能缺少手柄修复。")
+    _log("[Win转APK] 实际壳版本 " + shell_label)
     custom_icon_bytes: Optional[bytes] = None
     chosen_icon = (icon_png_path or info.default_icon_path or "").strip()
+    if icon_png_path and not os.path.isfile(chosen_icon):
+        raise ValueError(f"指定图标不存在：{chosen_icon}")
     if chosen_icon and os.path.isfile(chosen_icon):
         with open(chosen_icon, "rb") as icf:
             raw_ic = icf.read()
         if raw_ic[:8] == b"\x89PNG\r\n\x1a\n":
             custom_icon_bytes = raw_ic
+        elif icon_png_path:
+            raise ValueError("所选图标不是有效的 PNG 文件。")
 
     _log(
         f"[Win转APK] 开始打包（实验性）: {info.sub_engine} | 包名={pkg_name} | 名称={final_name} | "
@@ -881,7 +957,9 @@ def build_apk_from_win_game(
     fd, tmp_unsigned = tempfile.mkstemp(prefix="lgt_w2a_", suffix=".unsigned.apk", dir=out_dir or None)
     os.close(fd)
 
+    signed = None
     try:
+        stored = 0
         # 收集待写入的资产列表
         asset_files: List[Tuple[str, str]] = []
         case_map: Dict[str, str] = {}
@@ -892,10 +970,23 @@ def build_apk_from_win_game(
                 rel_posix = os.path.relpath(full, info.web_root).replace("\\", "/")
                 if _should_skip_file(rel_posix):
                     continue
+                size = os.path.getsize(full)
+                if size > ANDROID_APK_MAX_U32:
+                    raise ValueError(f"单文件超过 ZIP 容量：{rel_posix}")
+                if os.path.splitext(rel_posix.lower())[1] in _STORED_MEDIA_EXTS:
+                    stored += size
                 asset_files.append((full, rel_posix))
+                if rel_posix.lower() in case_map:
+                    raise ValueError(f"资源路径仅大小写不同，无法建立唯一索引：{rel_posix}")
                 case_map[rel_posix.lower()] = rel_posix
 
-        if len(asset_files) + 20 > ANDROID_APK_MAX_ENTRIES:
+        if info.html_entry_rel.lower() not in case_map:
+            raise ValueError("游戏入口文件已丢失，请重新选择目录。")
+        if stored > ANDROID_APK_MAX_U32 - ANDROID_APK_SIG_RESERVE:
+            raise ValueError("未压缩媒体已超过单 APK 容量，请精简音视频。")
+        if shutil.disk_usage(out_dir).free < stored * 2:
+            raise ValueError("输出盘可用空间不足以同时容纳临时包和签名包。")
+        if len(asset_files) + shell_entries + 4 + (2 if changed_dict else 0) + (1 if include_cheat_box else 0) > ANDROID_APK_MAX_ENTRIES:
             raise RuntimeError(
                 f"待打包文件数量（{len(asset_files):,} 个）加上壳与签名文件将超出 Android 单 APK {ANDROID_APK_MAX_ENTRIES:,} 条目硬上限。"
             )
@@ -941,14 +1032,18 @@ def build_apk_from_win_game(
                         patched_html = inject_android_shim_into_html(
                             hf.read(),
                             include_zh_patch=bool(changed_dict),
+                            include_cheat_box=include_cheat_box,
                         ).encode("utf-8")
                     _put_entry(dst_zf, arc_name, patched_html, zipfile.ZIP_DEFLATED)
                 else:
                     _, ext = os.path.splitext(rel_posix.lower())
                     comp = zipfile.ZIP_STORED if ext in _STORED_MEDIA_EXTS else zipfile.ZIP_DEFLATED
                     with open(full, "rb") as af:
-                        raw = af.read()
-                    _put_entry(dst_zf, arc_name, raw, comp)
+                        if comp == zipfile.ZIP_STORED and os.fstat(af.fileno()).st_size >= 16 * 1024 * 1024:
+                            with mmap.mmap(af.fileno(), 0, access=mmap.ACCESS_READ) as mapped:
+                                _put_entry(dst_zf, arc_name, mapped, comp)
+                        else:
+                            _put_entry(dst_zf, arc_name, af.read(), comp)
                 if idx % 100 == 0 or idx == total_assets - 1:
                     _prog(0.18 + 0.56 * ((idx + 1) / total_assets), f"正在封装游戏资源 ({idx + 1}/{total_assets})...")
 
@@ -972,6 +1067,13 @@ def build_apk_from_win_game(
                 case_map[data_js_rel.lower()] = data_js_rel
                 case_map[nwjs_js_rel.lower()] = nwjs_js_rel
 
+            if include_cheat_box:
+                from .cheat_box import CHEAT_BOX_JS_FILENAME, LGT_CHEAT_BOX_JS
+
+                cb_rel = f"{entry_dir}{CHEAT_BOX_JS_FILENAME}"
+                _put_entry(dst_zf, f"assets/www/{cb_rel}", LGT_CHEAT_BOX_JS.encode("utf-8"), zipfile.ZIP_DEFLATED)
+                case_map[cb_rel.lower()] = cb_rel
+
             case_map_bytes = json.dumps(
                 {"entry": info.html_entry_rel, "map": case_map},
                 ensure_ascii=False,
@@ -988,17 +1090,29 @@ def build_apk_from_win_game(
 
         # 5) 写入 APK Signature Scheme v2 并验签
         _prog(0.88, "正在写入 APK Signature Scheme v2 签名...")
-        sign_apk_v2(tmp_unsigned, abs_out, signer)
-        ok_sig, sig_msg = verify_apk_v2_signature(abs_out)
+        if cancel_event and cancel_event.is_set():
+            raise RuntimeError("用户已取消转换")
+        if shutil.disk_usage(out_dir).free < os.path.getsize(tmp_unsigned):
+            raise ValueError("输出盘剩余空间不足以写入签名包。")
+        fd, signed = tempfile.mkstemp(prefix="lgt_signed_", suffix=".apk", dir=out_dir)
+        os.close(fd)
+        sign_apk_v2(tmp_unsigned, signed, signer)
+        ok_sig, sig_msg = verify_apk_v2_signature(signed)
         if not ok_sig:
             raise RuntimeError(f"生成 APK 验签失败：{sig_msg}")
+        if cancel_event and cancel_event.is_set():
+            raise RuntimeError("用户已取消转换")
+        os.replace(signed, abs_out)
+        signed = None
         _prog(1.0, "转换与 v1+v2 双签名完成")
 
         size_mb = os.path.getsize(abs_out) / (1024 * 1024)
         summary = (
-            f"已将第一梯队游戏打包为独立 APK（实验性）并完成 4K 对齐 + v1/v2 双签名！\n"
+            f"已将第一梯队游戏打包为独立 APK（实验性），已写入 v1/v2 签名并通过 v2 验签。\n"
             f"引擎：{info.sub_engine} | 包名：{pkg_name}\n"
             f"应用名：{final_name} | 译文：{len(changed_dict) if changed_dict else 0:,} 条\n"
+            f"模式：{'指定文件' if json_path else ('自动继承' if auto_detect_patch else '不含译文')} ｜ 来源：{source or '无'}（读取 {stats['total']}，过滤 {stats['skipped']}）\n"
+            f"壳版本：{shell_label} ｜ 修改箱：{'已启用' if include_cheat_box else '关闭'} ｜ 真机运行和存档未验证\n"
             f"输出：{abs_out}（{size_mb:.2f} MB）"
         )
         if info.warnings:
@@ -1006,8 +1120,10 @@ def build_apk_from_win_game(
         _log(f"[Win转APK完成] {abs_out} ({size_mb:.2f} MB)")
         return info.sub_engine, abs_out, summary
     finally:
-        if os.path.exists(tmp_unsigned):
+        for item in (signed, tmp_unsigned):
+            if item is None:
+                continue
             try:
-                os.remove(tmp_unsigned)
+                os.remove(item)
             except OSError:
                 pass

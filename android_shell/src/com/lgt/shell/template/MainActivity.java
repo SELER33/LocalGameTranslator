@@ -432,6 +432,128 @@ public class MainActivity extends Activity {
         return d;
     }
 
+    private static final class Press {
+        final String key, code;
+        final int number, idle;
+        final View button;
+        Press(View view, String k, String c, int n, int color) {
+            button = view; key = k; code = c; number = n; idle = color;
+        }
+    }
+
+    private final Map<Integer, Press> fingers = new HashMap<>();
+    private final Map<Integer, Runnable> pending = new HashMap<>();
+    private final View[] directions = new View[4];
+    private final java.util.Set<View> strip = new java.util.HashSet<>();
+    private final java.util.Set<Integer> sliding = new java.util.HashSet<>();
+
+    private boolean held(int number) {
+        for (Press p : fingers.values()) if (p.number == number) return true;
+        return false;
+    }
+
+    private void press(int id, Press p, int color) {
+        boolean alreadyDown = held(p.number);
+        fingers.put(id, p);
+        p.button.setBackground(pillBg(color));
+        if (!alreadyDown) sendJsKey("keydown", p.key, p.code, p.number);
+    }
+
+    private void lift(int id) {
+        pending.remove(id);
+        Press p = fingers.remove(id);
+        if (p == null) return;
+        if (!held(p.number)) sendJsKey("keyup", p.key, p.code, p.number);
+        for (Press other : fingers.values()) if (other.button == p.button) return;
+        p.button.setBackground(pillBg(p.idle));
+    }
+
+    private void releaseAllKeys() {
+        sliding.clear();
+        pending.clear();
+        for (int id : new java.util.ArrayList<Integer>(fingers.keySet())) lift(id);
+        releaseLockedModifiers();
+    }
+
+    private int directionAt(View from, MotionEvent ev, int index) {
+        int[] xy = new int[2];
+        from.getLocationOnScreen(xy);
+        float x = xy[0] + ev.getX(index) * dpadPanel.getScaleX();
+        float y = xy[1] + ev.getY(index) * dpadPanel.getScaleY();
+        for (int d = 0; d < directions.length; d++) {
+            View b = directions[d];
+            b.getLocationOnScreen(xy);
+            if (x >= xy[0] && x < xy[0] + b.getWidth() * dpadPanel.getScaleX()
+                    && y >= xy[1] && y < xy[1] + b.getHeight() * dpadPanel.getScaleY()) return d;
+        }
+        return -1;
+    }
+
+    private void steer(int id, int dir, int idle, int color) {
+        Press old = fingers.get(id);
+        if (dir >= 0 && old != null && old.button == directions[dir]) return;
+        lift(id);
+        if (dir < 0) return;
+        String key = (wasdMode ? new String[]{"w","s","a","d"}
+                               : new String[]{"ArrowUp","ArrowDown","ArrowLeft","ArrowRight"})[dir];
+        int number = (wasdMode ? new int[]{87,83,65,68} : new int[]{38,40,37,39})[dir];
+        press(id, new Press(directions[dir], key, wasdMode ? "Key" + key.toUpperCase(Locale.US) : key,
+                number, idle), color);
+    }
+
+    // Mapping is local to this APK, keyed by original button code.
+    private final Map<TextView, Press> defaults = new java.util.LinkedHashMap<>();
+    private final Map<View, Press> bindings = new HashMap<>();
+    private final Map<TextView, String> labels = new HashMap<>();
+
+    private void bindKey(TextView button, int n) {
+        Press def = defaults.get(button);
+        String label = labels.get(button);
+        Press binding = def;
+        if ((n >= 65 && n <= 90) || (n >= 48 && n <= 57)) {
+            label = Character.toString((char) n);
+            binding = new Press(button, label.toLowerCase(Locale.US),
+                    (n >= 65 ? "Key" : "Digit") + label, n, def.idle);
+        }
+        bindings.put(button, binding);
+        button.setText(label);
+    }
+
+    private void configureKeys() {
+        releaseAllKeys();
+        final TextView[] buttons = defaults.keySet().toArray(new TextView[0]);
+        String[] rows = new String[buttons.length + 1];
+        for (int i = 0; i < buttons.length; i++)
+            rows[i] = labels.get(buttons[i]) + "   →   " + buttons[i].getText();
+        rows[buttons.length] = "恢复全部默认键位";
+        new android.app.AlertDialog.Builder(this).setTitle("主操作区按键")
+            .setItems(rows, new android.content.DialogInterface.OnClickListener() {
+                @Override public void onClick(android.content.DialogInterface dialog, int which) {
+                    if (which == buttons.length) {
+                        for (TextView button : buttons) saveBinding(button, 0);
+                        return;
+                    }
+                    final TextView chosen = buttons[which];
+                    final String symbols = "ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789";
+                    String[] choices = new String[symbols.length() + 1];
+                    choices[0] = "默认 · " + labels.get(chosen);
+                    for (int i = 0; i < symbols.length(); i++) choices[i+1] = symbols.substring(i, i+1);
+                    new android.app.AlertDialog.Builder(MainActivity.this)
+                        .setTitle("替换按键 · " + labels.get(chosen))
+                        .setItems(choices, new android.content.DialogInterface.OnClickListener() {
+                            @Override public void onClick(android.content.DialogInterface d, int pos) {
+                                saveBinding(chosen, pos == 0 ? 0 : symbols.charAt(pos - 1));
+                            }
+                        }).setNegativeButton("取消", null).show();
+                }
+            }).setNegativeButton("关闭", null).show();
+    }
+
+    private void saveBinding(TextView button, int n) {
+        getPreferences(MODE_PRIVATE).edit().putInt("mapping_" + defaults.get(button).number, n).apply();
+        bindKey(button, n);
+    }
+
     private TextView makeKeyBtn(String label, final String jsKey, final String jsCode, final int keyCode, int wDp, int hDp, final int baseColor, final int pressColor) {
         TextView tv = new TextView(this);
         tv.setText(label);
@@ -442,20 +564,41 @@ public class MainActivity extends Activity {
         LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(dp(wDp), dp(hDp));
         lp.setMargins(dp(2), dp(2), dp(2), dp(2));
         tv.setLayoutParams(lp);
+        if (hDp == 38) {
+            defaults.put(tv, new Press(tv, jsKey, jsCode, keyCode, baseColor));
+            labels.put(tv, label);
+            bindKey(tv, getPreferences(MODE_PRIVATE).getInt("mapping_" + keyCode, 0));
+        }
         tv.setOnTouchListener(new View.OnTouchListener() {
-            @Override
-            public boolean onTouch(View v, MotionEvent ev) {
+            @Override public boolean onTouch(final View v, MotionEvent ev) {
                 int act = ev.getActionMasked();
-                if (act == MotionEvent.ACTION_DOWN) {
-                    v.setBackground(pillBg(pressColor));
-                    sendJsKey("keydown", jsKey, jsCode, keyCode);
-                    return true;
-                } else if (act == MotionEvent.ACTION_UP || act == MotionEvent.ACTION_CANCEL) {
-                    v.setBackground(pillBg(baseColor));
-                    sendJsKey("keyup", jsKey, jsCode, keyCode);
-                    return true;
+                final int id = ev.getPointerId(ev.getActionIndex());
+                if (act == MotionEvent.ACTION_DOWN || act == MotionEvent.ACTION_POINTER_DOWN) {
+                    final Press p = bindings.containsKey(v) ? bindings.get(v) : new Press(v, jsKey, jsCode, keyCode, baseColor);
+                    if (strip.contains(v)) {
+                        Runnable task = new Runnable() {
+                            @Override public void run() {
+                                if (pending.get(id) != this) return;
+                                pending.remove(id);
+                                press(id, p, pressColor);
+                            }
+                        };
+                        pending.put(id, task);
+                        v.postDelayed(task, android.view.ViewConfiguration.getTapTimeout());
+                    } else press(id, p, pressColor);
+                } else if (act == MotionEvent.ACTION_MOVE) {
+                    for (int i = 0; i < ev.getPointerCount(); i++) {
+                        if (ev.getX(i) < 0 || ev.getX(i) >= v.getWidth()
+                                || ev.getY(i) < 0 || ev.getY(i) >= v.getHeight()) lift(ev.getPointerId(i));
+                    }
+                } else if (act == MotionEvent.ACTION_UP || act == MotionEvent.ACTION_POINTER_UP) {
+                    Runnable task = pending.get(id);
+                    if (task != null) task.run();
+                    lift(id);
+                } else if (act == MotionEvent.ACTION_CANCEL) {
+                    for (int i = 0; i < ev.getPointerCount(); i++) lift(ev.getPointerId(i));
                 }
-                return false;
+                return true;
             }
         });
         return tv;
@@ -478,38 +621,29 @@ public class MainActivity extends Activity {
         LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(dp(46), dp(40));
         lp.setMargins(dp(2), dp(2), dp(2), dp(2));
         tv.setLayoutParams(lp);
+        directions[dir] = tv;
         tv.setOnTouchListener(new View.OnTouchListener() {
-            private String activeKey = null;
-            private String activeCode = null;
-            private int activeKeyCode = 0;
-
-            @Override
-            public boolean onTouch(View v, MotionEvent ev) {
+            @Override public boolean onTouch(View v, MotionEvent ev) {
                 int act = ev.getActionMasked();
-                if (act == MotionEvent.ACTION_DOWN) {
-                    v.setBackground(pillBg(pressColor));
-                    if (wasdMode) {
-                        if (dir == 0) { activeKey = "w"; activeCode = "KeyW"; activeKeyCode = 87; }
-                        else if (dir == 1) { activeKey = "s"; activeCode = "KeyS"; activeKeyCode = 83; }
-                        else if (dir == 2) { activeKey = "a"; activeCode = "KeyA"; activeKeyCode = 65; }
-                        else { activeKey = "d"; activeCode = "KeyD"; activeKeyCode = 68; }
-                    } else {
-                        if (dir == 0) { activeKey = "ArrowUp"; activeCode = "ArrowUp"; activeKeyCode = 38; }
-                        else if (dir == 1) { activeKey = "ArrowDown"; activeCode = "ArrowDown"; activeKeyCode = 40; }
-                        else if (dir == 2) { activeKey = "ArrowLeft"; activeCode = "ArrowLeft"; activeKeyCode = 37; }
-                        else { activeKey = "ArrowRight"; activeCode = "ArrowRight"; activeKeyCode = 39; }
+                int id = ev.getPointerId(ev.getActionIndex());
+                if (act == MotionEvent.ACTION_DOWN || act == MotionEvent.ACTION_POINTER_DOWN) {
+                    sliding.add(id);
+                    steer(id, dir, baseColor, pressColor);
+                } else if (act == MotionEvent.ACTION_MOVE) {
+                    for (int i = 0; i < ev.getPointerCount(); i++) {
+                        int finger = ev.getPointerId(i);
+                        if (sliding.contains(finger)) steer(finger, directionAt(v, ev, i), baseColor, pressColor);
                     }
-                    sendJsKey("keydown", activeKey, activeCode, activeKeyCode);
-                    return true;
-                } else if (act == MotionEvent.ACTION_UP || act == MotionEvent.ACTION_CANCEL) {
-                    v.setBackground(pillBg(baseColor));
-                    if (activeKey != null) {
-                        sendJsKey("keyup", activeKey, activeCode, activeKeyCode);
-                        activeKey = null;
+                } else if (act == MotionEvent.ACTION_UP || act == MotionEvent.ACTION_POINTER_UP) {
+                    sliding.remove(id);
+                    lift(id);
+                } else if (act == MotionEvent.ACTION_CANCEL) {
+                    for (int i = 0; i < ev.getPointerCount(); i++) {
+                        sliding.remove(ev.getPointerId(i));
+                        lift(ev.getPointerId(i));
                     }
-                    return true;
                 }
-                return false;
+                return true;
             }
         });
         return tv;
@@ -597,11 +731,13 @@ public class MainActivity extends Activity {
         if (btnAlpha != null) btnAlpha.setVisibility(vis);
         if (extraScroll != null) extraScroll.setVisibility(padVisible && extraVisible ? View.VISIBLE : View.GONE);
         if (!padVisible) {
-            releaseLockedModifiers();
+            releaseAllKeys();
         }
     }
 
     private void buildVirtualOverlay(FrameLayout root) {
+        wasdMode = getPreferences(MODE_PRIVATE).getBoolean("wasd", false);
+        opacityIndex = getPreferences(MODE_PRIVATE).getInt("opacity", 0);
         // 1) Left ergonomic 3x3 cross D-Pad (Arrow / WASD switchable)
         dpadPanel = new LinearLayout(this);
         dpadPanel.setOrientation(LinearLayout.VERTICAL);
@@ -617,7 +753,7 @@ public class MainActivity extends Activity {
         dRow2.setOrientation(LinearLayout.HORIZONTAL);
         dRow2.addView(makeDpadBtn("←", 2));
         btnDpadMode = new TextView(this);
-        btnDpadMode.setText("十");
+        btnDpadMode.setText(wasdMode ? "W" : "十");
         btnDpadMode.setTextColor(Color.argb(230, 220, 226, 236));
         btnDpadMode.setTextSize(12f);
         btnDpadMode.setGravity(Gravity.CENTER);
@@ -629,6 +765,7 @@ public class MainActivity extends Activity {
             @Override
             public void onClick(View v) {
                 wasdMode = !wasdMode;
+                getPreferences(MODE_PRIVATE).edit().putBoolean("wasd", wasdMode).apply();
                 btnDpadMode.setText(wasdMode ? "W" : "十");
                 Toast.makeText(MainActivity.this, wasdMode ? "方向键已切换为 WASD" : "方向键已切换为箭头", Toast.LENGTH_SHORT).show();
             }
@@ -715,7 +852,9 @@ public class MainActivity extends Activity {
         int exBase = Color.argb(150, 38, 42, 48);
         int exPress = Color.argb(215, 56, 85, 115);
         for (int i = 0; i < exLabels.length; i++) {
-            extraRow.addView(makeKeyBtn(exLabels[i], exKeys[i], exCodes[i], exKeyCodes[i], 42, 34, exBase, exPress));
+            View button = makeKeyBtn(exLabels[i], exKeys[i], exCodes[i], exKeyCodes[i], 42, 34, exBase, exPress);
+            strip.add(button);
+            extraRow.addView(button);
         }
         extraScroll.addView(extraRow);
 
@@ -737,14 +876,30 @@ public class MainActivity extends Activity {
             @Override
             public void onClick(View v) {
                 padVisible = !padVisible;
+                if (padVisible && !getPreferences(MODE_PRIVATE).getBoolean("keyTip", false)) {
+                    Toast.makeText(MainActivity.this, "长按「更多」可自定义主按键", Toast.LENGTH_SHORT).show();
+                    getPreferences(MODE_PRIVATE).edit().putBoolean("keyTip", true).apply();
+                }
                 syncOverlayVisibility();
             }
         });
 
         btnMore = makeSmallCtrlPill("更多", 44, 34);
+        btnMore.setContentDescription("更多按键，长按可改键");
+        btnMore.setOnLongClickListener(new View.OnLongClickListener() {
+            @Override public boolean onLongClick(View v) {
+                configureKeys();
+                return true;
+            }
+        });
         btnMore.setOnClickListener(new View.OnClickListener() {
             @Override
             public void onClick(View v) {
+                if (extraVisible) {
+                    pending.clear();
+                    for (int id : new java.util.ArrayList<Integer>(fingers.keySet()))
+                        if (strip.contains(fingers.get(id).button)) lift(id);
+                }
                 extraVisible = !extraVisible;
                 syncOverlayVisibility();
             }
@@ -755,6 +910,7 @@ public class MainActivity extends Activity {
             @Override
             public void onClick(View v) {
                 opacityIndex = (opacityIndex + 1) % PAD_ALPHAS.length;
+                getPreferences(MODE_PRIVATE).edit().putInt("opacity", opacityIndex).apply();
                 applyOverlayOpacity();
             }
         });
@@ -770,6 +926,23 @@ public class MainActivity extends Activity {
         );
         ctrlLp.setMargins(dp(8), 0, 0, dp(8));
         root.addView(ctrlBar, ctrlLp);
+        View.OnLayoutChangeListener fit = new View.OnLayoutChangeListener() {
+            @Override public void onLayoutChange(View view, int l, int t, int r, int b,
+                    int oldL, int oldT, int oldR, int oldB) {
+                float available = Math.max(0f, root.getWidth() - dp(24));
+                float scale = Math.min(1f, available / (float) dp(358));
+                for (View panel : new View[]{dpadPanel, actionPanel, ctrlBar}) {
+                    panel.setPivotX(panel == actionPanel ? panel.getWidth() : 0);
+                    panel.setPivotY(panel.getHeight());
+                    panel.setScaleX(scale);
+                    panel.setScaleY(scale);
+                }
+            }
+        };
+        root.addOnLayoutChangeListener(fit);
+        dpadPanel.addOnLayoutChangeListener(fit);
+        actionPanel.addOnLayoutChangeListener(fit);
+        ctrlBar.addOnLayoutChangeListener(fit);
 
         applyOverlayOpacity();
         syncOverlayVisibility();
@@ -782,9 +955,9 @@ public class MainActivity extends Activity {
 
     private void sendJsKey(String type, String key, String code, int keyCode) {
         if (webView == null) return;
-        boolean sKey = shiftLocked || keyCode == 16;
-        boolean cKey = ctrlLocked || keyCode == 17;
-        boolean aKey = keyCode == 18;
+        boolean sKey = shiftLocked;
+        boolean cKey = ctrlLocked;
+        boolean aKey = held(18);
         String safeType = escapeJsSingle(type);
         String safeKey = escapeJsSingle(key);
         String safeCode = escapeJsSingle(code);
@@ -796,6 +969,11 @@ public class MainActivity extends Activity {
                 + "try{Object.defineProperty(e,'keyCode',{get:function(){return kc;}});}catch(_1){}"
                 + "try{Object.defineProperty(e,'which',{get:function(){return kc;}});}catch(_2){}"
                 + "var target=document.activeElement||document.body||document;"
+                + "var down=window.__lgtDown||(window.__lgtDown=Object.create(null));"
+                + "if(e.type==='keyup'){if(!down[kc])return;delete down[kc];}"
+                + "if(target.isContentEditable || /^(INPUT|TEXTAREA|SELECT)$/.test(target.tagName)){"
+                + "if(e.type==='keydown')return;target=document;}"
+                + "if(e.type==='keydown')down[kc]=true;"
                 + "target.dispatchEvent(e);}catch(_){}})();";
         webView.evaluateJavascript(js, null);
     }
@@ -815,6 +993,7 @@ public class MainActivity extends Activity {
     @Override
     public void onWindowFocusChanged(boolean hasFocus) {
         super.onWindowFocusChanged(hasFocus);
+        if (!hasFocus) releaseAllKeys();
         if (hasFocus) {
             hideSystemUi();
         }
@@ -835,8 +1014,8 @@ public class MainActivity extends Activity {
 
     @Override
     protected void onPause() {
+        releaseAllKeys();
         super.onPause();
-        releaseLockedModifiers();
         if (webView != null) webView.onPause();
     }
 

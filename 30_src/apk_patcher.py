@@ -1005,6 +1005,7 @@ def patch_apk_with_json(
     log_cb: Optional[Callable[[str], None]] = None,
     progress_cb: Optional[Callable[[float, str], None]] = None,
     cancel_event: Optional[Any] = None,
+    include_cheat_box: bool = False,
 ) -> Tuple[str, str, str]:
     """将已翻译 .zh.json 注入到 Ren'Py 或 WebView APK，使用安卓系统默认字体并完成对齐 + v1/v2 双签名。
 
@@ -1057,7 +1058,17 @@ def patch_apk_with_json(
             zipfile.ZIP_STORED,
         )
         removals.add(rpyc_entry.lower())
+        if include_cheat_box:
+            from .cheat_box import RENPY_CHEAT_BOX_FILENAME, RENPY_CHEAT_BOX_RPY
+
+            overrides[f"{root_dir}{p}{RENPY_CHEAT_BOX_FILENAME}"] = (
+                RENPY_CHEAT_BOX_RPY.encode("utf-8"),
+                zipfile.ZIP_STORED,
+            )
+            removals.add(f"{root_dir}{p}{RENPY_CHEAT_BOX_FILENAME}c".lower())
     else:
+        from .cheat_box import CHEAT_BOX_JS_FILENAME, LGT_CHEAT_BOX_JS, inject_cheat_box_into_html
+
         entry_root = info.entry_root
         data_js_entry = f"{entry_root}zh_patch_data.js"
         nwjs_entry = f"{entry_root}zh_patch_nwjs.js"
@@ -1068,10 +1079,18 @@ def patch_apk_with_json(
         ).encode("utf-8")
         with zipfile.ZipFile(abs_apk, "r") as zf_read:
             raw_html = zf_read.read(info.html_entry).decode("utf-8", errors="replace")
-        patched_html = _inject_webview_html_scripts(raw_html).encode("utf-8")
+        patched_html_str = _inject_webview_html_scripts(raw_html)
+        patched_html_str = inject_cheat_box_into_html(
+            patched_html_str, include_cheat_box=include_cheat_box, inline_js=False
+        )
         overrides[data_js_entry] = (data_js, zipfile.ZIP_DEFLATED)
         overrides[nwjs_entry] = (NWJS_PATCH_JS.encode("utf-8"), zipfile.ZIP_DEFLATED)
-        overrides[info.html_entry] = (patched_html, zipfile.ZIP_DEFLATED)
+        if include_cheat_box:
+            overrides[f"{entry_root}{CHEAT_BOX_JS_FILENAME}"] = (
+                LGT_CHEAT_BOX_JS.encode("utf-8"),
+                zipfile.ZIP_DEFLATED,
+            )
+        overrides[info.html_entry] = (patched_html_str.encode("utf-8"), zipfile.ZIP_DEFLATED)
 
     _prog(0.15, "正在准备本机 RSA-2048 签名证书...")
     signer = load_or_create_apk_signer(keystore_dir=keystore_dir)
@@ -1128,9 +1147,10 @@ def patch_apk_with_json(
         _prog(1.0, "APK 注入与 v1+v2 双签名完成")
 
         size_mb = os.path.getsize(abs_out) / (1024 * 1024)
+        cb_note = " | 修改箱：已启用" if include_cheat_box else ""
         summary = (
             f"已成功注入 {len(changed):,} 条译文并完成 4K 对齐 + v1/v2 双签名！\n"
-            f"引擎：{info.sub_engine}（安卓系统默认字体，零外挂字库）\n"
+            f"引擎：{info.sub_engine}（安卓系统默认字体，零外挂字库{cb_note}）\n"
             f"输出：{abs_out}（{size_mb:.2f} MB）"
         )
         _log(f"[APK注入完成] {abs_out} ({size_mb:.2f} MB)")

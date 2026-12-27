@@ -18,6 +18,14 @@ import subprocess
 import sys
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
+from .cheat_box import (
+    CHEAT_BOX_JS_FILENAME,
+    LGT_CHEAT_BOX_JS,
+    RENPY_CHEAT_BOX_FILENAME,
+    RENPY_CHEAT_BOX_RPY,
+    inject_cheat_box_into_html,
+    strip_cheat_box_from_html,
+)
 from .config import LOGS_DIR, OUTPUT_DIR, ROOT
 from .quality import strip_outer_style_tags
 
@@ -1115,6 +1123,16 @@ NWJS_PATCH_JS = r'''/* 自动生成：NW.js 通用中文补丁（支持 RPG Make
     }, 100);
   }
 
+  // MV may start immediately. MZ loads managers dynamically before the window load event.
+  if (window.__ZH_PATCH_ANDROID_DEFAULT_FONT__) {
+    ensureRPGMakerHooks();
+    window.addEventListener("load", ensureRPGMakerHooks, {capture:true, once:true});
+    document.addEventListener("load", function (ev) {
+      if (ev.target && /(?:rmmz|rpg)_managers\.js(?:[?#]|$)/i.test(ev.target.src || "")) {
+        ensureRPGMakerHooks();
+      }
+    }, true);
+  }
   if (document.readyState === "loading") {
     document.addEventListener("DOMContentLoaded", boot, { once: true });
   } else {
@@ -2115,6 +2133,8 @@ def install_patch_to_game(
     unity_cache_dir: Optional[str] = None,
     unity_fonts_dir: Optional[str] = None,
     unity_demosaic_mode: str = "none",
+    unity_inspector_mode: str = "none",
+    include_cheat_box: bool = False,
     progress_cb: Optional[Callable[[float, str], None]] = None,
     cancel_event: Optional[Any] = None,
 ) -> Tuple[str, str]:
@@ -2158,6 +2178,17 @@ def install_patch_to_game(
         old_rpyc = os.path.join(target, "z_zh_patch.rpyc")
         if os.path.isfile(old_rpyc):
             os.remove(old_rpyc)
+        cb_rpy = os.path.join(target, RENPY_CHEAT_BOX_FILENAME)
+        cb_rpyc = os.path.join(target, RENPY_CHEAT_BOX_FILENAME + "c")
+        if include_cheat_box:
+            with open(cb_rpy, "w", encoding="utf-8") as cbf:
+                cbf.write(RENPY_CHEAT_BOX_RPY)
+            if os.path.isfile(cb_rpyc):
+                os.remove(cb_rpyc)
+        else:
+            for stale in (cb_rpy, cb_rpyc):
+                if os.path.isfile(stale):
+                    os.remove(stale)
         font_src = pick_chinese_font()
         if font_src:
             fonts_dir = os.path.join(target, "fonts")
@@ -2172,16 +2203,20 @@ def install_patch_to_game(
                 os.path.join(rel_game, "z_zh_patch.rpy"),
                 os.path.join(rel_game, "z_zh_patch.rpyc"),
                 os.path.join(rel_game, "zh_patch.json"),
+                os.path.join(rel_game, RENPY_CHEAT_BOX_FILENAME),
+                os.path.join(rel_game, RENPY_CHEAT_BOX_FILENAME + "c"),
                 os.path.join(rel_game, "fonts", "zh_font.ttf"),
             ],
             rel_restore_pair=None,
             done_msg="Ren'Py Chinese patch removed.",
         )
-        return ("renpy", f"已安装 Ren'Py 补丁到 {target}（{len(changed):,} 条译文），卸载脚本: {uninst}")
+        cb_note = "，已附带数据修改箱（右上角「改」/ Shift+O）" if include_cheat_box else ""
+        return ("renpy", f"已安装 Ren'Py 补丁到 {target}（{len(changed):,} 条译文{cb_note}），卸载脚本: {uninst}")
 
     if engine == "unity":
         from .unity_runtime import (
             apply_unity_demosaic_plugin,
+            apply_unity_inspector_plugin,
             install_unity_runtime_and_config,
             inspect_unity_game,
         )
@@ -2192,10 +2227,21 @@ def install_patch_to_game(
         want_runtime = profile.is_full_game_dir if install_unity_runtime is None else bool(install_unity_runtime)
 
         created_files: List[str] = []
+        inspector_files_tracked: List[str] = []
         removed_demosaic_rels: List[str] = []
+        removed_inspector_rels: List[str] = []
         backups_u: List[Tuple[str, str]] = []
         runtime_notes: List[str] = []
         rt_desc = ""
+
+        manifest_path = os.path.join(game_root, "zh_patch_manifest.json")
+        prev_inspector_files: List[str] = []
+        if os.path.isfile(manifest_path):
+            try:
+                with open(manifest_path, "r", encoding="utf-8") as mf:
+                    prev_inspector_files = list((json.load(mf) or {}).get("inspector_files") or [])
+            except Exception:
+                prev_inspector_files = []
 
         if want_runtime or profile.is_full_game_dir:
             rt_report = install_unity_runtime_and_config(
@@ -2234,6 +2280,24 @@ def install_patch_to_game(
                 if dm_dlls:
                     parts_desc.append(f"去码插件={','.join(dm_dlls)}")
 
+            if unity_inspector_mode and unity_inspector_mode != "none":
+                ins_label, ins_created, ins_removed, ins_notes = apply_unity_inspector_plugin(
+                    game_root,
+                    mode=unity_inspector_mode,
+                    ensure_bepinex=want_runtime,
+                    previous_files=prev_inspector_files,
+                    cache_dir=unity_cache_dir,
+                    log_cb=log_cb,
+                    progress_cb=progress_cb,
+                    cancel_event=cancel_event,
+                )
+                created_files.extend(ins_created)
+                inspector_files_tracked = list(ins_created)
+                removed_inspector_rels.extend(ins_removed)
+                runtime_notes.extend(ins_notes)
+                if ins_label:
+                    parts_desc.append(f"检查器={ins_label}")
+
             rt_desc = "；" + "，".join(parts_desc)
 
         txt_dir = os.path.join(game_root, "BepInEx", "Translation", "zh", "Text")
@@ -2260,7 +2324,10 @@ def install_patch_to_game(
             try:
                 with open(manifest_path, "r", encoding="utf-8") as mf:
                     old_mf = json.load(mf)
-                removed_norm = {os.path.normcase(os.path.normpath(r)) for r in removed_demosaic_rels}
+                removed_norm = {
+                    os.path.normcase(os.path.normpath(r))
+                    for r in (removed_demosaic_rels + removed_inspector_rels)
+                }
                 old_created = [
                     x for x in (old_mf.get("created_files") or [])
                     if os.path.normcase(os.path.normpath(str(x))) not in removed_norm
@@ -2269,6 +2336,11 @@ def install_patch_to_game(
                     if cf not in old_created:
                         old_created.append(cf)
                 created_files = old_created
+                if not unity_inspector_mode or unity_inspector_mode == "none":
+                    inspector_files_tracked = [
+                        x for x in (old_mf.get("inspector_files") or [])
+                        if os.path.normcase(os.path.normpath(str(x))) not in removed_norm
+                    ]
                 old_baks = [tuple(x) for x in (old_mf.get("backups") or []) if isinstance(x, (list, tuple)) and len(x) == 2]
                 for bp in backups_u:
                     if bp not in old_baks:
@@ -2282,6 +2354,7 @@ def install_patch_to_game(
                 {
                     "engine": "unity",
                     "created_files": created_files,
+                    "inspector_files": inspector_files_tracked,
                     "backups": backups_u,
                 },
                 mf,
@@ -2424,12 +2497,26 @@ def install_patch_to_game(
         "zh_patch_nwjs.js",
         inline_dict=changed if is_standalone_twine else None,
     )
+    cb_js_path = os.path.join(html_dir, CHEAT_BOX_JS_FILENAME)
+    if include_cheat_box and not is_standalone_twine:
+        with open(cb_js_path, "w", encoding="utf-8") as cbf:
+            cbf.write(LGT_CHEAT_BOX_JS)
+    elif not include_cheat_box and os.path.isfile(cb_js_path):
+        os.remove(cb_js_path)
+    with open(html_path, "r", encoding="utf-8", errors="replace") as hf:
+        html_after = inject_cheat_box_into_html(
+            hf.read(),
+            include_cheat_box=include_cheat_box,
+            inline_js=is_standalone_twine,
+        )
+    with open(html_path, "w", encoding="utf-8") as hf:
+        hf.write(html_after)
 
     rel_html = os.path.relpath(html_path, game_root)
     rel_bak = os.path.relpath(bak_path, game_root)
     rel_dir = os.path.relpath(html_dir, game_root)
     uninst = os.path.join(game_root, "uninstall_zh_patch.bat")
-    del_list = [os.path.join(rel_dir, "zh_patch_nwjs.js")]
+    del_list = [os.path.join(rel_dir, "zh_patch_nwjs.js"), os.path.join(rel_dir, CHEAT_BOX_JS_FILENAME)]
     if not is_standalone_twine:
         del_list.insert(0, os.path.join(rel_dir, "zh_patch.json"))
     _write_uninstall_bat(
@@ -2439,7 +2526,8 @@ def install_patch_to_game(
         done_msg=f"{engine.upper()} Chinese patch removed and original HTML restored.",
     )
     label = "独立 Twine HTML（内联词典免浏览器 CORS）" if is_standalone_twine else "NW.js"
-    return (engine, f"已安装 {label} 补丁到 {html_dir}（入口 {os.path.basename(html_path)}，{len(changed):,} 条译文），卸载脚本: {uninst}")
+    cb_note = "，已附带 RPG 数据修改箱（右上角「改」/ F9）" if include_cheat_box else ""
+    return (engine, f"已安装 {label} 补丁到 {html_dir}（入口 {os.path.basename(html_path)}，{len(changed):,} 条译文{cb_note}），卸载脚本: {uninst}")
 
 
 def apply_unity_demosaic_to_game(
@@ -2512,6 +2600,84 @@ def apply_unity_demosaic_to_game(
     return f"已在 {game_root} 启用 Unity 去码插件：{', '.join(installed_dlls)}{note_str}"
 
 
+def apply_unity_inspector_to_game(
+    game_dir: str,
+    mode: str = "none",
+    ensure_bepinex: bool = True,
+    log_cb: Optional[Callable[[str], None]] = None,
+    unity_cache_dir: Optional[str] = None,
+    progress_cb: Optional[Callable[[float, str], None]] = None,
+    cancel_event: Optional[Any] = None,
+) -> str:
+    """单独对 Unity 游戏安装、热切换或移除通用对象/字段检查器，并维护 zh_patch_manifest.json。"""
+    eng, _detail, resolved_root = resolve_game_engine(game_dir)
+    if eng != "unity":
+        raise RuntimeError(f"当前目录识别为 {eng}，并非 Unity 游戏，无法应用 Unity 检查器插件。")
+
+    running_exes = find_running_game_exes(resolved_root)
+    if running_exes:
+        raise RuntimeError(
+            f"检测到游戏主程序正在运行（{', '.join(running_exes)}），请先关闭游戏后再切换或移除检查器插件。"
+        )
+
+    from .unity_runtime import apply_unity_inspector_plugin
+
+    game_root = resolved_root
+    manifest_path = os.path.join(game_root, "zh_patch_manifest.json")
+    old_created: List[str] = []
+    old_baks: List[Tuple[str, str]] = []
+    old_inspector: List[str] = []
+    if os.path.isfile(manifest_path):
+        try:
+            with open(manifest_path, "r", encoding="utf-8") as mf:
+                old_mf = json.load(mf)
+            old_created = list(old_mf.get("created_files") or [])
+            old_inspector = list(old_mf.get("inspector_files") or [])
+            old_baks = [tuple(x) for x in (old_mf.get("backups") or []) if isinstance(x, (list, tuple)) and len(x) == 2]  # type: ignore[misc]
+        except Exception:
+            pass
+
+    installed_label, created_rel, removed_rel, notes = apply_unity_inspector_plugin(
+        game_root,
+        mode=mode,
+        ensure_bepinex=ensure_bepinex,
+        previous_files=old_inspector,
+        cache_dir=unity_cache_dir,
+        log_cb=log_cb,
+        progress_cb=progress_cb,
+        cancel_event=cancel_event,
+    )
+
+    removed_norm = {os.path.normcase(os.path.normpath(r)) for r in removed_rel}
+    merged_created = [
+        x for x in old_created if os.path.normcase(os.path.normpath(str(x))) not in removed_norm
+    ]
+    for cf in created_rel:
+        if cf not in merged_created:
+            merged_created.append(cf)
+
+    if merged_created or old_baks:
+        with open(manifest_path, "w", encoding="utf-8") as mf:
+            json.dump(
+                {
+                    "engine": "unity",
+                    "created_files": merged_created,
+                    "inspector_files": list(created_rel) if mode != "none" else [],
+                    "backups": old_baks,
+                },
+                mf,
+                ensure_ascii=False,
+                indent=2,
+            )
+
+    note_str = f"（{'；'.join(notes)}）" if notes else ""
+    if mode == "none":
+        if removed_rel:
+            return f"已从 {game_root} 移除 Unity 检查器插件（清理 {len(removed_rel)} 个文件）。"
+        return f"{game_root} 中未检测到已安装的 Unity 检查器插件。"
+    return f"已在 {game_root} 启用 Unity 检查器：{installed_label}{note_str}"
+
+
 def uninstall_patch_from_game(game_dir: str) -> Tuple[str, str]:
     """纯 Python 安全卸载游戏目录中的中文补丁（绝不执行外部 .bat，完整支持非 ASCII 路径与上下层自动寻根）。"""
     engine, target, resolved_root = resolve_game_engine(game_dir)
@@ -2534,7 +2700,14 @@ def uninstall_patch_from_game(game_dir: str) -> Tuple[str, str]:
             removed.append(os.path.basename(p))
 
     if engine == "renpy":
-        for rel in ("z_zh_patch.rpy", "z_zh_patch.rpyc", "zh_patch.json", os.path.join("fonts", "zh_font.ttf")):
+        for rel in (
+            "z_zh_patch.rpy",
+            "z_zh_patch.rpyc",
+            "zh_patch.json",
+            RENPY_CHEAT_BOX_FILENAME,
+            RENPY_CHEAT_BOX_FILENAME + "c",
+            os.path.join("fonts", "zh_font.ttf"),
+        ):
             full = _safe_join_within(target, rel)
             if full:
                 _safe_rm(full)
@@ -2639,13 +2812,13 @@ def uninstall_patch_from_game(game_dir: str) -> Tuple[str, str]:
             with open(html_path, "r", encoding="utf-8", errors="replace") as f:
                 html_src = f.read()
             block_re = re.compile(re.escape(PATCH_TAG_START) + r".*?" + re.escape(PATCH_TAG_END), re.S)
-            cleaned = block_re.sub("", html_src)
+            cleaned = strip_cheat_box_from_html(block_re.sub("", html_src))
             if cleaned != html_src:
                 with open(html_path, "w", encoding="utf-8") as f:
                     f.write(cleaned)
                 restored_html = True
 
-    for rel in ("zh_patch.json", "zh_patch_nwjs.js"):
+    for rel in ("zh_patch.json", "zh_patch_nwjs.js", CHEAT_BOX_JS_FILENAME):
         full = _safe_join_within(html_dir, rel)
         if full:
             _safe_rm(full)

@@ -112,6 +112,47 @@ UNITY_RUNTIME_CATALOG: Dict[str, Dict[str, object]] = {
             "https://gh-proxy.com/https://github.com/ManlyMarco/UniversalUnityDemosaics/releases/download/v1.7/UniversalUnityDemosaics_BepInEx6_IL2CPP_net6_v1.7.zip",
         ],
     },
+    # 可选第三方通用字段检查器插件（GPL-3.0 独立上游发行包，不内嵌仓库或 EXE，仅按用户选择从官方源 SHA-256 校验拉取）
+    "inspector_rue_mono": {
+        "filename": "RuntimeUnityEditor.Bepin5_v6.3.2.2.zip",
+        "sha256": "3b0f91e27ba75ced95c91550d78c31acb140be97a9efffa746469dae6fa7c582",
+        "label": "RuntimeUnityEditor v6.3.2.2 (BepInEx 5 / Mono)",
+        "urls": [
+            "https://github.com/ManlyMarco/RuntimeUnityEditor/releases/download/v6.3.2.2/RuntimeUnityEditor.Bepin5_v6.3.2.2.zip",
+            "https://ghfast.top/https://github.com/ManlyMarco/RuntimeUnityEditor/releases/download/v6.3.2.2/RuntimeUnityEditor.Bepin5_v6.3.2.2.zip",
+            "https://gh-proxy.com/https://github.com/ManlyMarco/RuntimeUnityEditor/releases/download/v6.3.2.2/RuntimeUnityEditor.Bepin5_v6.3.2.2.zip",
+        ],
+    },
+    "inspector_rue_il2cpp": {
+        "filename": "RuntimeUnityEditor.Bepin6.IL2CPP_v6.3.2.2.zip",
+        "sha256": "8254714adbffd2b1be87deef7ac530fa55d2fa99d4440118b2ee91568683ef3b",
+        "label": "RuntimeUnityEditor v6.3.2.2 (BepInEx 6 / IL2CPP)",
+        "urls": [
+            "https://github.com/ManlyMarco/RuntimeUnityEditor/releases/download/v6.3.2.2/RuntimeUnityEditor.Bepin6.IL2CPP_v6.3.2.2.zip",
+            "https://ghfast.top/https://github.com/ManlyMarco/RuntimeUnityEditor/releases/download/v6.3.2.2/RuntimeUnityEditor.Bepin6.IL2CPP_v6.3.2.2.zip",
+            "https://gh-proxy.com/https://github.com/ManlyMarco/RuntimeUnityEditor/releases/download/v6.3.2.2/RuntimeUnityEditor.Bepin6.IL2CPP_v6.3.2.2.zip",
+        ],
+    },
+    "inspector_ue_mono": {
+        "filename": "UnityExplorer.BepInEx5.Mono.zip",
+        "sha256": "42d30d01ec01e3e9a36fa6e925849453c8f30783bc8d95322c4e25e3a3e2767a",
+        "label": "UnityExplorer v4.13.6 (BepInEx 5 / Mono)",
+        "urls": [
+            "https://github.com/yukieiji/UnityExplorer/releases/download/v4.13.6/UnityExplorer.BepInEx5.Mono.zip",
+            "https://ghfast.top/https://github.com/yukieiji/UnityExplorer/releases/download/v4.13.6/UnityExplorer.BepInEx5.Mono.zip",
+            "https://gh-proxy.com/https://github.com/yukieiji/UnityExplorer/releases/download/v4.13.6/UnityExplorer.BepInEx5.Mono.zip",
+        ],
+    },
+    "inspector_ue_il2cpp": {
+        "filename": "UnityExplorer.BepInEx.Unity.IL2CPP.CoreCLR.zip",
+        "sha256": "dee2c456c0120ca90a0db9d677abe710b082ad1dd5c1004e956dc545230ece95",
+        "label": "UnityExplorer v4.13.6 (BepInEx 6 / IL2CPP CoreCLR)",
+        "urls": [
+            "https://github.com/yukieiji/UnityExplorer/releases/download/v4.13.6/UnityExplorer.BepInEx.Unity.IL2CPP.CoreCLR.zip",
+            "https://ghfast.top/https://github.com/yukieiji/UnityExplorer/releases/download/v4.13.6/UnityExplorer.BepInEx.Unity.IL2CPP.CoreCLR.zip",
+            "https://gh-proxy.com/https://github.com/yukieiji/UnityExplorer/releases/download/v4.13.6/UnityExplorer.BepInEx.Unity.IL2CPP.CoreCLR.zip",
+        ],
+    },
 }
 
 # 可选 Unity 实时渲染去码模式（(mode_key, GUI 展示文案, Mono 对应 DLL 列表)）
@@ -141,6 +182,15 @@ ALL_DEMOSAIC_DLLS: Tuple[str, ...] = (
     "DumbTypeDemosaic.dll",
     IL2CPP_DEMOSAIC_DLL,
 )
+
+# 可选 Unity 通用对象/字段检查器模式（GPL-3.0 外部按需桥接，绝不内置 GPL 二进制）
+UNITY_INSPECTOR_MODES: Tuple[Tuple[str, str], ...] = (
+    ("none", "不安装（关闭）"),
+    ("runtime_unity_editor", "RuntimeUnityEditor 轻量检查器 (~710 KB)"),
+    ("unity_explorer", "UnityExplorer 高级检查器 (IL2CPP强搜索 ~3.4 MB)"),
+)
+UNITY_INSPECTOR_LABEL_BY_KEY: Dict[str, str] = dict(UNITY_INSPECTOR_MODES)
+UNITY_INSPECTOR_KEY_BY_LABEL: Dict[str, str] = {lbl: k for k, lbl in UNITY_INSPECTOR_MODES}
 
 
 @dataclass
@@ -914,4 +964,157 @@ def apply_unity_demosaic_plugin(
     emit(f"[Unity去码] 已部署 ({profile.backend.upper()}): {', '.join(installed_dlls)}")
     notes.append("仅对实时渲染马赛克层有效（写死在 2D 原图的马赛克无效）；若画面异常请切换其他模式或选「不安装」移除")
     return installed_dlls, created_rel, removed_rel, notes
+
+
+# ============================================================================
+# 6. 可选 Unity 通用对象/字段检查器桥接（RuntimeUnityEditor / UnityExplorer）
+# ============================================================================
+def detect_installed_unity_inspector(game_dir: str) -> str:
+    """检测目标 Unity 游戏 BepInEx/plugins 下已安装的通用检查器类型。"""
+    plugins_dir = os.path.join(os.path.abspath(game_dir), "BepInEx", "plugins")
+    if not os.path.isdir(plugins_dir):
+        return "none"
+    for _root, dir_names, file_names in os.walk(plugins_dir):
+        for nm in list(dir_names) + list(file_names):
+            low = nm.lower()
+            if "unityexplorer" in low:
+                return "unity_explorer"
+            if "runtimeunityeditor" in low:
+                return "runtime_unity_editor"
+    return "none"
+
+
+def _safe_extract_inspector_zip(zip_path: str, game_root: str) -> List[str]:
+    """智能识别检查器压缩包根目录结构并防路径穿越解压，返回相对 game_root 的新增文件列表。"""
+    created: List[str] = []
+    game_real = os.path.realpath(game_root)
+    with zipfile.ZipFile(zip_path, "r") as zf:
+        file_infos = [info for info in zf.infolist() if not info.is_dir()]
+        norm_names = [info.filename.replace("\\", "/").lstrip("/") for info in file_infos]
+        if any(n.lower().startswith("bepinex/") for n in norm_names):
+            target_base = game_root
+        elif any(n.lower().startswith("plugins/") for n in norm_names):
+            target_base = os.path.join(game_root, "BepInEx")
+        else:
+            target_base = os.path.join(game_root, "BepInEx", "plugins", "LGT_UnityInspector")
+
+        target_real = os.path.realpath(target_base)
+        for info, rel in zip(file_infos, norm_names):
+            parts = [p for p in rel.split("/") if p]
+            if not parts or ".." in parts:
+                continue
+            dst_abs = os.path.realpath(os.path.join(target_base, *parts))
+            if os.path.commonpath([target_real, dst_abs]) != target_real:
+                continue
+            if os.path.commonpath([game_real, dst_abs]) != game_real:
+                continue
+            os.makedirs(os.path.dirname(dst_abs), exist_ok=True)
+            existed = os.path.exists(dst_abs)
+            with zf.open(info, "r") as src, open(dst_abs, "wb") as out_f:
+                shutil.copyfileobj(src, out_f)
+            if not existed:
+                created.append(os.path.relpath(dst_abs, game_root))
+    return created
+
+
+def apply_unity_inspector_plugin(
+    game_dir: str,
+    mode: str = "none",
+    ensure_bepinex: bool = True,
+    previous_files: Optional[Iterable[str]] = None,
+    cache_dir: Optional[str] = None,
+    log_cb: Optional[Callable[[str], None]] = None,
+    progress_cb: Optional[Callable[[float, str], None]] = None,
+    cancel_event: Optional[threading.Event] = None,
+) -> Tuple[str, List[str], List[str], List[str]]:
+    """按所选模式在 Unity 游戏中安装、热切换或移除通用字段检查器插件。
+
+    返回: (installed_label, created_rel_files, removed_rel_files, notes)
+    """
+    if mode not in UNITY_INSPECTOR_LABEL_BY_KEY:
+        raise ValueError(f"不支持的 Unity 检查器模式: {mode}")
+
+    profile = inspect_unity_game(game_dir)
+    game_root = profile.game_root
+    game_real = os.path.realpath(game_root)
+    plugins_dir = os.path.join(game_root, "BepInEx", "plugins")
+
+    created_rel: List[str] = []
+    removed_rel: List[str] = []
+    notes: List[str] = []
+
+    def emit(m: str):
+        if log_cb:
+            log_cb(m)
+
+    # 先清理此前清单登记的检查器文件与已知检查器子目录（绝不触碰 XUnity / 去码 / 玩家原有 Mod）
+    if previous_files:
+        for rel in previous_files:
+            full = os.path.realpath(os.path.join(game_root, str(rel)))
+            if os.path.commonpath([game_real, full]) != game_real:
+                continue
+            if os.path.isfile(full):
+                try:
+                    os.remove(full)
+                    removed_rel.append(os.path.relpath(full, game_root))
+                except OSError:
+                    pass
+    if os.path.isdir(plugins_dir):
+        for entry in list(os.listdir(plugins_dir)):
+            low = entry.lower()
+            if not (
+                low.startswith("runtimeunityeditor")
+                or low.startswith("sinai-dev-unityexplorer")
+                or low.startswith("unityexplorer")
+                or low == "lgt_unityinspector"
+            ):
+                continue
+            full = os.path.join(plugins_dir, entry)
+            if os.path.isdir(full):
+                for r, _ds, fs in os.walk(full):
+                    for fn in fs:
+                        removed_rel.append(os.path.relpath(os.path.join(r, fn), game_root))
+                shutil.rmtree(full, ignore_errors=True)
+            elif os.path.isfile(full):
+                try:
+                    os.remove(full)
+                    removed_rel.append(os.path.relpath(full, game_root))
+                except OSError:
+                    pass
+
+    removed_rel = list(dict.fromkeys(removed_rel))
+    if mode == "none":
+        if removed_rel:
+            emit(f"[Unity检查器] 已移除原有检查器（清理 {len(removed_rel)} 个文件）")
+        else:
+            emit("[Unity检查器] 当前未安装检查器，无需清理。")
+        return "", created_rel, removed_rel, notes
+
+    if ensure_bepinex and profile.is_full_game_dir and not profile.has_bepinex:
+        bep_key = f"bepinex_{profile.backend}_{profile.arch}"
+        bep_zip = ensure_runtime_zip(
+            bep_key, cache_dir=cache_dir, log_cb=log_cb, progress_cb=progress_cb, cancel_event=cancel_event
+        )
+        new_bep = safe_extract_zip_tracked(bep_zip, game_root, overwrite_existing=False)
+        created_rel.extend(new_bep)
+        notes.append(f"已自动补齐 BepInEx ({profile.backend.upper()}/{profile.arch})")
+
+    os.makedirs(plugins_dir, exist_ok=True)
+    if mode == "runtime_unity_editor":
+        pkg_key = "inspector_rue_il2cpp" if profile.backend == "il2cpp" else "inspector_rue_mono"
+        hotkey_tip = "游戏内按 F12 呼出 RuntimeUnityEditor"
+    else:
+        pkg_key = "inspector_ue_il2cpp" if profile.backend == "il2cpp" else "inspector_ue_mono"
+        hotkey_tip = "游戏内按 F7 呼出 UnityExplorer"
+
+    ins_zip = ensure_runtime_zip(
+        pkg_key, cache_dir=cache_dir, log_cb=log_cb, progress_cb=progress_cb, cancel_event=cancel_event
+    )
+    ins_files = _safe_extract_inspector_zip(ins_zip, game_root)
+    created_rel.extend(ins_files)
+    installed_label = str(UNITY_RUNTIME_CATALOG[pkg_key]["label"])
+
+    emit(f"[Unity检查器] 已部署 {installed_label}（{len(ins_files)} 个文件）")
+    notes.append(f"{hotkey_tip}（GPL-3.0 外部按需桥接；为通用对象/字段检查器，需按类名或字段名定位数值）")
+    return installed_label, created_rel, removed_rel, notes
 

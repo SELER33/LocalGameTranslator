@@ -247,6 +247,41 @@ def compute_fitted_window_size(
     return int(fit_w), int(fit_h)
 
 
+def _measure_min_horizontal_width(widget: tk.Misc) -> int:
+    """递归测量容器内所有横向 pack 行的最小总宽度，防止高 DPI 下按钮折叠或裁切。"""
+    max_w = 0
+    try:
+        children = widget.winfo_children()
+    except Exception:
+        return 0
+    row_sum = 0
+    horiz_count = 0
+    for child in children:
+        try:
+            if child.winfo_manager() == "pack":
+                info = child.pack_info()
+                if str(info.get("side", "")) in ("left", "right"):
+                    horiz_count += 1
+                    padx = info.get("padx", 0)
+                    if isinstance(padx, (tuple, list)):
+                        px_total = sum(int(float(p)) for p in padx)
+                    else:
+                        try:
+                            px_total = sum(int(float(p)) for p in str(padx).split())
+                        except Exception:
+                            px_total = 0
+                    row_sum += int(child.winfo_reqwidth()) + max(8, px_total)
+        except Exception:
+            pass
+        if isinstance(child, (ttk.Frame, tk.Frame, ttk.LabelFrame, ttk.Notebook)):
+            sub_w = _measure_min_horizontal_width(child)
+            if sub_w > max_w:
+                max_w = sub_w
+    if horiz_count >= 2 and row_sum > max_w:
+        max_w = row_sum
+    return max_w
+
+
 def get_app_icon_path() -> str | None:
     """定位随程序内置的 Windows 多分辨率应用图标（30_src/assets/app_icon.ico）。"""
     cand = os.path.join(os.path.dirname(os.path.abspath(__file__)), "assets", "app_icon.ico")
@@ -273,7 +308,7 @@ def _apply_app_icon(root: tk.Tk) -> bool:
 class TranslatorApp:
     def __init__(self, root: tk.Tk):
         self.root = root
-        self.root.title("LocalGameTranslator  2.1.0    |    本地游戏翻译")
+        self.root.title("LocalGameTranslator  2.1.1    |    本地游戏翻译")
         _apply_app_icon(self.root)
         self.root.geometry("1080x760")
         self.root.minsize(820, 650)
@@ -284,6 +319,15 @@ class TranslatorApp:
         self.is_busy = False
         self._manage_click_count = 0
         self._manage_reset_job = None
+        self._detected_generic_loc = False
+        self._generic_loc_win: tk.Toplevel | None = None
+        self._generic_loc_state: dict[str, str] = {
+            "dir": "",
+            "extracted_json": "",
+            "loc_map": "",
+            "zh_json": "",
+        }
+        self._generic_loc_widgets: dict[str, object] = {}
 
         # 确保基础目录与配置文件先展开到位
         ensure_base_structure()
@@ -303,16 +347,34 @@ class TranslatorApp:
         scr_w = self.root.winfo_screenwidth()
         scr_h = self.root.winfo_screenheight()
 
+        try:
+            dpi_scale = max(1.0, float(self.root.winfo_fpixels("1i")) / 96.0)
+        except Exception:
+            dpi_scale = 1.0
+        pages = getattr(self, "_pages", ())
+        max_page_row_w = max((_measure_min_horizontal_width(p) for p in pages), default=0)
+        sidebar = getattr(self, "_sidebar", None)
+        sidebar_w = int(sidebar.winfo_reqwidth()) if sidebar is not None else int(round(190 * dpi_scale))
+
         cur_min_w, cur_min_h = self.root.minsize()
-        base_w = max(980, int(750 * self.root.winfo_fpixels("1i") / 96), req_w + 36, cur_min_w if grow_only else 0)
-        base_h = max(680, req_h + 24, cur_min_h if grow_only else 0)
+        base_w = max(
+            int(round(1040 * dpi_scale)),
+            req_w + int(round(48 * dpi_scale)),
+            sidebar_w + max_page_row_w + int(round(72 * dpi_scale)),
+            cur_min_w if grow_only else 0,
+        )
+        base_h = max(
+            int(round(700 * dpi_scale)),
+            req_h + int(round(32 * dpi_scale)),
+            cur_min_h if grow_only else 0,
+        )
         min_w = min(base_w, max(800, scr_w - 40))
         min_h = min(base_h, max(600, scr_h - 60))
 
         self.root.minsize(min_w, min_h)
         if not grow_only:
-            init_w = min(max(min_w, 1060), max(800, scr_w - 40))
-            init_h = min(max(min_h, 760), max(600, scr_h - 60))
+            init_w = min(max(min_w, int(round(1080 * dpi_scale))), max(800, scr_w - 40))
+            init_h = min(max(min_h, int(round(760 * dpi_scale))), max(600, scr_h - 60))
             self.root.geometry(f"{init_w}x{init_h}")
         else:
             cur_w = self.root.winfo_width()
@@ -323,13 +385,22 @@ class TranslatorApp:
     def _fit_dialog_window(self, win: tk.Toplevel, min_w: int, min_h: int, grow_only: bool = False):
         """在弹窗控件布局完成或动态文本变长时，按当前系统 DPI 实际渲染尺寸自动撑开，防止文字与按钮被裁切。"""
         win.update_idletasks()
+        try:
+            dpi_scale = max(1.0, float(win.winfo_fpixels("1i")) / 96.0)
+        except Exception:
+            dpi_scale = 1.0
+        scale = dpi_scale if dpi_scale > 1.05 else 1.0
+        row_w = _measure_min_horizontal_width(win)
+        eff_req_w = max(win.winfo_reqwidth(), row_w + int(round(48 * scale)))
         fit_w, fit_h = compute_fitted_window_size(
-            win.winfo_reqwidth(),
+            eff_req_w,
             win.winfo_reqheight(),
             win.winfo_screenwidth(),
             win.winfo_screenheight(),
-            min_w=min_w,
-            min_h=min_h,
+            min_w=int(round(min_w * scale)),
+            min_h=int(round(min_h * scale)),
+            pad_w=int(round(48 * scale)),
+            pad_h=int(round(36 * scale)),
         )
         if grow_only:
             max_w = max(480, win.winfo_screenwidth() - 60)
@@ -432,11 +503,11 @@ class TranslatorApp:
             self._actions.append(box)
             return box
 
-        sidebar = ttk.Frame(self.root, style="Rail.TFrame", padding=(10, 18))
+        self._sidebar = sidebar = ttk.Frame(self.root, style="Rail.TFrame", padding=(10, 18))
         sidebar.pack(side="left", fill="y")
         ttk.Label(sidebar, text="游戏翻译", style="Brand.TLabel", font=(face, 14, "bold")).pack(anchor="w", padx=12)
         ttk.Label(sidebar, text="LocalGameTranslator", style="Rail.TLabel").pack(anchor="w", padx=12)
-        ttk.Label(sidebar, text="v2.1.0", style="Rail.TLabel").pack(anchor="w", padx=12, pady=(2, 20))
+        ttk.Label(sidebar, text="v2.1.1", style="Rail.TLabel").pack(anchor="w", padx=12, pady=(2, 20))
         main = ttk.Frame(self.root, padding=(22, 14, 22, 12))
         main.pack(side="left", fill="both", expand=True)
         header = row(main)
@@ -530,8 +601,25 @@ class TranslatorApp:
             field = entry(page, self.game_dir_var, self._browse_game_dir, "选择文件夹")
             if page is game:
                 self._game_field = field
-            ttk.Label(page, textvariable=self.engine_hint_var, style="Sub.TLabel",
-                      wraplength=630).pack(anchor="w", pady=(5, 0))
+            hint_lbl = ttk.Label(page, textvariable=self.engine_hint_var, style="Sub.TLabel",
+                                 wraplength=630)
+            hint_lbl.pack(anchor="w", pady=(5, 0))
+            if page is game:
+                self._game_hint_lbl = hint_lbl
+                self._generic_jump_row = ttk.Frame(game)
+                self.btn_jump_generic = ttk.Button(
+                    self._generic_jump_row,
+                    text="进入小众引擎翻译窗口 (04 游戏工具)...",
+                    style="Primary.TButton",
+                    cursor="hand2",
+                    command=self._jump_to_generic_loc,
+                )
+                self.btn_jump_generic.pack(side="left", padx=(0, 8))
+                ttk.Label(
+                    self._generic_jump_row,
+                    text="已检测到通用明文/语言包，点此直接切换并打开处理窗口",
+                    style="Sub.TLabel",
+                ).pack(side="left")
             rule(page)
         caption(game, "提取与翻译")
         actions = row(game)
@@ -1176,10 +1264,33 @@ class TranslatorApp:
             self.root.after_cancel(self._detect_job)
         self._detect_job = self.root.after(240, self._inspect_selected_game)
 
+    def _jump_to_generic_loc(self):
+        """从 01 游戏汉化直接切换到 04 游戏工具并打开通用明文 / 语言包窗口。"""
+        self._show_page(3)
+        self._open_generic_loc_dialog()
+
+    def _set_generic_jump_visible(self, visible: bool):
+        self._detected_generic_loc = visible
+        jump_row = getattr(self, "_generic_jump_row", None)
+        hint_lbl = getattr(self, "_game_hint_lbl", None)
+        if jump_row is None:
+            return
+        if visible:
+            if not jump_row.winfo_manager():
+                if hint_lbl is not None:
+                    jump_row.pack(fill="x", pady=(6, 0), after=hint_lbl)
+                else:
+                    jump_row.pack(fill="x", pady=(6, 0))
+            self._apply_min_window_size(grow_only=True)
+        else:
+            if jump_row.winfo_manager():
+                jump_row.pack_forget()
+
     def _inspect_selected_game(self):
         self._detect_job = None
         d = self.game_dir_var.get().strip()
         if not d or not os.path.isdir(d):
+            self._set_generic_jump_visible(False)
             self._set_unity_controls_enabled(True)
             self.engine_hint_var.set("支持 Ren'Py / RPGM MV&MZ&Ace / Kirikiri / Tyrano / Twine / Wolf / Unity(XUnity)")
             return
@@ -1210,6 +1321,7 @@ class TranslatorApp:
             "unity": "Unity (BepInEx + XUnity)",
         }
         if ext_eng == "unity" or patch_eng == "unity":
+            self._set_generic_jump_visible(False)
             self._set_unity_controls_enabled(True)
             try:
                 up = inspect_unity_game(resolved_dir)
@@ -1226,11 +1338,13 @@ class TranslatorApp:
             except Exception:
                 pass
         if ext_eng and patch_eng:
+            self._set_generic_jump_visible(False)
             self._set_unity_controls_enabled(False)
             self.engine_hint_var.set(
                 f"已识别: {eng_labels.get(ext_eng, ext_eng)}{auto_note} — 支持全流程自动汉化（原文提取 + 翻译 + 无损补丁）"
             )
         elif patch_eng:
+            self._set_generic_jump_visible(False)
             self._set_unity_controls_enabled(False)
             rel = os.path.relpath(target, resolved_dir) if os.path.isfile(target) else os.path.basename(target)
             self.engine_hint_var.set(
@@ -1239,12 +1353,15 @@ class TranslatorApp:
         else:
             self._set_unity_controls_enabled(True)
             if "未解压的压缩包" in (ext_err + patch_err):
+                self._set_generic_jump_visible(False)
                 self.engine_hint_var.set("提示：检测到目录内含未解压的压缩包（.zip/.rar/.7z），请先解压后再选择游戏根目录")
             else:
                 gl = inspect_generic_loc_dir(d)
                 if gl.supported:
-                    self.engine_hint_var.set(f"{gl.summary} — 可前往「04 游戏工具 → 通用明文 / 语言包工具...」提取与回填")
+                    self.engine_hint_var.set(f"{gl.summary} — 可直接点击下方按钮前往小众引擎翻译窗口")
+                    self._set_generic_jump_visible(True)
                 else:
+                    self._set_generic_jump_visible(False)
                     self.engine_hint_var.set("未识别为已知引擎目录，请确认选择了游戏根目录")
 
     # -------------------- 动作 1：基地车展开部署 --------------------
@@ -1328,6 +1445,14 @@ class TranslatorApp:
         threading.Thread(target=_worker, daemon=True).start()
 
     # -------------------- 动作 3：开始全量翻译（支持可选全自动汉化模式） --------------------
+    def _is_generic_loc_only(self, game_dir: str) -> bool:
+        try:
+            resolve_extractable_game_dir(game_dir)
+            return False
+        except Exception:
+            pass
+        return inspect_generic_loc_dir(game_dir).supported
+
     def _start_extract_only(self):
         if self.is_busy:
             return
@@ -1337,6 +1462,9 @@ class TranslatorApp:
             game_dir = self.game_dir_var.get().strip()
             if not game_dir or not os.path.isdir(game_dir):
                 return
+        if self._is_generic_loc_only(game_dir):
+            self._jump_to_generic_loc()
+            return
         self._set_busy(True, "extract")
         self._set_progress(0.0, "正在从游戏目录直接提取原文...")
 
@@ -1391,14 +1519,20 @@ class TranslatorApp:
         """全自动流水线：从游戏目录提取原文 -> 本地/混合高速翻译 -> 自动安装无损中文补丁。"""
         if self.is_busy:
             return
+        game_dir = self.game_dir_var.get().strip()
+        if game_dir and os.path.isdir(game_dir) and self._is_generic_loc_only(game_dir):
+            self._jump_to_generic_loc()
+            return
         if not self._check_backend_ready():
             return
-        game_dir = self.game_dir_var.get().strip()
         if not game_dir or not os.path.isdir(game_dir):
             self._browse_game_dir()
             game_dir = self.game_dir_var.get().strip()
             if not game_dir or not os.path.isdir(game_dir):
                 return
+        if self._is_generic_loc_only(game_dir):
+            self._jump_to_generic_loc()
+            return
         self._launch_translation_job(src_path=None, oneclick_game_dir=game_dir)
 
     def _start_translate(self):
@@ -1414,7 +1548,7 @@ class TranslatorApp:
                 return
         self._launch_translation_job(src_path=src_path, oneclick_game_dir=None)
 
-    def _launch_translation_job(self, src_path: str | None, oneclick_game_dir: str | None):
+    def _launch_translation_job(self, src_path: str | None, oneclick_game_dir: str | None, on_complete_cb=None):
         _, _, model_rel = check_ready()
         self.cancel_event.clear()
         self._set_busy(True, "translate")
@@ -1673,19 +1807,22 @@ class TranslatorApp:
                         ),
                     )
                 else:
-                    if cfg.auto_build_patch and cfg.auto_build_patch != "none":
+                    if cfg.auto_build_patch and cfg.auto_build_patch != "none" and on_complete_cb is None:
                         pkgs = build_patches_for_output(out_path, engine=cfg.auto_build_patch)
                         for p in pkgs:
                             self._log(f"[补丁包] 已自动生成便携补丁包: {p}")
                     self._log(f"[完成] 译文已保存: {out_path}（累计 {changed:,} 条，耗时 {elapsed:.1f}s）")
                     self._set_progress(100.0, f"翻译完成！累计 {changed:,} 条，耗时 {elapsed:.1f}s")
-                    self.root.after(
-                        0,
-                        lambda: messagebox.showinfo(
-                            "翻译完成",
-                            f"已翻译 {changed:,} 条，耗时 {elapsed:.1f} 秒。\n输出位置：{out_path}\n\n现在可在「游戏汉化」直接安装中文补丁，或将译文导入 MTool 使用！",
-                        ),
-                    )
+                    if on_complete_cb is not None:
+                        self.root.after(0, lambda p=out_path: on_complete_cb(p))
+                    else:
+                        self.root.after(
+                            0,
+                            lambda: messagebox.showinfo(
+                                "翻译完成",
+                                f"已翻译 {changed:,} 条，耗时 {elapsed:.1f} 秒。\n输出位置：{out_path}\n\n现在可在「游戏汉化」直接安装中文补丁，或将译文导入 MTool 使用！",
+                            ),
+                        )
             except Exception as e:
                 self._log(f"[翻译失败] {e}")
                 self._set_progress(0.0, f"出错: {e}")
@@ -2823,28 +2960,48 @@ class TranslatorApp:
         self._fit_dialog_window(win, min_w=700, min_h=520)
 
     def _open_generic_loc_dialog(self):
-        """通用明文 / 语言包翻译工具（小众与自研游戏引擎 Phase 1）。"""
+        """通用明文 / 语言包翻译工具（非模态单例，留在原处等待译文回传，小众与自研游戏引擎 Phase 1）。"""
+        existing = getattr(self, "_generic_loc_win", None)
+        if existing is not None:
+            try:
+                if existing.winfo_exists():
+                    cur_gd = self.game_dir_var.get().strip()
+                    w_dir = self._generic_loc_widgets.get("dir_var")
+                    if cur_gd and w_dir is not None and w_dir.get().strip() != cur_gd:
+                        w_dir.set(cur_gd)
+                        refresh_fn = self._generic_loc_widgets.get("refresh_info")
+                        if callable(refresh_fn):
+                            refresh_fn()
+                    existing.deiconify()
+                    existing.lift()
+                    existing.focus_force()
+                    return existing
+            except Exception:
+                pass
+
         win = tk.Toplevel(self.root)
+        self._generic_loc_win = win
         win.title("通用明文 / 语言包工具（Phase 1 · 小众 / 自研引擎）")
         win.transient(self.root)
-        win.grab_set()
         style_dark_toplevel(win)
 
-        wrap_w = min(680, max(520, win.winfo_screenwidth() - 180))
+        wrap_w = min(760, max(560, win.winfo_screenwidth() - 180))
         frm = ttk.Frame(win, padding=14)
         frm.pack(fill=tk.BOTH, expand=True)
 
         btns = ttk.Frame(frm)
-        btns.pack(side=tk.BOTTOM, fill=tk.X, pady=(10, 0))
+        btns.pack(side=tk.BOTTOM, fill=tk.X, pady=(12, 0))
 
-        dir_var = tk.StringVar(value=self.game_dir_var.get().strip())
+        saved = self._generic_loc_state
+        init_dir = self.game_dir_var.get().strip() or saved.get("dir", "")
+        dir_var = tk.StringVar(value=init_dir)
         info_var = tk.StringVar(value="请选择游戏根目录或明文语言包目录")
         excl_var = tk.StringVar(value=", ".join(DEFAULT_EXCLUDE_NAMES))
-        zh_var = tk.StringVar(value="")
-        map_var = tk.StringVar(value="")
+        zh_var = tk.StringVar(value=saved.get("zh_json", ""))
+        map_var = tk.StringVar(value=saved.get("loc_map", ""))
         mode_var = tk.StringVar(value="zip")
         update_mf_var = tk.BooleanVar(value=True)
-        st_var = tk.StringVar(value="就绪")
+        st_var = tk.StringVar(value="就绪：提取后本窗口将留在原处，可直接点击「2. 立即翻译」等待 .zh.json 自动回传。")
 
         def _refresh_info(*_args):
             d = dir_var.get().strip()
@@ -2867,6 +3024,8 @@ class TranslatorApp:
             d = filedialog.askdirectory(parent=win, title="选择游戏根目录或明文语言包目录")
             if d:
                 dir_var.set(d)
+                self.game_dir_var.set(d)
+                saved["dir"] = d
                 _refresh_info()
 
         ttk.Button(r1, text="浏览...", command=_browse_dir).pack(side=tk.LEFT)
@@ -2894,11 +3053,13 @@ class TranslatorApp:
             )
             if p:
                 zh_var.set(p)
+                saved["zh_json"] = p
                 if not map_var.get().strip():
                     stem = os.path.basename(p).replace(".zh.json", ".json")
                     guess = os.path.join(INPUT_DIR, stem + ".loc_map.json")
                     if os.path.isfile(guess):
                         map_var.set(guess)
+                        saved["loc_map"] = guess
 
         ttk.Button(r3, text="浏览...", command=_browse_zh).pack(side=tk.LEFT)
 
@@ -2916,15 +3077,16 @@ class TranslatorApp:
             )
             if p:
                 map_var.set(p)
+                saved["loc_map"] = p
 
         ttk.Button(r4, text="浏览...", command=_browse_map).pack(side=tk.LEFT)
 
         r5 = ttk.Frame(frm)
         r5.pack(fill=tk.X, pady=(0, 6))
         ttk.Label(r5, text="回填输出模式:", width=15).pack(side=tk.LEFT)
-        ttk.Radiobutton(r5, text="独立中文 .zip（推荐）", variable=mode_var, value="zip").pack(side=tk.LEFT, padx=(4, 10))
-        ttk.Radiobutton(r5, text="独立中文目录", variable=mode_var, value="dir").pack(side=tk.LEFT, padx=(0, 10))
-        ttk.Radiobutton(r5, text="原地覆写（备份 .zh_bak）", variable=mode_var, value="inplace").pack(side=tk.LEFT)
+        ttk.Radiobutton(r5, text="独立 .zip (推荐)", variable=mode_var, value="zip").pack(side=tk.LEFT, padx=(4, 14))
+        ttk.Radiobutton(r5, text="独立目录", variable=mode_var, value="dir").pack(side=tk.LEFT, padx=(0, 14))
+        ttk.Radiobutton(r5, text="原地覆写 (.zh_bak)", variable=mode_var, value="inplace").pack(side=tk.LEFT)
 
         ttk.Checkbutton(
             frm,
@@ -2936,36 +3098,80 @@ class TranslatorApp:
             anchor=tk.W, pady=(0, 6)
         )
 
-        def _do_extract():
+        def _do_extract(silent_ok: bool = False) -> str | None:
             d = dir_var.get().strip()
             if not d or not os.path.isdir(d):
                 messagebox.showwarning("提示", "请先选择有效的游戏目录或语言包目录。", parent=win)
-                return
+                return None
             ex = [x.strip() for x in excl_var.get().split(",") if x.strip()]
             try:
                 res = extract_generic_loc(d, exclude_names=ex, log_cb=self._log)
+                saved.update(
+                    dir=d,
+                    extracted_json=res.out_json_path,
+                    loc_map=res.loc_map_path,
+                )
                 map_var.set(res.loc_map_path)
                 self.input_var.set(res.out_json_path)
-                st_var.set(f"已提取 {res.extracted_count:,} 条去重文本（{res.record_count:,} 处位置），已自动填入「02 文件翻译」")
-                if messagebox.askyesno(
-                    "提取完成",
-                    f"已从 {res.files_scanned} 个文件提取 {res.extracted_count:,} 条原文。\n"
-                    f"输出：{res.out_json_path}\n映射表：{res.loc_map_path}\n\n是否立即前往「02 文件翻译」开始翻译？",
-                    parent=win,
-                ):
-                    win.destroy()
-                    self._show_page(1)
+                st_var.set(
+                    f"提取完成：共 {res.extracted_count:,} 条去重文本（{res.record_count:,} 处位置）。"
+                    "窗口已留在原处，可直接点击「2. 立即翻译」等待译文自动回传，或手动选入 .zh.json 后回填。"
+                )
+                if not silent_ok:
+                    messagebox.showinfo(
+                        "提取完成",
+                        f"已从 {res.files_scanned} 个文件提取 {res.extracted_count:,} 条原文。\n"
+                        f"原文 JSON：{res.out_json_path}\n位置映射表：{res.loc_map_path}\n\n"
+                        "本窗口将保持打开等待译文回传，您可直接点击「2. 立即翻译」。",
+                        parent=win,
+                    )
+                return res.out_json_path
             except Exception as exc:
                 messagebox.showerror("提取失败", str(exc), parent=win)
+                return None
+
+        def _do_translate_inplace():
+            if self.is_busy:
+                messagebox.showinfo("提示", "当前已有任务在运行，请等待结束后再发起翻译。", parent=win)
+                return
+            src_json = saved.get("extracted_json", "")
+            if not src_json or not os.path.isfile(src_json):
+                src_json = _do_extract(silent_ok=True) or ""
+            if not src_json or not os.path.isfile(src_json):
+                return
+            if not self._check_backend_ready():
+                return
+
+            def _on_translated(zh_path: str):
+                saved["zh_json"] = zh_path
+                try:
+                    if win.winfo_exists():
+                        zh_var.set(zh_path)
+                        st_var.set(
+                            f"翻译完成！已自动回传：{os.path.basename(zh_path)}。"
+                            "请点击「3. 生成语言包 / 回填」导出中文语言包。"
+                        )
+                        win.deiconify()
+                        win.lift()
+                        messagebox.showinfo(
+                            "译文已回传",
+                            f"翻译完成并已自动填入：\n{zh_path}\n\n现在点击「3. 生成语言包 / 回填」即可生成中文语言包。",
+                            parent=win,
+                        )
+                except Exception:
+                    pass
+
+            st_var.set("正在主窗口后台执行本地翻译，完成后译文 .zh.json 将自动回传至本窗口...")
+            self._launch_translation_job(src_path=src_json, oneclick_game_dir=None, on_complete_cb=_on_translated)
 
         def _do_rebuild():
             zp = zh_var.get().strip()
             mp = map_var.get().strip()
             if not zp or not os.path.isfile(zp):
-                messagebox.showwarning("提示", "请先选择已翻译的 .zh.json 文件。", parent=win)
+                messagebox.showwarning("提示", "请先翻译或选择已翻译的 .zh.json 文件。", parent=win)
                 return
             if not mp or not os.path.isfile(mp):
-                messagebox.showwarning("提示", "请先选择对应的 .loc_map.json 位置映射表。", parent=win)
+                messagebox.showwarning("提示", "请先提取或选择对应的 .loc_map.json 位置映射表。", parent=win)
                 return
             mode = mode_var.get()
             out_p = None
@@ -3015,24 +3221,46 @@ class TranslatorApp:
             except Exception as exc:
                 messagebox.showwarning("还原失败", str(exc), parent=win)
 
+        def _close_win():
+            self._generic_loc_win = None
+            win.destroy()
+
+        win.protocol("WM_DELETE_WINDOW", _close_win)
+
         def _refit(*_args):
             try:
                 if win.winfo_exists():
-                    self._fit_dialog_window(win, min_w=720, min_h=440, grow_only=True)
+                    self._fit_dialog_window(win, min_w=820, min_h=500, grow_only=True)
             except Exception:
                 pass
 
         info_var.trace_add("write", _refit)
         st_var.trace_add("write", _refit)
 
-        ttk.Button(btns, text="1. 提取原文 JSON", style="Secondary.TButton", command=_do_extract).pack(side=tk.LEFT, padx=(0, 6))
-        ttk.Button(btns, text="2. 生成语言包 / 回填", style="Primary.TButton", command=_do_rebuild).pack(side=tk.LEFT, padx=(0, 6))
-        ttk.Button(btns, text="还原原地备份", style="Danger.TButton", command=_do_restore).pack(side=tk.LEFT)
-        ttk.Button(btns, text="关闭", command=win.destroy).pack(side=tk.RIGHT)
+        btn_ext = ttk.Button(btns, text="1. 提取原文", style="Secondary.TButton", command=_do_extract)
+        btn_ext.pack(side=tk.LEFT, padx=(0, 6))
+        btn_tr = ttk.Button(btns, text="2. 立即翻译", style="Secondary.TButton", command=_do_translate_inplace)
+        btn_tr.pack(side=tk.LEFT, padx=(0, 6))
+        btn_rb = ttk.Button(btns, text="3. 生成语言包 / 回填", style="Primary.TButton", command=_do_rebuild)
+        btn_rb.pack(side=tk.LEFT, padx=(0, 6))
+        btn_rs = ttk.Button(btns, text="还原备份", style="Danger.TButton", command=_do_restore)
+        btn_rs.pack(side=tk.LEFT)
+        ttk.Button(btns, text="关闭", command=_close_win).pack(side=tk.RIGHT)
+
+        self._generic_loc_widgets = {
+            "dir_var": dir_var,
+            "zh_var": zh_var,
+            "map_var": map_var,
+            "st_var": st_var,
+            "do_extract": _do_extract,
+            "btns": btns,
+            "refresh_info": _refresh_info,
+        }
 
         if dir_var.get().strip():
             _refresh_info()
-        self._fit_dialog_window(win, min_w=720, min_h=440)
+        self._fit_dialog_window(win, min_w=820, min_h=500)
+        return win
 
     def _export_patch_pkg(self):
         try:

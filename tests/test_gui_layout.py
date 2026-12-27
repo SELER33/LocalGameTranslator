@@ -246,6 +246,74 @@ class TestDesktopNavigation(unittest.TestCase):
             pick_game.assert_called_once()
             launch.assert_not_called()
 
+    def test_generic_loc_page1_jump_and_stay_in_place(self):
+        import json
+        import shutil
+        import tempfile
+        from unittest.mock import patch
+
+        app = self.app
+        tmp = tempfile.mkdtemp(prefix="ut_gl_gui_")
+        self.addCleanup(shutil.rmtree, tmp, ignore_errors=True)
+        src = os.path.join(tmp, "content", "data", "Localization", "source")
+        os.makedirs(src)
+        with open(os.path.join(src, "strings.json"), "w", encoding="utf-8") as f:
+            json.dump({"ui": {"ok": "Confirm Action"}}, f)
+
+        # 1) Page 1 识别到小众游戏目录后显示直达跳转按钮，并可直接跳至 04 游戏工具 + 打开处理窗口
+        app.game_dir_var.set(tmp)
+        app._inspect_selected_game()
+        self.root.update()
+        self.assertTrue(app._detected_generic_loc)
+        self.assertTrue(app._generic_jump_row.winfo_ismapped())
+
+        with patch.object(gui.messagebox, "showinfo") as m_info:
+            app.btn_jump_generic.invoke()
+            self.root.update()
+            self.assertEqual(app._screen, 3)
+            win = app._generic_loc_win
+            self.assertIsNotNone(win)
+            self.assertTrue(win.winfo_exists())
+            # 非模态单例：不得调用 grab_set，方便查看主窗口翻译进度与日志
+            self.assertIsNone(win.grab_current())
+
+            # 弹窗最小宽度必须能容纳底部全部按钮，防止高 DPI 下折叠/裁切
+            btns_frame = app._generic_loc_widgets["btns"]
+            btn_sum = sum(c.winfo_reqwidth() for c in btns_frame.winfo_children())
+            self.assertGreaterEqual(win.minsize()[0], btn_sum)
+
+            # 提取完成后必须留在原处（仍在第 4 页、弹窗未销毁），等待译文回传
+            fake_json = os.path.join(tmp, "ext.json")
+            fake_map = os.path.join(tmp, "ext.json.loc_map.json")
+            fake_res = types.SimpleNamespace(
+                out_json_path=fake_json,
+                loc_map_path=fake_map,
+                files_scanned=1,
+                extracted_count=1,
+                record_count=1,
+            )
+            with patch.object(gui, "extract_generic_loc", return_value=fake_res):
+                out = app._generic_loc_widgets["do_extract"]()
+            self.root.update()
+            self.assertEqual(out, fake_json)
+            self.assertEqual(app._screen, 3)
+            self.assertTrue(win.winfo_exists())
+            self.assertEqual(app._generic_loc_widgets["map_var"].get(), fake_map)
+            m_info.assert_called_once()
+            win.destroy()
+
+        # 2) 切换为常规内置引擎后，隐藏小众游戏直达按钮
+        rp = os.path.join(tmp, "RenpyGame")
+        os.makedirs(os.path.join(rp, "game"))
+        os.makedirs(os.path.join(rp, "renpy"))
+        with open(os.path.join(rp, "game", "script.rpy"), "w", encoding="utf-8") as f:
+            f.write("label start:\n    'hi'\n")
+        app.game_dir_var.set(rp)
+        app._inspect_selected_game()
+        self.root.update()
+        self.assertFalse(app._detected_generic_loc)
+        self.assertFalse(app._generic_jump_row.winfo_ismapped())
+
 
 if __name__ == "__main__":
     unittest.main()

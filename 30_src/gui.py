@@ -21,7 +21,13 @@ import time
 import tkinter as tk
 from tkinter import filedialog, messagebox, scrolledtext, ttk
 
-from .apk_patcher import inspect_apk, patch_apk_with_json
+from .apk_patcher import (
+    check_apk_json_match,
+    check_target_json_match,
+    find_matching_translated_json,
+    inspect_apk,
+    patch_apk_with_json,
+)
 from .config import (
     INPUT_DIR,
     LOGS_DIR,
@@ -308,7 +314,7 @@ def _apply_app_icon(root: tk.Tk) -> bool:
 class TranslatorApp:
     def __init__(self, root: tk.Tk):
         self.root = root
-        self.root.title("LocalGameTranslator  2.1.1    |    本地游戏翻译")
+        self.root.title("LocalGameTranslator  2.1.2    |    本地游戏翻译")
         _apply_app_icon(self.root)
         self.root.geometry("1080x760")
         self.root.minsize(820, 650)
@@ -507,7 +513,7 @@ class TranslatorApp:
         sidebar.pack(side="left", fill="y")
         ttk.Label(sidebar, text="游戏翻译", style="Brand.TLabel", font=(face, 14, "bold")).pack(anchor="w", padx=12)
         ttk.Label(sidebar, text="LocalGameTranslator", style="Rail.TLabel").pack(anchor="w", padx=12)
-        ttk.Label(sidebar, text="v2.1.1", style="Rail.TLabel").pack(anchor="w", padx=12, pady=(2, 20))
+        ttk.Label(sidebar, text="v2.1.2", style="Rail.TLabel").pack(anchor="w", padx=12, pady=(2, 20))
         main = ttk.Frame(self.root, padding=(22, 14, 22, 12))
         main.pack(side="left", fill="both", expand=True)
         header = row(main)
@@ -2028,11 +2034,24 @@ class TranslatorApp:
         apk_var = tk.StringVar(value="")
         info_var = tk.StringVar(value="请选择目标游戏的 .apk 安装包（仅扫描清单，不解压原包）")
         json_var = tk.StringVar(value="")
+        match_warn_var = tk.StringVar(value="")
         out_var = tk.StringVar(value="")
-        try:
-            json_var.set(pick_latest_translated_json())
-        except Exception:
-            pass
+        dlg_state = {"busy": False, "auto_json": "", "apk_title": "", "apk_path": ""}
+
+        def _refresh_match_warn(*_args):
+            ap = apk_var.get().strip()
+            jp = json_var.get().strip()
+            if ap and os.path.isfile(ap) and jp and os.path.isfile(jp):
+                cached_title = dlg_state["apk_title"] if ap == dlg_state["apk_path"] else None
+                ok, warn = check_apk_json_match(ap, jp, apk_title=cached_title)
+                match_warn_var.set("" if ok else f"⚠ {warn}")
+            elif ap and os.path.isfile(ap) and not jp:
+                match_warn_var.set(
+                    "提示：未在 50_output 自动匹配到该 APK 对应的译文，请手动选择对应游戏的 .zh.json"
+                    "（如尚未汉化，请先在「01 游戏汉化」完成翻译）。"
+                )
+            else:
+                match_warn_var.set("")
 
         row1 = ttk.Frame(frm)
         row1.pack(fill=tk.X, pady=(0, 4))
@@ -2041,17 +2060,31 @@ class TranslatorApp:
 
         def _update_apk_info(path: str):
             if not path or not os.path.isfile(path):
+                dlg_state["apk_path"] = ""
+                dlg_state["apk_title"] = ""
                 info_var.set("请选择有效的 .apk 文件")
+                _refresh_match_warn()
                 return
             try:
                 res = inspect_apk(path)
+                dlg_state["apk_path"] = path
+                dlg_state["apk_title"] = res.game_title
                 prefix = "[支持] " if res.engine != "unsupported" else "[暂不支持] "
                 info_var.set(prefix + res.summary)
                 if not out_var.get().strip():
                     stem, ext = os.path.splitext(os.path.abspath(path))
                     out_var.set(f"{stem}_zh_signed{ext or '.apk'}")
+                cur_jp = json_var.get().strip()
+                if not cur_jp or cur_jp == dlg_state["auto_json"]:
+                    matched = find_matching_translated_json(path, apk_title=res.game_title)
+                    dlg_state["auto_json"] = matched
+                    json_var.set(matched)
+                _refresh_match_warn()
             except Exception as exc:
+                dlg_state["apk_path"] = ""
+                dlg_state["apk_title"] = ""
                 info_var.set(f"[识别失败] {exc}")
+                _refresh_match_warn()
 
         def _browse_apk():
             p = filedialog.askopenfilename(
@@ -2089,6 +2122,16 @@ class TranslatorApp:
 
         btn_b_json = ttk.Button(row2, text="浏览...", command=_browse_json)
         btn_b_json.pack(side=tk.LEFT)
+
+        lbl_match_warn = ttk.Label(
+            frm,
+            textvariable=match_warn_var,
+            style="Warn.TLabel",
+            wraplength=wrap_w,
+            justify=tk.LEFT,
+        )
+        lbl_match_warn.pack(anchor=tk.W, pady=(0, 6))
+        json_var.trace_add("write", _refresh_match_warn)
 
         # 3) 输出 APK
         row3 = ttk.Frame(frm)
@@ -2139,8 +2182,6 @@ class TranslatorApp:
             anchor=tk.W, pady=(0, 10)
         )
 
-        dlg_state = {"busy": False}
-
         def _safe_ui(fn):
             try:
                 if win.winfo_exists():
@@ -2161,6 +2202,17 @@ class TranslatorApp:
                 messagebox.showwarning("提示", "请先选择有效的已翻译 .zh.json 文件。", parent=win)
                 return
             _update_apk_info(ap)
+            cached_title = dlg_state["apk_title"] if ap == dlg_state["apk_path"] else None
+            match_ok, match_warn = check_apk_json_match(ap, jp, apk_title=cached_title)
+            if not match_ok:
+                if not messagebox.askyesno(
+                    "译文与 APK 不匹配 — 防呆确认",
+                    match_warn + "\n\n确定仍要强行注入这份译文吗？",
+                    icon="warning",
+                    default="no",
+                    parent=win,
+                ):
+                    return
             dlg_state["busy"] = True
             self.cancel_event.clear()
             for b in (btn_run, btn_b_apk, btn_b_json, btn_b_out):
@@ -2227,6 +2279,7 @@ class TranslatorApp:
                 pass
 
         info_var.trace_add("write", _refit_apk)
+        match_warn_var.trace_add("write", _refit_apk)
         st_var.trace_add("write", _refit_apk)
 
         btn_run = ttk.Button(btns, text="开始注入并签名", style="Primary.TButton", command=_start_patch)
@@ -2497,6 +2550,17 @@ class TranslatorApp:
             if mode.get() == "指定文件" and not os.path.isfile(json_var.get().strip()):
                 messagebox.showwarning("译文不可用", "请选择有效的译文文件，或切换到自动继承 / 不含译文。", parent=win)
                 return
+            if mode.get() == "指定文件":
+                match_ok, match_warn = check_target_json_match(gd, json_var.get().strip())
+                if not match_ok:
+                    if not messagebox.askyesno(
+                        "译文与游戏目录不匹配 — 防呆确认",
+                        match_warn + "\n\n确定仍要使用这份译文打包吗？",
+                        icon="warning",
+                        default="no",
+                        parent=win,
+                    ):
+                        return
             if mode.get() == "自动继承" and not dlg_state["auto"]:
                 if not messagebox.askokcancel("自动继承", "尚未找到有效补丁。转换时将重新检查，若没有补丁则输出原文 APK。继续吗？", parent=win):
                     return

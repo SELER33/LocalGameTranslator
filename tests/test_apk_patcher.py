@@ -315,6 +315,114 @@ process.exit(0);
         with self.assertRaises(ValueError):
             apk_patcher.patch_apk_with_json(zh_json, renpy_apk, out_apk_path=renpy_apk, keystore_dir=self.ks_dir)
 
+    def test_webview_script_injected_before_main_js_and_fallback(self):
+        html_with_main = (
+            "<html><head><title>DemoQuest</title></head>"
+            '<body><script src="js/plugins.js"></script>'
+            '<script type="text/javascript" src="js/main.js"></script></body></html>'
+        )
+        patched = apk_patcher._inject_webview_html_scripts(html_with_main)
+        self.assertEqual(patched.count("zh_patch_data.js"), 1)
+        self.assertEqual(patched.count("zh_patch_nwjs.js"), 1)
+        self.assertLess(patched.index("zh_patch_data.js"), patched.index("js/main.js"))
+        self.assertLess(patched.index("zh_patch_nwjs.js"), patched.index("js/main.js"))
+
+        # 再次注入应幂等且保持在 main.js 之前
+        patched2 = apk_patcher._inject_webview_html_scripts(patched)
+        self.assertEqual(patched2.count("zh_patch_data.js"), 1)
+        self.assertLess(patched2.index("zh_patch_nwjs.js"), patched2.index("js/main.js"))
+
+        # 无 main.js 时回退至 </body> 前
+        html_no_main = "<html><body><div>Hi</div></body></html>"
+        fallback = apk_patcher._inject_webview_html_scripts(html_no_main)
+        self.assertLess(fallback.index("zh_patch_data.js"), fallback.index("</body>"))
+
+    def test_inspect_apk_extracts_game_title_and_html_title_fallback(self):
+        sys_apk = os.path.join(self.tmp, "opaque_pkg.apk")
+        _build_zip(sys_apk, [
+            ("assets/www/index.html", b"<html><head><title>FallbackTitle</title></head><body></body></html>", zipfile.ZIP_DEFLATED),
+            ("assets/www/data/System.json", b'{"gameTitle":"DemoQuest Chronicles"}', zipfile.ZIP_DEFLATED),
+            ("assets/www/js/rpg_core.js", b"// mv", zipfile.ZIP_DEFLATED),
+        ])
+        r1 = apk_patcher.inspect_apk(sys_apk)
+        self.assertEqual(r1.game_title, "DemoQuest Chronicles")
+
+        html_apk = os.path.join(self.tmp, "html_only.apk")
+        _build_zip(html_apk, [
+            ("assets/www/index.html", b"<html><head><title>Starlight   Saga</title></head><body></body></html>", zipfile.ZIP_DEFLATED),
+        ])
+        r2 = apk_patcher.inspect_apk(html_apk)
+        self.assertEqual(r2.game_title, "Starlight Saga")
+
+    def test_match_check_and_auto_find_translated_json(self):
+        out_dir = os.path.join(self.tmp, "50_output")
+        os.makedirs(out_dir, exist_ok=True)
+
+        # 构造 APK（文件名不直观，但 System.json gameTitle 为 DemoQuest）
+        apk_path = os.path.join(self.tmp, "DemoQuest_android_exp.apk")
+        _build_zip(apk_path, [
+            ("assets/www/index.html", b"<html><head><title>DemoQuest</title></head><body></body></html>", zipfile.ZIP_DEFLATED),
+            ("assets/www/data/System.json", b'{"gameTitle":"DemoQuest"}', zipfile.ZIP_DEFLATED),
+            ("assets/www/js/rpg_core.js", b"// mv", zipfile.ZIP_DEFLATED),
+        ])
+
+        j_demo_old = os.path.join(out_dir, "demo_quest_v0.9_extracted.zh.json")
+        j_demo_new = os.path.join(out_dir, "DemoQuest_v1.2_win_extracted.zh.json")
+        j_other = os.path.join(out_dir, "OtherWorld_V0_35_0_0_win_extracted.zh.json")
+        j_generic = os.path.join(out_dir, "ManualTransFile.zh.json")
+        for p, t in (
+            (j_demo_old, 1000.0),
+            (j_demo_new, 2000.0),
+            (j_other, 3000.0),
+            (j_generic, 4000.0),
+        ):
+            with open(p, "w", encoding="utf-8") as f:
+                f.write("{}")
+            os.utime(p, (t, t))
+
+        # 自动匹配应选中同游戏最新译文，忽略更新的其他游戏与通用文件名
+        picked = apk_patcher.find_matching_translated_json(apk_path, output_dir=out_dir, apk_title="DemoQuest")
+        self.assertEqual(picked, j_demo_new)
+
+        # 无匹配目标应返回空串（绝不误填 OtherWorld）
+        unmatched_apk = os.path.join(self.tmp, "UnrelatedGame_android_exp.apk")
+        _build_zip(unmatched_apk, [
+            ("assets/www/index.html", b"<html><head><title>UnrelatedGame</title></head><body></body></html>", zipfile.ZIP_DEFLATED),
+        ])
+        self.assertEqual(
+            apk_patcher.find_matching_translated_json(unmatched_apk, output_dir=out_dir, apk_title="UnrelatedGame"),
+            "",
+        )
+
+        # 错配检查：DemoQuest vs OtherWorld 必须拦截并给出清晰警告
+        ok_bad, warn_bad = apk_patcher.check_apk_json_match(apk_path, j_other)
+        self.assertFalse(ok_bad)
+        self.assertIn("DemoQuest", warn_bad)
+        self.assertIn("OtherWorld", warn_bad)
+
+        # 匹配检查：驼峰/版本号、内部标题、通用文件名、父目录 zh_patch.json 均放行
+        self.assertTrue(apk_patcher.check_apk_json_match(apk_path, j_demo_new)[0])
+        self.assertTrue(apk_patcher.check_apk_json_match(apk_path, j_generic)[0])
+
+        opaque_apk = os.path.join(self.tmp, "pkg_v1_android_exp.apk")
+        _build_zip(opaque_apk, [
+            ("assets/www/data/System.json", b'{"gameTitle":"Crystal Haven"}', zipfile.ZIP_DEFLATED),
+            ("assets/www/index.html", b"<html></html>", zipfile.ZIP_DEFLATED),
+        ])
+        j_crystal = os.path.join(out_dir, "crystal_haven_extracted.zh.json")
+        with open(j_crystal, "w", encoding="utf-8") as f:
+            f.write("{}")
+        self.assertTrue(apk_patcher.check_apk_json_match(opaque_apk, j_crystal)[0])
+
+        # 父目录含游戏名的 zh_patch.json 应正常判定匹配/不匹配
+        pc_patch_dir = os.path.join(self.tmp, "DemoQuest_PC", "www")
+        os.makedirs(pc_patch_dir, exist_ok=True)
+        pc_patch_json = os.path.join(pc_patch_dir, "zh_patch.json")
+        with open(pc_patch_json, "w", encoding="utf-8") as f:
+            f.write("{}")
+        self.assertTrue(apk_patcher.check_target_json_match(apk_path, pc_patch_json)[0])
+        self.assertFalse(apk_patcher.check_target_json_match(unmatched_apk, pc_patch_json)[0])
+
 
 if __name__ == "__main__":
     unittest.main()

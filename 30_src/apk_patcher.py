@@ -23,7 +23,7 @@ import zlib
 from dataclasses import dataclass, field
 from typing import Any, Callable, Dict, List, Optional, Set, Tuple
 
-from .config import ROOT
+from .config import OUTPUT_DIR, ROOT
 from .patcher import (
     NWJS_PATCH_JS,
     PATCH_TAG_END,
@@ -71,6 +71,252 @@ class ApkInspectResult:
     use_x_prefix: bool = False
     summary: str = ""
     warnings: List[str] = field(default_factory=list)
+    game_title: str = ""
+
+
+_MATCH_STOPWORDS = frozenset({
+    "android", "apk", "exp", "zh", "cn", "chs", "cht", "en", "eng", "jp", "jpn",
+    "signed", "unsigned", "patched", "patch", "extracted", "generic",
+    "win", "win32", "win64", "windows", "pc", "mac", "macos", "linux",
+    "game", "www", "data", "build", "release", "final", "beta", "alpha", "demo",
+    "full", "mod", "ver", "version", "manualtransfile", "translation", "translations",
+    "output", "input", "dist", "pack", "locale", "locales", "webgame", "shell", "lgt",
+    "hans", "hant",
+})
+
+_GENERIC_PARENT_DIRS = frozenset({
+    "www", "game", "data", "assets", "patch",
+})
+
+_STOP_CLIMB_PARENT_DIRS = frozenset({
+    "output", "input", "dist", "50_output", "40_extracted", "30_src", "20_env", "10_input", "00_docs",
+})
+
+_GENERIC_JSON_STEMS = frozenset({
+    "manualtransfile", "zhpatch", "zhpatchdata", "translations", "translation",
+    "strings", "messages", "locale", "locales",
+})
+
+
+def _extract_webview_title_from_zf(
+    zf: zipfile.ZipFile,
+    names: List[str],
+    lower_names: List[str],
+    entry_root: str,
+    html_entry: str,
+) -> str:
+    """从已打开的 WebView APK ZIP 中轻量提取内部游戏标题（System.json 优先，回退 <title>）。"""
+    sys_target = (entry_root + "data/system.json").lower()
+    for orig_n, ln in zip(names, lower_names):
+        if ln == sys_target:
+            try:
+                raw = zf.read(orig_n)[:262144].decode("utf-8", errors="ignore")
+                obj = json.loads(raw)
+                if isinstance(obj, dict):
+                    gt = obj.get("gameTitle")
+                    if isinstance(gt, str) and gt.strip():
+                        return gt.strip()
+            except Exception:
+                pass
+            break
+    if html_entry:
+        try:
+            html_head = zf.read(html_entry)[:65536].decode("utf-8", errors="ignore")
+            m = re.search(r"<title[^>]*>(.*?)</title>", html_head, re.I | re.S)
+            if m:
+                title = re.sub(r"\s+", " ", m.group(1)).strip()
+                if title:
+                    return title
+        except Exception:
+            pass
+    return ""
+
+
+def _extract_apk_title_fast(apk_path: str) -> str:
+    """轻量读取 WebView APK 内部 gameTitle / <title>；失败或非 WebView 返回空字符串。"""
+    if not apk_path or not os.path.isfile(apk_path) or not zipfile.is_zipfile(apk_path):
+        return ""
+    try:
+        with zipfile.ZipFile(apk_path, "r") as zf:
+            names = zf.namelist()
+            lower_names = [n.lower() for n in names]
+            html_entry = ""
+            for cand in ("assets/www/index.html", "assets/index.html"):
+                for orig_n, ln in zip(names, lower_names):
+                    if ln == cand:
+                        html_entry = orig_n
+                        break
+                if html_entry:
+                    break
+            if not html_entry:
+                for orig_n, ln in zip(names, lower_names):
+                    if ln.startswith("assets/") and ln.endswith("/index.html") and ln.count("/") == 2:
+                        html_entry = orig_n
+                        break
+            if not html_entry:
+                return ""
+            entry_root = html_entry.rsplit("/", 1)[0] + "/"
+            return _extract_webview_title_from_zf(zf, names, lower_names, entry_root, html_entry)
+    except Exception:
+        return ""
+
+
+def _normalize_match_tokens(text: str) -> Set[str]:
+    """将文件名/游戏标题规整为用于匹配防呆的核心词元集合。"""
+    if not text:
+        return set()
+    s = str(text).strip()
+    for ext in (".zh.json", ".json", ".js", ".apk", ".zip"):
+        if s.lower().endswith(ext):
+            s = s[: -len(ext)]
+            break
+    # 拆分驼峰边界
+    s = re.sub(r"(?<=[a-z])(?=[A-Z])", " ", s)
+    s = re.sub(r"(?<=[A-Z])(?=[A-Z][a-z])", " ", s)
+    parts = re.findall(r"[A-Za-z0-9]+|[\u4e00-\u9fff\u3040-\u30ff\uac00-\ud7af]+", s)
+    tokens: Set[str] = set()
+    for part in parts:
+        low = part.lower()
+        if not low:
+            continue
+        if low.isdigit():
+            continue
+        if re.fullmatch(r"v\d+[a-z0-9]*", low):
+            continue
+        if low.isascii() and len(low) <= 1:
+            continue
+        if low in _MATCH_STOPWORDS:
+            continue
+        tokens.add(low)
+    return tokens
+
+
+def _collect_json_tokens(json_path: str) -> Set[str]:
+    """提取译文 JSON/JS 对应的游戏词元；通用文件名（如 zh_patch.json）回溯最多 2 级父目录。"""
+    if not json_path:
+        return set()
+    norm = os.path.normpath(json_path)
+    base = os.path.basename(norm)
+    stem = base
+    for ext in (".zh.json", ".json", ".js", ".apk", ".zip"):
+        if stem.lower().endswith(ext):
+            stem = stem[: -len(ext)]
+            break
+    compact_stem = re.sub(r"[^a-z0-9]+", "", stem.lower())
+    if compact_stem not in _GENERIC_JSON_STEMS:
+        base_tokens = _normalize_match_tokens(base)
+        if base_tokens:
+            return base_tokens
+    cur = os.path.dirname(norm)
+    for _ in range(2):
+        parent = os.path.basename(cur)
+        if not parent:
+            break
+        plow = parent.lower()
+        if plow in _STOP_CLIMB_PARENT_DIRS or re.match(r"^\d+_", plow):
+            break
+        if plow not in _GENERIC_PARENT_DIRS:
+            ptoks = _normalize_match_tokens(parent)
+            if ptoks:
+                return ptoks
+        nxt = os.path.dirname(cur)
+        if nxt == cur:
+            break
+        cur = nxt
+    return set()
+
+
+def _tokens_overlap(a: Set[str], b: Set[str]) -> bool:
+    """判断两组核心词元是否存在有效重合（精确交集或长词包含）。"""
+    if not a or not b:
+        return False
+    if a & b:
+        return True
+    for ta in a:
+        for tb in b:
+            if ta.isascii() and tb.isascii():
+                if len(ta) >= 4 and len(tb) >= 4 and (ta in tb or tb in ta):
+                    return True
+            else:
+                if len(ta) >= 2 and len(tb) >= 2 and (ta in tb or tb in ta):
+                    return True
+    return False
+
+
+def check_target_json_match(
+    target_path: str,
+    json_path: str,
+    *,
+    apk_title: Optional[str] = None,
+) -> Tuple[bool, str]:
+    """校验目标 APK/游戏目录与所选译文 JSON 是否匹配；返回 (是否放行, 警告文案)。"""
+    target_name = os.path.basename(os.path.normpath(target_path)) if target_path else ""
+    json_name = os.path.basename(os.path.normpath(json_path)) if json_path else ""
+    target_tokens = _normalize_match_tokens(target_name)
+    if apk_title:
+        target_tokens |= _normalize_match_tokens(apk_title)
+    json_tokens = _collect_json_tokens(json_path)
+
+    # 任一侧无有效游戏特征词元（如通用文件名 ManualTransFile.zh.json），视为无法判定并放行避免误报
+    if not target_tokens or not json_tokens:
+        return True, ""
+    if _tokens_overlap(target_tokens, json_tokens):
+        return True, ""
+
+    target_desc = f"「{target_name}」"
+    if apk_title and apk_title.strip() and apk_title.strip().lower() not in target_name.lower():
+        target_desc += f"（内部标题：{apk_title.strip()}）"
+    warn = (
+        f"检测到目标 {target_desc} 与所选译文「{json_name}」名称不匹配！\n"
+        "若注入其他游戏的译文，游戏内几乎不会显示翻译（仅偶尔碰巧重合的个别短词会被替换）。"
+    )
+    return False, warn
+
+
+def check_apk_json_match(
+    apk_path: str,
+    json_path: str,
+    *,
+    apk_title: Optional[str] = None,
+) -> Tuple[bool, str]:
+    """校验目标 APK 与所选译文 JSON 是否匹配；未传入 apk_title 时自动轻量探测内部标题。"""
+    resolved_title = _extract_apk_title_fast(apk_path) if apk_title is None else apk_title
+    return check_target_json_match(apk_path, json_path, apk_title=resolved_title)
+
+
+def find_matching_translated_json(
+    target_path: str,
+    output_dir: Optional[str] = None,
+    *,
+    apk_title: Optional[str] = None,
+) -> str:
+    """在 output_dir（默认 OUTPUT_DIR）中按修改时间倒序查找与目标游戏名匹配的译文 .json；无匹配返回空串。"""
+    search_dir = output_dir or OUTPUT_DIR
+    if not search_dir or not os.path.isdir(search_dir):
+        return ""
+    target_name = os.path.basename(os.path.normpath(target_path)) if target_path else ""
+    target_tokens = _normalize_match_tokens(target_name)
+    if apk_title:
+        target_tokens |= _normalize_match_tokens(apk_title)
+    if not target_tokens:
+        return ""
+
+    cands: List[str] = []
+    try:
+        for fn in os.listdir(search_dir):
+            if fn.lower().endswith(".json"):
+                fp = os.path.join(search_dir, fn)
+                if os.path.isfile(fp):
+                    cands.append(fp)
+    except OSError:
+        return ""
+
+    cands.sort(key=lambda p: os.path.getmtime(p), reverse=True)
+    for fp in cands:
+        jtoks = _collect_json_tokens(fp)
+        if jtoks and _tokens_overlap(target_tokens, jtoks):
+            return fp
+    return ""
 
 
 # ============================================================================
@@ -173,6 +419,7 @@ def inspect_apk(apk_path: str) -> ApkInspectResult:
             else:
                 sub, desc = "html5", "通用 HTML5 WebView APK"
 
+            game_title = _extract_webview_title_from_zf(zf, names, lower_names, entry_root, html_entry)
             return ApkInspectResult(
                 engine="webview",
                 sub_engine=sub,
@@ -180,6 +427,7 @@ def inspect_apk(apk_path: str) -> ApkInspectResult:
                 html_entry=html_entry,
                 use_x_prefix=False,
                 summary=f"识别为 {desc}（入口 {html_entry}；内联词典免 CORS，使用安卓系统默认字体）",
+                game_title=game_title,
             )
 
     return ApkInspectResult(
@@ -990,6 +1238,9 @@ def _inject_webview_html_scripts(html_src: str) -> str:
         '<script src="zh_patch_nwjs.js"></script>'
         f"{PATCH_TAG_END}\n"
     )
+    main = re.search(r"""<script\b[^>]*?\bsrc\s*=\s*["'](?:\./)?js/main\.js(?:[?#][^"']*)?["']""", html_src, re.I)
+    if main:
+        return html_src[:main.start()] + tag + html_src[main.start():]
     if re.search(r"</body>", html_src, re.I):
         return re.sub(r"</body>", lambda _m: tag + "</body>", html_src, count=1, flags=re.I)
     if re.search(r"</html>", html_src, re.I):

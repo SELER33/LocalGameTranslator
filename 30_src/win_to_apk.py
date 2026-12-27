@@ -49,6 +49,7 @@ from .patcher import (
 
 TEMPLATE_PACKAGE_NAME = "com.lgt.shell.template"
 TEMPLATE_APP_LABEL = "LGT WebView Game"
+MIN_SHELL_VERSION = (1, 1, 0)
 SHELL_APK_FILENAME = "lgt_webview_shell.apk"
 SHELL_CACHE_DIR = os.path.join(ROOT, "20_env", "android_shell")
 
@@ -196,6 +197,7 @@ class WinToApkInspectResult:
     total_asset_bytes: int = 0
     file_count: int = 0
     ogg_count: int = 0
+    detected_patch_path: str = ""
     summary: str = ""
     warnings: List[str] = field(default_factory=list)
 
@@ -433,6 +435,40 @@ def _make_unique_package_name(app_name: str, game_root: str) -> str:
     return f"com.lgt.g_{digest}"
 
 
+def _detect_existing_pc_patch(game_root: str, web_root: str) -> str:
+    """检测 PC 游戏目录中已安装的中文补丁词典（优先 web_root/zh_patch.json）。"""
+    candidates = (
+        os.path.join(web_root, "zh_patch.json"),
+        os.path.join(game_root, "zh_patch.json"),
+        os.path.join(web_root, "zh_patch_data.js"),
+    )
+    for cand in candidates:
+        if os.path.isfile(cand):
+            try:
+                if os.path.getsize(cand) > 2:
+                    return os.path.abspath(cand)
+            except OSError:
+                continue
+    return ""
+
+
+def _load_translation_dict_from_file(path: str) -> Dict[str, str]:
+    """从 .json 或 zh_patch_data.js 加载并过滤出已翻译的 {原文: 译文} 字典。"""
+    if path.lower().endswith(".js"):
+        with open(path, "r", encoding="utf-8-sig") as f:
+            src = f.read()
+        m = re.search(r"window\.__ZH_PATCH_INLINE_DICT__\s*=\s*(\{.*\})\s*;?", src, re.S)
+        if not m:
+            raise ValueError("所选 JS 文件中未找到 window.__ZH_PATCH_INLINE_DICT__ 字典对象。")
+        raw_dict = json.loads(m.group(1))
+    else:
+        with open(path, "r", encoding="utf-8-sig") as f:
+            raw_dict = json.load(f)
+    if not isinstance(raw_dict, dict):
+        raise ValueError("所选 JSON 文件顶层必须是 {原文: 译文} 字典对象。")
+    return filter_changed_translations(raw_dict)
+
+
 def inspect_win_game_for_apk(game_dir: str) -> WinToApkInspectResult:
     """检查目标 Windows 游戏目录是否属于第一梯队可转 APK 引擎并统计资源风险。"""
     try:
@@ -525,6 +561,7 @@ def inspect_win_game_for_apk(game_dir: str) -> WinToApkInspectResult:
 
     app_name = _guess_default_app_name(resolved_root, web_root)
     icon_path = _find_default_icon(resolved_root, web_root)
+    detected_patch = _detect_existing_pc_patch(resolved_root, web_root)
     label_map = {
         "twine": "独立 Twine HTML",
         "rpgm_mv": "RPG Maker MV (NW.js)",
@@ -532,9 +569,14 @@ def inspect_win_game_for_apk(game_dir: str) -> WinToApkInspectResult:
         "tyrano": "TyranoBuilder",
         "html5": "通用 HTML5 (NW.js)",
     }
+    patch_note = (
+        f" | 已自动检测到 PC 中文补丁（{os.path.basename(detected_patch)}）"
+        if detected_patch
+        else " | 未检测到内置译文（如需汉化请在下方选入 .zh.json）"
+    )
     summary = (
         f"[实验性] 识别为第一梯队：{label_map.get(sub_engine, sub_engine)} | "
-        f"资源 {file_count:,} 个文件（约 {size_mb:.1f} MB）"
+        f"资源 {file_count:,} 个文件（约 {size_mb:.1f} MB）{patch_note}"
     )
     return WinToApkInspectResult(
         supported=True,
@@ -548,6 +590,7 @@ def inspect_win_game_for_apk(game_dir: str) -> WinToApkInspectResult:
         total_asset_bytes=total_bytes,
         file_count=file_count,
         ogg_count=ogg_count,
+        detected_patch_path=detected_patch,
         summary=summary,
         warnings=warnings,
     )
@@ -556,8 +599,23 @@ def inspect_win_game_for_apk(game_dir: str) -> WinToApkInspectResult:
 # ============================================================================
 # 3. WebView 壳模板校验与按需缓存下载
 # ============================================================================
-def is_valid_shell_template(apk_path: str) -> bool:
-    """检查 APK 是否为合法的 LGT WebView 壳模板（含 AXML 占位包名与 classes.dex）。"""
+def _extract_shell_version(axml_strs: List[str]) -> Tuple[int, int, int]:
+    """从 AXML 字符串池提取最高三段语义化版本号（如 1.1.0 -> (1, 1, 0)）。"""
+    best = (0, 0, 0)
+    for s in axml_strs:
+        m = re.fullmatch(r"(\d+)\.(\d+)\.(\d+)", s.strip())
+        if m:
+            ver = (int(m.group(1)), int(m.group(2)), int(m.group(3)))
+            if ver > best:
+                best = ver
+    return best
+
+
+def is_valid_shell_template(
+    apk_path: str,
+    min_version: Optional[Tuple[int, int, int]] = None,
+) -> bool:
+    """检查 APK 是否为合法的 LGT WebView 壳模板（含 AXML 占位包名、classes.dex 与可选最低版本）。"""
     if not apk_path or not os.path.isfile(apk_path) or not zipfile.is_zipfile(apk_path):
         return False
     try:
@@ -566,7 +624,11 @@ def is_valid_shell_template(apk_path: str) -> bool:
             if "AndroidManifest.xml" not in names or "classes.dex" not in names:
                 return False
             strs = read_axml_strings(zf.read("AndroidManifest.xml"))
-            return TEMPLATE_PACKAGE_NAME in strs
+            if TEMPLATE_PACKAGE_NAME not in strs:
+                return False
+            if min_version is not None and _extract_shell_version(strs) < min_version:
+                return False
+            return True
     except Exception:
         return False
 
@@ -581,17 +643,28 @@ def ensure_webview_shell_apk(
     """定位或按需下载轻量化 MITNC WebView 壳模板 APK（缓存在 20_env/android_shell/）。"""
     if template_apk_path:
         cand = os.path.abspath(template_apk_path)
-        if not is_valid_shell_template(cand):
+        if not is_valid_shell_template(cand, min_version=None):
             raise ValueError(f"指定的 WebView 壳模板 APK 无效或缺少 {TEMPLATE_PACKAGE_NAME}: {cand}")
         return cand
 
     cdir = os.path.abspath(cache_dir or SHELL_CACHE_DIR)
     cached = os.path.join(cdir, SHELL_APK_FILENAME)
-    if is_valid_shell_template(cached):
+    if is_valid_shell_template(cached, min_version=MIN_SHELL_VERSION):
         return cached
+
+    has_legacy_cache = is_valid_shell_template(cached, min_version=None)
+    if has_legacy_cache and log_cb:
+        log_cb("[Win转APK] 检测到旧版 WebView 壳模板，正在自动拉取新版（增强虚拟手柄）...")
 
     os.makedirs(cdir, exist_ok=True)
     tmp_part = cached + ".part"
+
+    def _accept_downloaded(path: str) -> bool:
+        if is_valid_shell_template(path, min_version=MIN_SHELL_VERSION):
+            return True
+        if not has_legacy_cache and is_valid_shell_template(path, min_version=None):
+            return True
+        return False
 
     # 优先走 33Turbo v1.5.2 静默多连接多镜像加速（零黑窗/零注册表/零驻留）
     try:
@@ -610,7 +683,7 @@ def ensure_webview_shell_apk(
             progress_cb=_turbo_prog if progress_cb else None,
             cancel_event=cancel_event,
         ):
-            if is_valid_shell_template(tmp_part):
+            if _accept_downloaded(tmp_part):
                 os.replace(tmp_part, cached)
                 if log_cb:
                     log_cb(f"[Win转APK] 33Turbo 下载并校验壳模板通过: {cached}")
@@ -620,7 +693,12 @@ def ensure_webview_shell_apk(
             except OSError:
                 pass
             if log_cb:
-                log_cb("[安全拦截] 33Turbo 下载的壳模板校验失败，已删除并回退内置通道")
+                msg = (
+                    "[Win转APK] 远端壳模板尚未更新至新版，暂回退内置通道重试"
+                    if has_legacy_cache
+                    else "[安全拦截] 33Turbo 下载的壳模板校验失败，已删除并回退内置通道"
+                )
+                log_cb(msg)
     except Exception as exc:
         if os.path.isfile(tmp_part):
             try:
@@ -655,8 +733,8 @@ def ensure_webview_shell_apk(
                             done += len(chunk)
                             if progress_cb and total > 0:
                                 progress_cb(0.05 + 0.1 * min(1.0, done / total), f"正在下载 WebView 壳模板 ({done // 1024} KB)...")
-            if not is_valid_shell_template(tmp_part):
-                raise RuntimeError("下载的壳模板校验失败")
+            if not _accept_downloaded(tmp_part):
+                raise RuntimeError("下载的壳模板校验失败或版本过旧")
             os.replace(tmp_part, cached)
             if log_cb:
                 log_cb(f"[Win转APK] 壳模板已缓存至: {cached}")
@@ -673,6 +751,10 @@ def ensure_webview_shell_apk(
                 raise
             if log_cb:
                 log_cb(f"[Win转APK] 下载源失败 ({msg})，尝试下一源...")
+    if has_legacy_cache:
+        if log_cb:
+            log_cb("[Win转APK] 新版壳模板暂不可用，继续使用本地已缓存壳模板")
+        return cached
     detail = " | ".join(errors) if errors else "未知错误"
     raise RuntimeError(
         f"自动下载 WebView 壳模板失败（各源详情：{detail}）。\n"
@@ -728,6 +810,7 @@ def build_apk_from_win_game(
     log_cb: Optional[Callable[[str], None]] = None,
     progress_cb: Optional[Callable[[float, str], None]] = None,
     cancel_event: Optional[Any] = None,
+    auto_detect_patch: bool = True,
 ) -> Tuple[str, str, str]:
     """将第一梯队 Windows HTML5 游戏目录打包为独立可安装 APK（可选内置中文补丁）。
 
@@ -764,13 +847,19 @@ def build_apk_from_win_game(
 
     changed_dict: Optional[Dict[str, str]] = None
     if json_path:
-        with open(json_path, "r", encoding="utf-8") as jf:
-            raw_dict = json.load(jf)
-        if not isinstance(raw_dict, dict):
-            raise ValueError("所选 JSON 文件顶层必须是 {原文: 译文} 字典对象。")
-        changed_dict = filter_changed_translations(raw_dict)
+        changed_dict = _load_translation_dict_from_file(json_path)
         if not changed_dict:
             raise ValueError("所选 JSON 文件中没有可用的已翻译条目。")
+    elif auto_detect_patch and info.detected_patch_path:
+        try:
+            detected_dict = _load_translation_dict_from_file(info.detected_patch_path)
+            if detected_dict:
+                changed_dict = detected_dict
+                _log(f"[Win转APK] 自动继承 PC 目录已有中文补丁: {info.detected_patch_path} ({len(changed_dict):,} 条)")
+            else:
+                _log(f"[Win转APK] 检测到 {info.detected_patch_path} 但无有效已翻译条目，跳过内嵌。")
+        except Exception as exc:
+            _log(f"[Win转APK] 警告：读取已有中文补丁失败，跳过内嵌 ({exc})")
 
     custom_icon_bytes: Optional[bytes] = None
     chosen_icon = (icon_png_path or info.default_icon_path or "").strip()
@@ -866,7 +955,12 @@ def build_apk_from_win_game(
             # 3) 写入大小写索引清单与可选中文补丁（安卓系统默认字体）
             entry_dir = info.html_entry_rel.rsplit("/", 1)[0] + "/" if "/" in info.html_entry_rel else ""
             if changed_dict:
-                dumped = json.dumps(changed_dict, ensure_ascii=False, separators=(",", ":")).replace("</", "<\\/")
+                dumped = (
+                    json.dumps(changed_dict, ensure_ascii=False, separators=(",", ":"))
+                    .replace("</", "<\\/")
+                    .replace("\u2028", "\\u2028")
+                    .replace("\u2029", "\\u2029")
+                )
                 data_js = (
                     "window.__ZH_PATCH_ANDROID_DEFAULT_FONT__=true;"
                     f"window.__ZH_PATCH_INLINE_DICT__={dumped};\n"

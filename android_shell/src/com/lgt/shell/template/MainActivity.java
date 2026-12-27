@@ -22,6 +22,7 @@ import android.webkit.WebSettings;
 import android.webkit.WebView;
 import android.webkit.WebViewClient;
 import android.widget.FrameLayout;
+import android.widget.HorizontalScrollView;
 import android.widget.LinearLayout;
 import android.widget.TextView;
 import android.widget.Toast;
@@ -51,12 +52,29 @@ public class MainActivity extends Activity {
     private static final String ASSETS_PREFIX = "www/";
     private static final String CASE_MAP_ASSET = "www/_lgt_case_map.json";
 
+    private static final float[] PAD_ALPHAS = new float[]{0.88f, 0.56f, 0.28f};
+
     private WebView webView;
     private AssetManager assets;
     private String entryPath = "index.html";
     private final Map<String, String> lowerCaseMap = new HashMap<String, String>();
     private long lastBackMs = 0L;
-    private LinearLayout virtualPad;
+
+    private boolean padVisible = false;
+    private boolean extraVisible = false;
+    private boolean wasdMode = false;
+    private boolean shiftLocked = false;
+    private boolean ctrlLocked = false;
+    private int opacityIndex = 0;
+
+    private LinearLayout dpadPanel;
+    private LinearLayout actionPanel;
+    private HorizontalScrollView extraScroll;
+    private TextView btnMore;
+    private TextView btnAlpha;
+    private TextView btnShift;
+    private TextView btnCtrl;
+    private TextView btnDpadMode;
 
     @Override
     protected void onCreate(Bundle savedInstanceState) {
@@ -414,26 +432,26 @@ public class MainActivity extends Activity {
         return d;
     }
 
-    private TextView makeKeyBtn(String label, final String jsKey, final String jsCode, final int keyCode) {
+    private TextView makeKeyBtn(String label, final String jsKey, final String jsCode, final int keyCode, int wDp, int hDp, final int baseColor, final int pressColor) {
         TextView tv = new TextView(this);
         tv.setText(label);
         tv.setTextColor(Color.WHITE);
-        tv.setTextSize(13f);
+        tv.setTextSize(12f);
         tv.setGravity(Gravity.CENTER);
-        tv.setBackground(pillBg(Color.argb(145, 38, 42, 48)));
-        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(dp(44), dp(38));
-        lp.setMargins(dp(3), dp(3), dp(3), dp(3));
+        tv.setBackground(pillBg(baseColor));
+        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(dp(wDp), dp(hDp));
+        lp.setMargins(dp(2), dp(2), dp(2), dp(2));
         tv.setLayoutParams(lp);
         tv.setOnTouchListener(new View.OnTouchListener() {
             @Override
             public boolean onTouch(View v, MotionEvent ev) {
                 int act = ev.getActionMasked();
                 if (act == MotionEvent.ACTION_DOWN) {
-                    v.setBackground(pillBg(Color.argb(205, 56, 85, 115)));
+                    v.setBackground(pillBg(pressColor));
                     sendJsKey("keydown", jsKey, jsCode, keyCode);
                     return true;
                 } else if (act == MotionEvent.ACTION_UP || act == MotionEvent.ACTION_CANCEL) {
-                    v.setBackground(pillBg(Color.argb(145, 38, 42, 48)));
+                    v.setBackground(pillBg(baseColor));
                     sendJsKey("keyup", jsKey, jsCode, keyCode);
                     return true;
                 }
@@ -443,51 +461,342 @@ public class MainActivity extends Activity {
         return tv;
     }
 
-    private void buildVirtualOverlay(FrameLayout root) {
-        // Collapsible compact toolbar tucked at bottom-left
-        virtualPad = new LinearLayout(this);
-        virtualPad.setOrientation(LinearLayout.HORIZONTAL);
-        virtualPad.setGravity(Gravity.CENTER_VERTICAL);
-        virtualPad.setVisibility(View.GONE);
-        virtualPad.addView(makeKeyBtn("←", "ArrowLeft", "ArrowLeft", 37));
-        virtualPad.addView(makeKeyBtn("↑", "ArrowUp", "ArrowUp", 38));
-        virtualPad.addView(makeKeyBtn("↓", "ArrowDown", "ArrowDown", 40));
-        virtualPad.addView(makeKeyBtn("→", "ArrowRight", "ArrowRight", 39));
-        virtualPad.addView(makeKeyBtn("确定", "Enter", "Enter", 13));
-        virtualPad.addView(makeKeyBtn("菜单", "Escape", "Escape", 27));
+    private TextView makeKeyBtn(String label, String jsKey, String jsCode, int keyCode) {
+        return makeKeyBtn(label, jsKey, jsCode, keyCode, 46, 38,
+                Color.argb(150, 38, 42, 48), Color.argb(215, 56, 85, 115));
+    }
 
-        FrameLayout.LayoutParams padLp = new FrameLayout.LayoutParams(
+    private TextView makeDpadBtn(String label, final int dir) {
+        final int baseColor = Color.argb(150, 38, 42, 48);
+        final int pressColor = Color.argb(215, 56, 85, 115);
+        TextView tv = new TextView(this);
+        tv.setText(label);
+        tv.setTextColor(Color.WHITE);
+        tv.setTextSize(14f);
+        tv.setGravity(Gravity.CENTER);
+        tv.setBackground(pillBg(baseColor));
+        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(dp(46), dp(40));
+        lp.setMargins(dp(2), dp(2), dp(2), dp(2));
+        tv.setLayoutParams(lp);
+        tv.setOnTouchListener(new View.OnTouchListener() {
+            private String activeKey = null;
+            private String activeCode = null;
+            private int activeKeyCode = 0;
+
+            @Override
+            public boolean onTouch(View v, MotionEvent ev) {
+                int act = ev.getActionMasked();
+                if (act == MotionEvent.ACTION_DOWN) {
+                    v.setBackground(pillBg(pressColor));
+                    if (wasdMode) {
+                        if (dir == 0) { activeKey = "w"; activeCode = "KeyW"; activeKeyCode = 87; }
+                        else if (dir == 1) { activeKey = "s"; activeCode = "KeyS"; activeKeyCode = 83; }
+                        else if (dir == 2) { activeKey = "a"; activeCode = "KeyA"; activeKeyCode = 65; }
+                        else { activeKey = "d"; activeCode = "KeyD"; activeKeyCode = 68; }
+                    } else {
+                        if (dir == 0) { activeKey = "ArrowUp"; activeCode = "ArrowUp"; activeKeyCode = 38; }
+                        else if (dir == 1) { activeKey = "ArrowDown"; activeCode = "ArrowDown"; activeKeyCode = 40; }
+                        else if (dir == 2) { activeKey = "ArrowLeft"; activeCode = "ArrowLeft"; activeKeyCode = 37; }
+                        else { activeKey = "ArrowRight"; activeCode = "ArrowRight"; activeKeyCode = 39; }
+                    }
+                    sendJsKey("keydown", activeKey, activeCode, activeKeyCode);
+                    return true;
+                } else if (act == MotionEvent.ACTION_UP || act == MotionEvent.ACTION_CANCEL) {
+                    v.setBackground(pillBg(baseColor));
+                    if (activeKey != null) {
+                        sendJsKey("keyup", activeKey, activeCode, activeKeyCode);
+                        activeKey = null;
+                    }
+                    return true;
+                }
+                return false;
+            }
+        });
+        return tv;
+    }
+
+    private View makeSpacer(int wDp, int hDp) {
+        View sp = new View(this);
+        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(dp(wDp), dp(hDp));
+        lp.setMargins(dp(2), dp(2), dp(2), dp(2));
+        sp.setLayoutParams(lp);
+        return sp;
+    }
+
+    private TextView makeSmallCtrlPill(String label, int wDp, int hDp) {
+        TextView tv = new TextView(this);
+        tv.setText(label);
+        tv.setTextColor(Color.argb(230, 240, 242, 245));
+        tv.setTextSize(12f);
+        tv.setGravity(Gravity.CENTER);
+        tv.setBackground(pillBg(Color.argb(135, 35, 37, 42)));
+        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(dp(wDp), dp(hDp));
+        lp.setMargins(dp(2), 0, dp(2), 0);
+        tv.setLayoutParams(lp);
+        return tv;
+    }
+
+    private TextView makeLockModifierBtn(final String baseLabel, final String jsKey, final String jsCode, final int keyCode, final boolean isShift) {
+        final TextView tv = new TextView(this);
+        tv.setText(baseLabel);
+        tv.setTextColor(Color.WHITE);
+        tv.setTextSize(12f);
+        tv.setGravity(Gravity.CENTER);
+        tv.setBackground(pillBg(Color.argb(150, 38, 42, 48)));
+        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(dp(48), dp(38));
+        lp.setMargins(dp(2), dp(2), dp(2), dp(2));
+        tv.setLayoutParams(lp);
+        tv.setOnClickListener(new View.OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                if (isShift) {
+                    shiftLocked = !shiftLocked;
+                    updateModifierVisual(tv, baseLabel, shiftLocked);
+                    sendJsKey(shiftLocked ? "keydown" : "keyup", jsKey, jsCode, keyCode);
+                } else {
+                    ctrlLocked = !ctrlLocked;
+                    updateModifierVisual(tv, baseLabel, ctrlLocked);
+                    sendJsKey(ctrlLocked ? "keydown" : "keyup", jsKey, jsCode, keyCode);
+                }
+            }
+        });
+        return tv;
+    }
+
+    private void updateModifierVisual(TextView tv, String baseLabel, boolean locked) {
+        if (tv == null) return;
+        tv.setText(locked ? baseLabel + "●" : baseLabel);
+        tv.setBackground(pillBg(locked ? Color.argb(215, 146, 116, 48) : Color.argb(150, 38, 42, 48)));
+    }
+
+    private void releaseLockedModifiers() {
+        if (shiftLocked) {
+            shiftLocked = false;
+            updateModifierVisual(btnShift, "冲刺", false);
+            sendJsKey("keyup", "Shift", "ShiftLeft", 16);
+        }
+        if (ctrlLocked) {
+            ctrlLocked = false;
+            updateModifierVisual(btnCtrl, "快进", false);
+            sendJsKey("keyup", "Control", "ControlLeft", 17);
+        }
+    }
+
+    private void applyOverlayOpacity() {
+        float a = PAD_ALPHAS[opacityIndex];
+        if (dpadPanel != null) dpadPanel.setAlpha(a);
+        if (actionPanel != null) actionPanel.setAlpha(a);
+        if (extraScroll != null) extraScroll.setAlpha(a);
+    }
+
+    private void syncOverlayVisibility() {
+        int vis = padVisible ? View.VISIBLE : View.GONE;
+        if (dpadPanel != null) dpadPanel.setVisibility(vis);
+        if (actionPanel != null) actionPanel.setVisibility(vis);
+        if (btnMore != null) btnMore.setVisibility(vis);
+        if (btnAlpha != null) btnAlpha.setVisibility(vis);
+        if (extraScroll != null) extraScroll.setVisibility(padVisible && extraVisible ? View.VISIBLE : View.GONE);
+        if (!padVisible) {
+            releaseLockedModifiers();
+        }
+    }
+
+    private void buildVirtualOverlay(FrameLayout root) {
+        // 1) Left ergonomic 3x3 cross D-Pad (Arrow / WASD switchable)
+        dpadPanel = new LinearLayout(this);
+        dpadPanel.setOrientation(LinearLayout.VERTICAL);
+        dpadPanel.setGravity(Gravity.CENTER);
+
+        LinearLayout dRow1 = new LinearLayout(this);
+        dRow1.setOrientation(LinearLayout.HORIZONTAL);
+        dRow1.addView(makeSpacer(46, 40));
+        dRow1.addView(makeDpadBtn("↑", 0));
+        dRow1.addView(makeSpacer(46, 40));
+
+        LinearLayout dRow2 = new LinearLayout(this);
+        dRow2.setOrientation(LinearLayout.HORIZONTAL);
+        dRow2.addView(makeDpadBtn("←", 2));
+        btnDpadMode = new TextView(this);
+        btnDpadMode.setText("十");
+        btnDpadMode.setTextColor(Color.argb(230, 220, 226, 236));
+        btnDpadMode.setTextSize(12f);
+        btnDpadMode.setGravity(Gravity.CENTER);
+        btnDpadMode.setBackground(pillBg(Color.argb(125, 48, 52, 60)));
+        LinearLayout.LayoutParams modeLp = new LinearLayout.LayoutParams(dp(46), dp(40));
+        modeLp.setMargins(dp(2), dp(2), dp(2), dp(2));
+        btnDpadMode.setLayoutParams(modeLp);
+        btnDpadMode.setOnClickListener(new View.OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                wasdMode = !wasdMode;
+                btnDpadMode.setText(wasdMode ? "W" : "十");
+                Toast.makeText(MainActivity.this, wasdMode ? "方向键已切换为 WASD" : "方向键已切换为箭头", Toast.LENGTH_SHORT).show();
+            }
+        });
+        dRow2.addView(btnDpadMode);
+        dRow2.addView(makeDpadBtn("→", 3));
+
+        LinearLayout dRow3 = new LinearLayout(this);
+        dRow3.setOrientation(LinearLayout.HORIZONTAL);
+        dRow3.addView(makeSpacer(46, 40));
+        dRow3.addView(makeDpadBtn("↓", 1));
+        dRow3.addView(makeSpacer(46, 40));
+
+        dpadPanel.addView(dRow1);
+        dpadPanel.addView(dRow2);
+        dpadPanel.addView(dRow3);
+
+        FrameLayout.LayoutParams dpadLp = new FrameLayout.LayoutParams(
                 FrameLayout.LayoutParams.WRAP_CONTENT,
                 FrameLayout.LayoutParams.WRAP_CONTENT,
                 Gravity.BOTTOM | Gravity.START
         );
-        padLp.setMargins(dp(56), 0, 0, dp(10));
-        root.addView(virtualPad, padLp);
+        dpadLp.setMargins(dp(10), 0, 0, dp(48));
+        root.addView(dpadPanel, dpadLp);
 
-        // Minimal corner toggle button
-        TextView toggle = new TextView(this);
-        toggle.setText("键");
-        toggle.setTextColor(Color.argb(220, 240, 242, 245));
-        toggle.setTextSize(13f);
-        toggle.setGravity(Gravity.CENTER);
-        toggle.setBackground(pillBg(Color.argb(120, 35, 37, 42)));
-        FrameLayout.LayoutParams togLp = new FrameLayout.LayoutParams(dp(38), dp(38), Gravity.BOTTOM | Gravity.START);
-        togLp.setMargins(dp(10), 0, 0, dp(10));
+        // 2) Right 2x4 primary action cluster
+        actionPanel = new LinearLayout(this);
+        actionPanel.setOrientation(LinearLayout.VERTICAL);
+        actionPanel.setGravity(Gravity.END);
+
+        LinearLayout aRow1 = new LinearLayout(this);
+        aRow1.setOrientation(LinearLayout.HORIZONTAL);
+        aRow1.addView(makeKeyBtn("确定", "Enter", "Enter", 13, 48, 38,
+                Color.argb(185, 56, 85, 115), Color.argb(230, 74, 112, 150)));
+        aRow1.addView(makeKeyBtn("取消", "Escape", "Escape", 27, 48, 38,
+                Color.argb(185, 138, 51, 51), Color.argb(230, 174, 68, 68)));
+        aRow1.addView(makeKeyBtn("Z", "z", "KeyZ", 90));
+        aRow1.addView(makeKeyBtn("X", "x", "KeyX", 88));
+
+        LinearLayout aRow2 = new LinearLayout(this);
+        aRow2.setOrientation(LinearLayout.HORIZONTAL);
+        btnShift = makeLockModifierBtn("冲刺", "Shift", "ShiftLeft", 16, true);
+        btnCtrl = makeLockModifierBtn("快进", "Control", "ControlLeft", 17, false);
+        aRow2.addView(btnShift);
+        aRow2.addView(btnCtrl);
+        aRow2.addView(makeKeyBtn("空格", " ", "Space", 32));
+        aRow2.addView(makeKeyBtn("Tab", "Tab", "Tab", 9));
+
+        actionPanel.addView(aRow1);
+        actionPanel.addView(aRow2);
+
+        FrameLayout.LayoutParams actLp = new FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.WRAP_CONTENT,
+                FrameLayout.LayoutParams.WRAP_CONTENT,
+                Gravity.BOTTOM | Gravity.END
+        );
+        actLp.setMargins(0, 0, dp(10), dp(8));
+        root.addView(actionPanel, actLp);
+
+        // 3) Top-center scrollable extra-keys strip (22 compact keys)
+        extraScroll = new HorizontalScrollView(this);
+        extraScroll.setHorizontalScrollBarEnabled(false);
+        LinearLayout extraRow = new LinearLayout(this);
+        extraRow.setOrientation(LinearLayout.HORIZONTAL);
+        extraRow.setGravity(Gravity.CENTER_VERTICAL);
+        extraRow.setPadding(dp(4), dp(2), dp(4), dp(2));
+
+        String[] exLabels = new String[]{
+                "PgUp", "PgDn", "Q", "W", "E", "R", "A", "S", "D", "F", "C", "V",
+                "1", "2", "3", "4", "5", "6", "Alt", "F1", "F2", "F5"
+        };
+        String[] exKeys = new String[]{
+                "PageUp", "PageDown", "q", "w", "e", "r", "a", "s", "d", "f", "c", "v",
+                "1", "2", "3", "4", "5", "6", "Alt", "F1", "F2", "F5"
+        };
+        String[] exCodes = new String[]{
+                "PageUp", "PageDown", "KeyQ", "KeyW", "KeyE", "KeyR", "KeyA", "KeyS", "KeyD", "KeyF", "KeyC", "KeyV",
+                "Digit1", "Digit2", "Digit3", "Digit4", "Digit5", "Digit6", "AltLeft", "F1", "F2", "F5"
+        };
+        int[] exKeyCodes = new int[]{
+                33, 34, 81, 87, 69, 82, 65, 83, 68, 70, 67, 86,
+                49, 50, 51, 52, 53, 54, 18, 112, 113, 116
+        };
+        int exBase = Color.argb(150, 38, 42, 48);
+        int exPress = Color.argb(215, 56, 85, 115);
+        for (int i = 0; i < exLabels.length; i++) {
+            extraRow.addView(makeKeyBtn(exLabels[i], exKeys[i], exCodes[i], exKeyCodes[i], 42, 34, exBase, exPress));
+        }
+        extraScroll.addView(extraRow);
+
+        FrameLayout.LayoutParams exLp = new FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.WRAP_CONTENT,
+                FrameLayout.LayoutParams.WRAP_CONTENT,
+                Gravity.TOP | Gravity.CENTER_HORIZONTAL
+        );
+        exLp.setMargins(dp(10), dp(8), dp(10), 0);
+        root.addView(extraScroll, exLp);
+
+        // 4) Bottom-left master control bar: 键 / 更多 / 透
+        LinearLayout ctrlBar = new LinearLayout(this);
+        ctrlBar.setOrientation(LinearLayout.HORIZONTAL);
+        ctrlBar.setGravity(Gravity.CENTER_VERTICAL);
+
+        TextView toggle = makeSmallCtrlPill("键", 38, 34);
         toggle.setOnClickListener(new View.OnClickListener() {
             @Override
             public void onClick(View v) {
-                virtualPad.setVisibility(virtualPad.getVisibility() == View.VISIBLE ? View.GONE : View.VISIBLE);
+                padVisible = !padVisible;
+                syncOverlayVisibility();
             }
         });
-        root.addView(toggle, togLp);
+
+        btnMore = makeSmallCtrlPill("更多", 44, 34);
+        btnMore.setOnClickListener(new View.OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                extraVisible = !extraVisible;
+                syncOverlayVisibility();
+            }
+        });
+
+        btnAlpha = makeSmallCtrlPill("透", 34, 34);
+        btnAlpha.setOnClickListener(new View.OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                opacityIndex = (opacityIndex + 1) % PAD_ALPHAS.length;
+                applyOverlayOpacity();
+            }
+        });
+
+        ctrlBar.addView(toggle);
+        ctrlBar.addView(btnMore);
+        ctrlBar.addView(btnAlpha);
+
+        FrameLayout.LayoutParams ctrlLp = new FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.WRAP_CONTENT,
+                FrameLayout.LayoutParams.WRAP_CONTENT,
+                Gravity.BOTTOM | Gravity.START
+        );
+        ctrlLp.setMargins(dp(8), 0, 0, dp(8));
+        root.addView(ctrlBar, ctrlLp);
+
+        applyOverlayOpacity();
+        syncOverlayVisibility();
+    }
+
+    private static String escapeJsSingle(String s) {
+        if (s == null) return "";
+        return s.replace("\\", "\\\\").replace("'", "\\'");
     }
 
     private void sendJsKey(String type, String key, String code, int keyCode) {
         if (webView == null) return;
-        String js = "(function(){try{var e=new KeyboardEvent('" + type + "',"
-                + "{key:'" + key + "',code:'" + code + "',keyCode:" + keyCode
-                + ",which:" + keyCode + ",bubbles:true,cancelable:true});"
-                + "document.dispatchEvent(e);window.dispatchEvent(e);}catch(_){}})();";
+        boolean sKey = shiftLocked || keyCode == 16;
+        boolean cKey = ctrlLocked || keyCode == 17;
+        boolean aKey = keyCode == 18;
+        String safeType = escapeJsSingle(type);
+        String safeKey = escapeJsSingle(key);
+        String safeCode = escapeJsSingle(code);
+        String js = "(function(){try{var kc=" + keyCode + ";"
+                + "var e=new KeyboardEvent('" + safeType + "',"
+                + "{key:'" + safeKey + "',code:'" + safeCode + "',keyCode:kc,which:kc,"
+                + "shiftKey:" + sKey + ",ctrlKey:" + cKey + ",altKey:" + aKey + ","
+                + "bubbles:true,cancelable:true});"
+                + "try{Object.defineProperty(e,'keyCode',{get:function(){return kc;}});}catch(_1){}"
+                + "try{Object.defineProperty(e,'which',{get:function(){return kc;}});}catch(_2){}"
+                + "var target=document.activeElement||document.body||document;"
+                + "target.dispatchEvent(e);}catch(_){}})();";
         webView.evaluateJavascript(js, null);
     }
 
@@ -527,6 +836,7 @@ public class MainActivity extends Activity {
     @Override
     protected void onPause() {
         super.onPause();
+        releaseLockedModifiers();
         if (webView != null) webView.onPause();
     }
 

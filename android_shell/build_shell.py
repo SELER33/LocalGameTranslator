@@ -109,8 +109,6 @@ def build_shell_apk(out_path: pathlib.Path) -> pathlib.Path:
             "--manifest", str(manifest),
             "--min-sdk-version", "24",
             "--target-sdk-version", "34",
-            "--version-code", "1",
-            "--version-name", "1.0.0",
             str(res_zip),
         ])
 

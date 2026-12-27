@@ -1975,6 +1975,7 @@ class TranslatorApp:
         icon_var = tk.StringVar(value="")
         out_var = tk.StringVar(value="")
         tpl_var = tk.StringVar(value="")
+        dlg_state = {"busy": False, "cleared_json": False}
 
         def _update_game_info(gd: str):
             gd = gd.strip()
@@ -1991,6 +1992,9 @@ class TranslatorApp:
                     name_var.set(res.default_app_name)
                 if not icon_var.get().strip() and res.default_icon_path:
                     icon_var.set(res.default_icon_path)
+                if not json_var.get().strip() and not dlg_state["cleared_json"] and res.detected_patch_path:
+                    json_var.set(res.detected_patch_path)
+                    dlg_state["cleared_json"] = False
                 if not out_var.get().strip():
                     safe_nm = re.sub(r'[\\/:*?"<>|]+', "_", res.default_app_name).strip(" ._") or "webgame"
                     out_var.set(os.path.join(os.path.dirname(res.game_root), f"{safe_nm}_android_exp.apk"))
@@ -2005,6 +2009,8 @@ class TranslatorApp:
             d = filedialog.askdirectory(parent=win, title="选择第一梯队 Windows 游戏根目录")
             if d:
                 game_var.set(d)
+                json_var.set("")
+                dlg_state["cleared_json"] = False
                 name_var.set("")
                 icon_var.set("")
                 out_var.set("")
@@ -2017,7 +2023,7 @@ class TranslatorApp:
             anchor=tk.W, pady=(0, 8)
         )
 
-        # 2) 可选译文 .zh.json
+        # 2) 可选译文 .zh.json / zh_patch_data.js
         row2 = ttk.Frame(frm)
         row2.pack(fill=tk.X, pady=(0, 6))
         ttk.Label(row2, text="内嵌译文(可选):", width=13).pack(side=tk.LEFT)
@@ -2026,16 +2032,21 @@ class TranslatorApp:
         def _browse_json():
             p = filedialog.askopenfilename(
                 parent=win,
-                title="选择可选的已翻译 .zh.json",
+                title="选择可选的已翻译 .zh.json 或 zh_patch_data.js",
                 initialdir=OUTPUT_DIR if os.path.isdir(OUTPUT_DIR) else ROOT,
-                filetypes=[("译文 JSON", "*.json")],
+                filetypes=[("译文 JSON / JS", "*.json;*.js"), ("所有文件", "*.*")],
             )
             if p:
                 json_var.set(p)
+                dlg_state["cleared_json"] = False
+
+        def _clear_json():
+            json_var.set("")
+            dlg_state["cleared_json"] = True
 
         btn_b_json = ttk.Button(row2, text="浏览...", command=_browse_json)
         btn_b_json.pack(side=tk.LEFT, padx=(0, 4))
-        btn_clr_json = ttk.Button(row2, text="清空", width=5, command=lambda: json_var.set(""))
+        btn_clr_json = ttk.Button(row2, text="清空", width=5, command=_clear_json)
         btn_clr_json.pack(side=tk.LEFT)
 
         # 3) 应用名称 & 图标
@@ -2101,8 +2112,8 @@ class TranslatorApp:
         ttk.Label(
             frm,
             text=(
-                "提示：首次转换会自动下载轻量化开源 WebView 壳（缓存于 20_env\\android_shell\\），全程零 Java 依赖；"
-                "生成的 APK 已自动重写唯一包名、大小写索引、Web 模式存档垫片与 v1/v2 双签名。"
+                "提示：若 PC 游戏目录已安装中文补丁（zh_patch.json / zh_patch_data.js），转换时将自动检测并内嵌到 APK；"
+                "首次转换自动下载轻量化开源 WebView 壳（缓存于 20_env\\android_shell\\），全程零 Java 依赖，并自动重写唯一包名、大小写索引、Web 存档垫片与 v1/v2 双签名。"
             ),
             style="Sub.TLabel",
             wraplength=wrap_w,
@@ -2115,8 +2126,6 @@ class TranslatorApp:
         ttk.Label(frm, textvariable=st_var, style="Sub.TLabel", wraplength=wrap_w, justify=tk.LEFT).pack(
             anchor=tk.W, pady=(0, 10)
         )
-
-        dlg_state = {"busy": False}
 
         def _safe_ui(fn):
             try:
@@ -2148,6 +2157,7 @@ class TranslatorApp:
             ic = icon_var.get().strip() or None
             op = out_var.get().strip() or None
             tp = tpl_var.get().strip() or None
+            auto_detect = not dlg_state["cleared_json"]
 
             def _worker():
                 try:
@@ -2163,6 +2173,7 @@ class TranslatorApp:
                             lambda f=frac, t=txt: (prog_var.set(f * 100.0), st_var.set(t))
                         ),
                         cancel_event=self.cancel_event,
+                        auto_detect_patch=auto_detect,
                     )
 
                     def _ok():

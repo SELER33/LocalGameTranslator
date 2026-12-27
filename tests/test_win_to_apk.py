@@ -57,7 +57,7 @@ def _build_synthetic_axml(strings: list[str], utf8: bool = True, tail: bytes = b
     return bytes(out)
 
 
-def _make_fake_shell_apk(path: str, utf8: bool = True) -> None:
+def _make_fake_shell_apk(path: str, utf8: bool = True, version: str = "1.1.0") -> None:
     axml = _build_synthetic_axml(
         [
             "manifest",
@@ -65,6 +65,7 @@ def _make_fake_shell_apk(path: str, utf8: bool = True) -> None:
             win_to_apk.TEMPLATE_PACKAGE_NAME,
             win_to_apk.TEMPLATE_APP_LABEL,
             "com.lgt.shell.template.MainActivity",
+            version,
         ],
         utf8=utf8,
     )
@@ -282,18 +283,47 @@ class TestWinToApk(unittest.TestCase):
             self.assertTrue(any(s.startswith("com.lgt.g_") for s in m_strs))
 
     def test_android_shell_manifest_and_gui_experimental_notice(self):
+        # 校验 Manifest 版本号（单源真相）及 build_shell.py 不得硬编码旧版本
         manifest_path = os.path.join(ROOT, "android_shell", "AndroidManifest.xml")
         tree = ET.parse(manifest_path)
         root = tree.getroot()
         self.assertEqual(root.attrib.get("package"), win_to_apk.TEMPLATE_PACKAGE_NAME)
         ns = "{http://schemas.android.com/apk/res/android}"
+        self.assertEqual(root.attrib.get(f"{ns}versionCode"), "2")
+        self.assertEqual(root.attrib.get(f"{ns}versionName"), "1.1.0")
         act = root.find("./application/activity")
         self.assertIsNotNone(act)
         self.assertEqual(act.attrib.get(f"{ns}name"), "com.lgt.shell.template.MainActivity")
 
-        # 校验壳编译脚本语法
+        # 校验壳编译脚本语法且不硬编码旧版本号
         build_py = os.path.join(ROOT, "android_shell", "build_shell.py")
         py_compile.compile(build_py, doraise=True)
+        with open(build_py, "r", encoding="utf-8") as bf:
+            build_src = bf.read()
+        self.assertNotIn('"1.0.0"', build_src)
+        self.assertNotIn('"--version-code", "1"', build_src)
+
+        # 校验 MainActivity.java 包含扩展虚拟按键与 keyCode 守卫单目标派发
+        java_path = os.path.join(ROOT, "android_shell", "src", "com", "lgt", "shell", "template", "MainActivity.java")
+        with open(java_path, "r", encoding="utf-8") as jvf:
+            java_src = jvf.read()
+        for token in (
+            "ShiftLeft",
+            "ControlLeft",
+            "Space",
+            "Tab",
+            "PageUp",
+            "PageDown",
+            "KeyZ",
+            "KeyX",
+            "KeyQ",
+            "KeyW",
+            "F5",
+            "Object.defineProperty(e,'keyCode'",
+            "target.dispatchEvent(e)",
+        ):
+            self.assertIn(token, java_src)
+        self.assertNotIn("document.dispatchEvent(e);window.dispatchEvent(e);", java_src)
 
         # 校验 GUI 按钮及实验性弹窗提醒文案
         with open(os.path.join(ROOT, "30_src", "gui.py"), "r", encoding="utf-8") as gf:
@@ -369,6 +399,135 @@ class TestWinToApk(unittest.TestCase):
         self.assertIn("github.com: HTTP 404", err_msg)
         self.assertIn("ghfast.top: EOF occurred", err_msg)
         self.assertFalse(os.path.exists(os.path.join(cache_dir2, win_to_apk.SHELL_APK_FILENAME + ".part")))
+
+    def test_auto_inherit_existing_pc_zh_patch_json_and_js(self):
+        # 1) RPG Maker MV 已打补丁目录（www/zh_patch.json + www/zh_patch_nwjs.js + <!-- ZH_PATCH_START -->）
+        game_dir = os.path.join(self.tmp, "PatchedMV")
+        os.makedirs(os.path.join(game_dir, "www", "js"))
+        with open(os.path.join(game_dir, "package.json"), "w", encoding="utf-8") as f:
+            json.dump({"main": "www/index.html"}, f)
+        with open(os.path.join(game_dir, "www", "index.html"), "w", encoding="utf-8") as f:
+            f.write(
+                "<html><head></head><body>"
+                "<!-- ZH_PATCH_START --><script src=\"zh_patch_nwjs.js\"></script><!-- ZH_PATCH_END -->"
+                "</body></html>"
+            )
+        with open(os.path.join(game_dir, "www", "js", "rpg_core.js"), "w", encoding="utf-8") as f:
+            f.write("// mv")
+        with open(os.path.join(game_dir, "www", "zh_patch.json"), "w", encoding="utf-8") as f:
+            json.dump({"New Game": "新的开始", "Continue": "继续游戏", "Same": "Same"}, f, ensure_ascii=False)
+        with open(os.path.join(game_dir, "www", "zh_patch_nwjs.js"), "w", encoding="utf-8") as f:
+            f.write("// old pc patch")
+
+        insp = win_to_apk.inspect_win_game_for_apk(game_dir)
+        self.assertTrue(insp.supported)
+        self.assertEqual(os.path.basename(insp.detected_patch_path), "zh_patch.json")
+        self.assertIn("已自动检测到 PC 中文补丁", insp.summary)
+
+        shell_apk = os.path.join(self.tmp, "shell_v2.apk")
+        _make_fake_shell_apk(shell_apk, utf8=True, version="1.1.0")
+        ks_dir = os.path.join(self.tmp, "ks_inherit")
+        out_apk = os.path.join(self.tmp, "inherited.apk")
+
+        _sub, _path, summary = win_to_apk.build_apk_from_win_game(
+            game_dir,
+            out_apk_path=out_apk,
+            json_path=None,
+            template_apk_path=shell_apk,
+            keystore_dir=ks_dir,
+        )
+        self.assertIn("译文：2 条", summary)
+        with zipfile.ZipFile(out_apk, "r") as zf:
+            html = zf.read("assets/www/index.html").decode("utf-8")
+            self.assertIn("zh_patch_data.js", html)
+            self.assertIn("zh_patch_nwjs.js", html)
+            data_js = zf.read("assets/www/zh_patch_data.js").decode("utf-8")
+            self.assertIn("window.__ZH_PATCH_ANDROID_DEFAULT_FONT__=true", data_js)
+            self.assertIn("新的开始", data_js)
+            self.assertNotIn('"Same":"Same"', data_js)
+
+        # 显式关闭自动继承时应导出纯原版无补丁 APK
+        out_clean = os.path.join(self.tmp, "clean_no_patch.apk")
+        _sub, _path, summary_clean = win_to_apk.build_apk_from_win_game(
+            game_dir,
+            out_apk_path=out_clean,
+            json_path=None,
+            auto_detect_patch=False,
+            template_apk_path=shell_apk,
+            keystore_dir=ks_dir,
+        )
+        self.assertIn("译文：0 条", summary_clean)
+        with zipfile.ZipFile(out_clean, "r") as zf:
+            self.assertNotIn("assets/www/zh_patch_data.js", zf.namelist())
+            self.assertNotIn("zh_patch_nwjs.js", zf.read("assets/www/index.html").decode("utf-8"))
+
+        # 2) Twine / 内联 zh_patch_data.js 自动继承
+        tw_dir = os.path.join(self.tmp, "PatchedTwine")
+        os.makedirs(tw_dir)
+        with open(os.path.join(tw_dir, "story.html"), "w", encoding="utf-8") as f:
+            f.write("<html><body><tw-storydata name='T'></tw-storydata></body></html>")
+        with open(os.path.join(tw_dir, "zh_patch_data.js"), "w", encoding="utf-8") as f:
+            f.write('window.__ZH_PATCH_INLINE_DICT__={"Hello":"你好"};\n')
+
+        tw_insp = win_to_apk.inspect_win_game_for_apk(tw_dir)
+        self.assertTrue(tw_insp.supported)
+        self.assertEqual(os.path.basename(tw_insp.detected_patch_path), "zh_patch_data.js")
+        out_tw = os.path.join(self.tmp, "twine_inherited.apk")
+        _sub, _path, tw_sum = win_to_apk.build_apk_from_win_game(
+            tw_dir,
+            out_apk_path=out_tw,
+            json_path=None,
+            template_apk_path=shell_apk,
+            keystore_dir=ks_dir,
+        )
+        self.assertIn("译文：1 条", tw_sum)
+        with zipfile.ZipFile(out_tw, "r") as zf:
+            self.assertIn("你好", zf.read("assets/www/zh_patch_data.js").decode("utf-8"))
+
+    def test_shell_cache_auto_upgrades_from_legacy_1_0_0(self):
+        from unittest import mock
+
+        cache_dir = os.path.join(self.tmp, "shell_upgrade_cache")
+        os.makedirs(cache_dir, exist_ok=True)
+        cached = os.path.join(cache_dir, win_to_apk.SHELL_APK_FILENAME)
+        _make_fake_shell_apk(cached, utf8=True, version="1.0.0")
+        self.assertTrue(win_to_apk.is_valid_shell_template(cached, min_version=None))
+        self.assertFalse(win_to_apk.is_valid_shell_template(cached, min_version=win_to_apk.MIN_SHELL_VERSION))
+
+        turbo_mod = importlib.import_module("30_src.turbo_dl")
+
+        def _fake_turbo_upgrade(_urls, dest, **_kwargs):
+            _make_fake_shell_apk(dest, utf8=True, version="1.1.0")
+            return True
+
+        with mock.patch.object(turbo_mod, "download_with_33turbo", side_effect=_fake_turbo_upgrade) as m_turbo:
+            got = win_to_apk.ensure_webview_shell_apk(cache_dir=cache_dir)
+            self.assertEqual(m_turbo.call_count, 1)
+            self.assertTrue(win_to_apk.is_valid_shell_template(got, min_version=win_to_apk.MIN_SHELL_VERSION))
+
+        # 若远端暂不可用但本地已有合法旧版缓存，则应优雅回退而不报错
+        cache_dir_fb = os.path.join(self.tmp, "shell_upgrade_fallback")
+        os.makedirs(cache_dir_fb, exist_ok=True)
+        cached_fb = os.path.join(cache_dir_fb, win_to_apk.SHELL_APK_FILENAME)
+        _make_fake_shell_apk(cached_fb, utf8=True, version="1.0.0")
+
+        class _FakeFailClient:
+            def __init__(self, **_kwargs):
+                pass
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                return False
+
+            def stream(self, *_args, **_kwargs):
+                raise RuntimeError("offline")
+
+        with mock.patch.object(turbo_mod, "download_with_33turbo", return_value=False), \
+             mock.patch.object(win_to_apk.httpx, "Client", _FakeFailClient):
+            got_fb = win_to_apk.ensure_webview_shell_apk(cache_dir=cache_dir_fb)
+            self.assertEqual(os.path.abspath(got_fb), os.path.abspath(cached_fb))
 
 
 if __name__ == "__main__":

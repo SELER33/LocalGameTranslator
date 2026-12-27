@@ -177,5 +177,75 @@ class TestGuiDialogLayout(unittest.TestCase):
             root.destroy()
 
 
+class TestDesktopNavigation(unittest.TestCase):
+    def setUp(self):
+        import tkinter as tk
+        from unittest.mock import patch
+        from gt_core.config import AppConfig
+        try:
+            root = tk.Tk()
+        except tk.TclError:
+            self.skipTest("No display available")
+        self.addCleanup(root.destroy)
+        root.attributes("-alpha", 0.0)
+        self.root = root
+        with patch.object(gui, "load_config", return_value=AppConfig()), \
+             patch.object(gui, "ensure_base_structure"), \
+             patch.object(gui.TranslatorApp, "_init_state_async"):
+            self.app = gui.TranslatorApp(root)
+        root.update()
+
+    def test_page_state_and_log(self):
+        app = self.app
+        app.input_var.set("sample.json")
+        app.include_cheat_box_var.set(True)
+        for i, (button, mark) in enumerate(app._nav):
+            button.invoke()
+            self.root.update()
+            self.assertTrue(app._pages[i].winfo_ismapped())
+            self.assertEqual(sum(p.winfo_ismapped() for p in app._pages), 1)
+            self.assertTrue(button.instate(["selected"]))
+        self.assertEqual(app.input_var.get(), "sample.json")
+        self.assertTrue(app.include_cheat_box_var.get())
+        app._toggle.invoke()
+        self.root.update()
+        self.assertFalse(app.log_box.winfo_ismapped())
+        app._toggle.invoke()
+        self.root.update()
+        self.assertTrue(app.log_box.winfo_ismapped())
+
+    def test_busy_controls_and_cancel(self):
+        app = self.app
+        for mode in ("translate", "deploy", "extract", "scan"):
+            app.cancel_event.clear()
+            app._set_busy(True, mode)
+            app._show_page(2)
+            self.root.update()
+            self.assertTrue(all(w.instate(["disabled"]) for w in app._actions))
+            self.assertEqual(app.btn_stop.winfo_ismapped(), mode == "translate")
+            self.assertEqual(app.btn_cancel_deploy.winfo_ismapped(), mode == "deploy")
+            if mode == "translate":
+                app.btn_stop.invoke()
+                self.assertTrue(app.cancel_event.is_set())
+                self.assertTrue(app.btn_stop.instate(["disabled"]))
+            app._set_busy(False)
+            self.root.update()
+            self.assertTrue(app.backend_cb.instate(["readonly", "!disabled"]))
+            self.assertTrue(app.btn_oneclick_all.instate(["!disabled"]))
+
+    def test_cancel_chooser_does_not_launch_translation(self):
+        from unittest.mock import patch
+        app = self.app
+        with patch.object(app, "_check_backend_ready", return_value=True), \
+             patch.object(gui.filedialog, "askopenfilename", return_value="") as pick_file, \
+             patch.object(gui.filedialog, "askdirectory", return_value="") as pick_game, \
+             patch.object(app, "_launch_translation_job") as launch:
+            app._start_translate()
+            app._start_oneclick_pipeline()
+            pick_file.assert_called_once()
+            pick_game.assert_called_once()
+            launch.assert_not_called()
+
+
 if __name__ == "__main__":
     unittest.main()

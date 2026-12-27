@@ -7,9 +7,9 @@ on:
   workflow_dispatch:
     inputs:
       version:
-        description: "Semver version (3-part, e.g. 1.12.0)"
+        description: "Semver version (3-part, e.g. 2.0.0)"
         required: true
-        default: "1.12.0"
+        default: "2.0.0"
 
 permissions:
   contents: write
@@ -79,7 +79,7 @@ jobs:
           $tag = "${{ github.ref_name }}"
           if ($tag -match "^v(\d+\.\d+\.\d+)$") { $ver = "$($Matches[1])" }
           elseif ("${{ inputs.version }}") { $ver = "${{ inputs.version }}" }
-          else { $ver = "1.12.0" }
+          else { $ver = "2.0.0" }
           python build_exe.py --version $ver --compiler mingw64
       - name: Generate SHA256 checksum
         shell: pwsh
@@ -107,7 +107,14 @@ jobs:
           $hashShell = (Get-FileHash lgt_webview_shell.apk -Algorithm SHA256).Hash.ToLower()
           $sizeMb = [math]::Round((Get-Item GameTranslator.exe).Length / 1MB, 2)
           $shellKb = [math]::Round((Get-Item lgt_webview_shell.apk).Length / 1KB, 1)
-          $lines = @(
+          $lines = @()
+          if (Test-Path "RELEASE_NOTES.md") {
+            $lines += (Get-Content -Path "RELEASE_NOTES.md" -Raw -Encoding UTF8).TrimEnd()
+            $lines += ""
+            $lines += "---"
+            $lines += ""
+          }
+          $lines += @(
             "## 自动构建与校验信息（GitHub Actions 云端可重现构建）",
             "",
             "- 标签版本：$tag",
@@ -124,6 +131,7 @@ jobs:
           gh release view $tag *> $null
           if ($LASTEXITCODE -eq 0) {
             gh release upload $tag GameTranslator.exe lgt_webview_shell.apk SHA256SUMS.txt --clobber
+            gh release edit $tag --notes-file $notesFile
           } else {
-            gh release create $tag GameTranslator.exe lgt_webview_shell.apk SHA256SUMS.txt --title "$tag" --notes-file $notesFile --generate-notes
+            gh release create $tag GameTranslator.exe lgt_webview_shell.apk SHA256SUMS.txt --title "$tag" --notes-file $notesFile
           }

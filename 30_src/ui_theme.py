@@ -16,20 +16,20 @@ import tkinter as tk
 from tkinter import font as tkfont, ttk
 
 DARK_PALETTE = {
-    # Surfaces（统一 #23252A 卡片/面板底色，确保嵌套 Frame 无拼块色差）
+    # Surfaces（统一 #1C242F 卡片/面板底色，确保嵌套 Frame 无拼块色差）
     "bg": "#1E1F22",
-    "surface": "#23252A",
+    "surface": "#1C242F",
     "surface_alt": "#2E3138",
-    "field": "#18191D",
+    "field": "#101722",
     "field_disabled": "#202227",
-    "log_bg": "#16181B",
-    "border": "#3B3F48",
+    "log_bg": "#111821",
+    "border": "#384658",
     "border_strong": "#4D525E",
     # Text & semantic indicators（低饱和度军工协调色）
     "fg": "#E6E8EC",
     "fg_title": "#F0F2F5",
     "fg_label": "#CFD5E0",
-    "fg_muted": "#9BA3B0",
+    "fg_muted": "#A9B8CA",
     "fg_readonly": "#D6DAE2",
     "fg_disabled": "#696E78",
     "ready": "#64A87B",
@@ -39,21 +39,21 @@ DARK_PALETTE = {
     "select_fg": "#FFFFFF",
     "focus_ring": "#567B9F",
     # 🔵 主权重（低饱和度苏联冷钢蓝 / 磁暴钢蓝）
-    "primary_bg": "#385573",
-    "primary_hover": "#46688B",
-    "primary_pressed": "#2B435B",
+    "primary_bg": "#3968A0",
+    "primary_hover": "#487DBB",
+    "primary_pressed": "#284F80",
     "primary_disabled_bg": "#2A313A",
     "primary_disabled_fg": "#6D7682",
     "primary_fg": "#EDF1F5",
     "primary_border": "#567B9F",
     # 🟡 次权重（低饱和度苏联旧铜金 / 战地暗赭黄）
-    "secondary_bg": "#7A622E",
-    "secondary_hover": "#8F7438",
-    "secondary_pressed": "#634F24",
+    "secondary_bg": "#344A62",
+    "secondary_hover": "#405D7C",
+    "secondary_pressed": "#263A51",
     "secondary_disabled_bg": "#353127",
     "secondary_disabled_fg": "#78705F",
-    "secondary_fg": "#F6F2E6",
-    "secondary_border": "#A18444",
+    "secondary_fg": "#EDF5FF",
+    "secondary_border": "#526D8C",
     # 🔴 高危 / 中止权重（低饱和度苏联暗铁红 / 铁锈军红）
     "danger_bg": "#8A3333",
     "danger_hover": "#A13E3E",
@@ -63,8 +63,8 @@ DARK_PALETTE = {
     "danger_fg": "#F5ECEC",
     "danger_border": "#B05050",
     # ⚪ 低权重辅助（战地枪铁灰）
-    "neutral_bg": "#32353B",
-    "neutral_hover": "#3F434C",
+    "neutral_bg": "#293544",
+    "neutral_hover": "#3C4E63",
     "neutral_pressed": "#27292E",
     "neutral_disabled_bg": "#26282D",
     "neutral_disabled_fg": "#696E78",
@@ -107,12 +107,12 @@ def _build_checkbox_image(root: tk.Tk, size: int, checked: bool, disabled: bool 
         fill_c = p["field_disabled"] if not checked else "#4A2B2C"
         mark_c = "#8C867C"
     else:
-        border_c = "#585D68" if not checked else p["danger_border"]
-        fill_c = p["field"] if not checked else p["danger_bg"]
+        border_c = "#585D68" if not checked else p["primary_border"]
+        fill_c = p["field"] if not checked else p["primary_bg"]
         mark_c = p["secondary_fg"]
 
     half = size / 2.0 - 0.8
-    corner_r = max(2.0, size * 0.14)
+    corner_r = 0.0
     border_w = max(1.3, size * 0.085)
     cx = cy = size / 2.0
     stroke_r = max(1.15, size * 0.082)
@@ -161,7 +161,7 @@ def _build_radio_image(root: tk.Tk, size: int, selected: bool, disabled: bool = 
         fill_c = p["field_disabled"]
         dot_c = "#8C6565"
     else:
-        border_c = "#585D68" if not selected else p["danger_border"]
+        border_c = "#585D68" if not selected else p["primary_border"]
         fill_c = p["field"]
         dot_c = p["secondary_fg"]
 
@@ -176,7 +176,7 @@ def _build_radio_image(root: tk.Tk, size: int, selected: bool, disabled: bool = 
         row: list[str] = []
         for x in range(size):
             px = x + 0.5
-            d = math.hypot(px - cx, py - cy)
+            d = max(abs(px - cx), abs(py - cy))
             outer_a = max(0.0, min(1.0, outer_r + 0.5 - d))
             if outer_a <= 0.0:
                 row.append(surf)
@@ -299,6 +299,9 @@ def apply_dark_titlebar(win: tk.Misc) -> bool:
         win.update_idletasks()
         hwnd = ctypes.windll.user32.GetParent(win.winfo_id()) or win.winfo_id()
         val = ctypes.c_int(1)
+        # DWMWCP_DONOTROUND for the application window and Tk dialogs.
+        ctypes.windll.dwmapi.DwmSetWindowAttribute(
+            ctypes.c_void_p(hwnd), 33, ctypes.byref(val), ctypes.sizeof(val))
         for attr in (20, 19):  # DWMWA_USE_IMMERSIVE_DARK_MODE (Win11/Win10 2004+ / 1809+)
             res = ctypes.windll.dwmapi.DwmSetWindowAttribute(
                 hwnd, attr, ctypes.byref(val), ctypes.sizeof(val)
@@ -643,4 +646,11 @@ def apply_dark_theme(root: tk.Tk) -> ttk.Style:
         background=[("active", "#3A3E48")],
     )
 
+    # A flat fill with a rectangular focus outline instead of the clam button border.
+    style.layout("TButton", [("Button.padding", {"sticky":"nswe", "children":[
+        ("Button.focus", {"sticky":"nswe", "children":[("Button.label", {"sticky":"nswe"})]})
+    ]})])
+    style.configure("TButton", padding=(12, 7))
+    for role in ("Primary", "Secondary", "Danger"):
+        style.configure(role + ".TButton", padding=(12, 7))
     return style

@@ -135,7 +135,7 @@ python -m unittest discover -s tests -v
 
 :: 从源码重现单文件 EXE（Nuitka 原生编译，无 UPX）
 pip install nuitka zstandard ordered-set
-python build_exe.py --version 2.1.3
+python build_exe.py --version 2.1.4
 ```
 
 ## 许可协议

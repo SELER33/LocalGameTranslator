@@ -314,6 +314,29 @@ class TestDesktopNavigation(unittest.TestCase):
         self.assertFalse(app._detected_generic_loc)
         self.assertFalse(app._generic_jump_row.winfo_ismapped())
 
+    def test_no_excessive_empty_gap_between_body_and_footer(self):
+        app = self.app
+        for page_idx in (0, 2):
+            app._show_page(page_idx)
+            self.root.update_idletasks()
+            self.root.update()
+            canvas_h = app._canvas.winfo_height()
+            host_req_h = app._host.winfo_reqheight()
+            self.assertLessEqual(abs(canvas_h - host_req_h), 16, f"page {page_idx}: canvas={canvas_h}, req={host_req_h}")
+            page_bottom = app._pages[page_idx].winfo_rooty() + app._pages[page_idx].winfo_height()
+            prog_top = app.progress.winfo_rooty()
+            gap = prog_top - page_bottom
+            self.assertGreaterEqual(gap, 0)
+            self.assertLessEqual(gap, 40, f"page {page_idx}: empty gap={gap}px")
+
+        app._toggle.invoke()
+        self.root.update_idletasks()
+        self.root.update()
+        page_bottom = app._pages[2].winfo_rooty() + app._pages[2].winfo_height()
+        gap_collapsed = app.progress.winfo_rooty() - page_bottom
+        self.assertGreaterEqual(gap_collapsed, 0)
+        self.assertLessEqual(gap_collapsed, 40, f"collapsed log empty gap={gap_collapsed}px")
+
 
 if __name__ == "__main__":
     unittest.main()

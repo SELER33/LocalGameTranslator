@@ -303,10 +303,10 @@ def _apply_app_icon(root: tk.Tk) -> bool:
 class TranslatorApp:
     def __init__(self, root: tk.Tk):
         self.root = root
-        self.root.title("LocalGameTranslator  2.1.3    |    本地游戏翻译")
+        self.root.title("LocalGameTranslator  2.1.4    |    本地游戏翻译")
         _apply_app_icon(self.root)
-        self.root.geometry("1080x760")
-        self.root.minsize(820, 650)
+        self.root.geometry("1020x640")
+        self.root.minsize(820, 520)
 
         self.hw: HardwareInfo | None = None
         self.worker_thread: threading.Thread | None = None
@@ -346,29 +346,37 @@ class TranslatorApp:
             dpi_scale = 1.0
         pages = getattr(self, "_pages", ())
         max_page_row_w = max((_measure_min_horizontal_width(p) for p in pages), default=0)
+        max_page_h = max((p.winfo_reqheight() for p in pages), default=int(round(260 * dpi_scale)))
         sidebar = getattr(self, "_sidebar", None)
         sidebar_w = int(sidebar.winfo_reqwidth()) if sidebar is not None else int(round(190 * dpi_scale))
+        header = getattr(self, "_header", None)
+        footer = getattr(self, "_footer", None)
+        top_h = int(header.winfo_reqheight()) + int(round(36 * dpi_scale)) if header is not None else int(round(80 * dpi_scale))
+        foot_h = int(footer.winfo_reqheight()) if footer is not None else int(round(180 * dpi_scale))
+        needed_h = max_page_h + top_h + foot_h + int(round(16 * dpi_scale))
 
         cur_min_w, cur_min_h = self.root.minsize()
         base_w = max(
-            int(round(1040 * dpi_scale)),
-            req_w + int(round(48 * dpi_scale)),
-            sidebar_w + max_page_row_w + int(round(72 * dpi_scale)),
+            int(round(1000 * dpi_scale)),
+            req_w + int(round(40 * dpi_scale)),
+            sidebar_w + max_page_row_w + int(round(68 * dpi_scale)),
             cur_min_w if grow_only else 0,
         )
         base_h = max(
-            int(round(700 * dpi_scale)),
-            req_h + int(round(32 * dpi_scale)),
+            int(round(520 * dpi_scale)),
+            min(int(round(560 * dpi_scale)), needed_h),
             cur_min_h if grow_only else 0,
         )
         min_w = min(base_w, max(800, scr_w - 40))
-        min_h = min(base_h, max(600, scr_h - 60))
+        min_h = min(base_h, max(480, scr_h - 60))
 
         self.root.minsize(min_w, min_h)
         if not grow_only:
-            init_w = min(max(min_w, int(round(1080 * dpi_scale))), max(800, scr_w - 40))
-            init_h = min(max(min_h, int(round(760 * dpi_scale))), max(600, scr_h - 60))
+            init_w = min(max(min_w, int(round(1020 * dpi_scale))), max(800, scr_w - 40))
+            init_h = min(max(min_h, needed_h), max(520, scr_h - 60))
             self.root.geometry(f"{init_w}x{init_h}")
+            if hasattr(self, "_sync_body_height"):
+                self.root.after_idle(self._sync_body_height)
         else:
             cur_w = self.root.winfo_width()
             cur_h = self.root.winfo_height()
@@ -455,7 +463,7 @@ class TranslatorApp:
             return f
 
         def rule(parent):
-            ttk.Frame(parent, style="Rule.TFrame", height=1).pack(fill="x", pady=12)
+            ttk.Frame(parent, style="Rule.TFrame", height=1).pack(fill="x", pady=8)
 
         def action(parent, label, cmd, kind="", side="left", lock=True):
             button = ttk.Button(parent, text=label, command=cmd, cursor="hand2",
@@ -499,19 +507,31 @@ class TranslatorApp:
         sidebar.pack(side="left", fill="y")
         ttk.Label(sidebar, text="游戏翻译", style="Brand.TLabel", font=(face, 14, "bold")).pack(anchor="w", padx=12)
         ttk.Label(sidebar, text="LocalGameTranslator", style="Rail.TLabel").pack(anchor="w", padx=12)
-        ttk.Label(sidebar, text="v2.1.3", style="Rail.TLabel").pack(anchor="w", padx=12, pady=(2, 20))
-        main = ttk.Frame(self.root, padding=(22, 14, 22, 12))
+        ttk.Label(sidebar, text="v2.1.4", style="Rail.TLabel").pack(anchor="w", padx=12, pady=(2, 20))
+        self._main = main = ttk.Frame(self.root, padding=(20, 12, 20, 10))
         main.pack(side="left", fill="both", expand=True)
-        header = row(main)
+        self._header = header = row(main)
         action(header, "打开输出目录", lambda: _open_path(OUTPUT_DIR), side="right", lock=False)
         self._heading = ttk.Label(header, style="Page.TLabel", font=(face, 16, "bold"))
         self._heading.pack(side="left")
         rule(main)
-        footer = ttk.Frame(main)
-        footer.pack(side="bottom", fill="x")
+
+        body = ttk.Frame(main)
+        body.pack(side="top", fill="x")
+        self._canvas = canvas = tk.Canvas(body, background=style.lookup("TFrame", "background"),
+                                           highlightthickness=0, width=1, height=1)
+        self._body_scroll = scroll = ttk.Scrollbar(body, command=canvas.yview)
+        canvas.configure(yscrollcommand=scroll.set)
+        canvas.pack(side="left", fill="x", expand=True)
+        self._host = host = ttk.Frame(canvas, padding=(0, 0, 6, 0))
+        self._canvas_node = node = canvas.create_window(0, 0, anchor="nw", window=host)
+
+        self._footer = footer = ttk.Frame(main)
+        footer.pack(side="top", fill="both", expand=True)
+        ttk.Frame(footer, style="Rule.TFrame", height=1).pack(fill="x", pady=(8, 0))
         self.status_var = tk.StringVar(value="就绪")
         self.progress = ttk.Progressbar(footer, mode="determinate", maximum=100)
-        self.progress.pack(fill="x", pady=(8, 7))
+        self.progress.pack(fill="x", pady=(8, 6))
         status = row(footer)
         self.btn_stop = action(status, "停止并保存断点", self._request_cancel, "Danger", "right", False)
         self.btn_cancel_deploy = action(status, "取消任务", self._request_cancel, "Danger", "right", False)
@@ -522,7 +542,7 @@ class TranslatorApp:
         self._pct.pack(side="left", padx=(0, 10))
         self._status = ttk.Label(status, textvariable=self.status_var, width=1)
         self._status.pack(fill="x", expand=True, side="left")
-        bar = row(footer, 8)
+        self._log_bar = bar = row(footer, 6)
         self._toggle = action(bar, "收起日志", self._toggle_log, lock=False)
         self._copy_button = action(bar, "复制日志", self._copy_log, side="right", lock=False)
         ttk.Checkbutton(bar, text="跟随最新", variable=self._follow, cursor="hand2").pack(side="right")
@@ -535,26 +555,15 @@ class TranslatorApp:
         self.log_box.configure(yscrollcommand=log_scroll.set)
         self.log_box.pack(fill="both", expand=True, pady=(6, 0))
 
-        body = ttk.Frame(main)
-        body.pack(fill="both", expand=True)
-        self._canvas = canvas = tk.Canvas(body, background=style.lookup("TFrame", "background"),
-                                           highlightthickness=0, width=1, height=1)
-        scroll = ttk.Scrollbar(body, command=canvas.yview)
-        canvas.configure(yscrollcommand=scroll.set)
-        canvas.pack(side="left", fill="both", expand=True)
-        host = ttk.Frame(canvas, padding=(0, 0, 6, 0))
-        node = canvas.create_window(0, 0, anchor="nw", window=host)
+        self._last_canvas_h = -1
+        self._last_canvas_w = -1
+
         def resize(event=None):
-            canvas.itemconfigure(node, width=canvas.winfo_width())
-            canvas.configure(scrollregion=canvas.bbox("all"))
-            if host.winfo_reqheight() > canvas.winfo_height():
-                if not scroll.winfo_manager():
-                    scroll.pack(side="right", fill="y")
-            else:
-                scroll.pack_forget()
-                canvas.yview_moveto(0)
+            self._sync_body_height()
+
         canvas.bind("<Configure>", resize)
         host.bind("<Configure>", resize)
+        main.bind("<Configure>", resize)
         def wheel(event):
             if (str(event.widget).startswith(str(host)) or event.widget is canvas) and scroll.winfo_manager():
                 canvas.yview_scroll(-1 if event.delta > 0 else 1, "units")
@@ -699,6 +708,16 @@ class TranslatorApp:
         self.quant_cb = choice(config, self.quant_var, ("Q8_0","Q4_K_M"), 10)
         for box in (self.backend_cb, self.quant_cb):
             box.bind("<<ComboboxSelected>>", lambda e: setattr(self, "_hardware_edited", True))
+        from .turbo_dl import find_existing_33turbo, TURBO_VERSION
+        turbo_row = row(env, 10)
+        turbo_text = tk.StringVar()
+        def refresh_turbo():
+            hit = find_existing_33turbo()
+            status = "已校验" if hit else "待按需下载，可回退内置通道"
+            turbo_text.set(f"33Turbo {TURBO_VERSION}  ·  {status}")
+        action(turbo_row, "检查下载引擎", refresh_turbo)
+        ttk.Label(turbo_row, textvariable=turbo_text, style="Sub.TLabel").pack(side="left")
+        refresh_turbo()
         self.btn_deploy = action(row(env, 14), "部署运行环境", self._start_deploy, "Primary")
         rule(env)
         self.btn_manage_base = action(row(env), "迁移 / 卸载...", self._on_manage_base_click, "Danger")
@@ -706,6 +725,40 @@ class TranslatorApp:
         self._show_page(0)
         self._nav[4][0].configure(width=16)
         self._canvas.bind("<Configure>", self._fit_page_text, add="+")
+
+    def _sync_body_height(self):
+        canvas = self._canvas
+        host = self._host
+        scroll = self._body_scroll
+        main = self._main
+        cw = canvas.winfo_width()
+        if cw > 1 and cw != self._last_canvas_w:
+            self._last_canvas_w = cw
+            canvas.itemconfigure(self._canvas_node, width=cw)
+        req_h = max(1, host.winfo_reqheight())
+        avail_h = main.winfo_height()
+        if avail_h > 200:
+            top_h = self._header.winfo_height() + 38
+            if self._log_open:
+                bar_h = self.progress.winfo_reqheight() + self._status.winfo_reqheight() + self._log_bar.winfo_reqheight() + 32
+                min_footer = max(130, bar_h + 72)
+            else:
+                min_footer = max(72, self._footer.winfo_reqheight())
+            max_body_h = max(140, avail_h - top_h - min_footer)
+            target_h = max(1, min(req_h, max_body_h))
+        else:
+            target_h = req_h
+        if target_h != self._last_canvas_h:
+            self._last_canvas_h = target_h
+            canvas.configure(height=target_h)
+        canvas.configure(scrollregion=(0, 0, max(1, cw), req_h))
+        if req_h > target_h + 1:
+            if not scroll.winfo_manager():
+                scroll.pack(side="right", fill="y")
+        else:
+            if scroll.winfo_manager():
+                scroll.pack_forget()
+            canvas.yview_moveto(0)
 
     def _fit_page_text(self, event):
         for page in self._pages:
@@ -723,6 +776,7 @@ class TranslatorApp:
             button.state(["selected" if n == index else "!selected"])
             mark.configure(bg="#62ADFF" if n == index else "#121923")
         self._canvas.yview_moveto(0)
+        self.root.after_idle(self._sync_body_height)
 
     def _toggle_log(self):
         self._log_open = not self._log_open
@@ -731,6 +785,7 @@ class TranslatorApp:
         else:
             self.log_box.pack_forget()
         self._toggle.configure(text="收起日志" if self._log_open else "展开日志")
+        self.root.after_idle(self._sync_body_height)
 
     def _copy_log(self):
         content = self.log_box.get("1.0", "end-1c")

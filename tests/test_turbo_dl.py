@@ -65,6 +65,10 @@ class _FakeProc:
 class TestTurboDlIntegration(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.mkdtemp(prefix="ut_33turbo_")
+        pin = mock.patch.object(turbo_dl, "TURBO_EXPECTED_SHA256", hashlib.sha256(b"MZ_FAKE_33TURBO").hexdigest())
+        if self._testMethodName != "test_turbo_version_and_sha256_pinned":
+            pin.start()
+            self.addCleanup(pin.stop)
         self.fake_exe = os.path.join(self.tmp, "33Turbo.exe")
         with open(self.fake_exe, "wb") as f:
             f.write(b"MZ_FAKE_33TURBO")
@@ -76,6 +80,25 @@ class TestTurboDlIntegration(unittest.TestCase):
         self.assertEqual(turbo_dl.TURBO_VERSION, "v1.6.1")
         self.assertEqual(turbo_dl.TURBO_EXPECTED_SHA256, "8ac376843e25be2313c67e96e71aac89cc84793e13c72cdbf3cdd310d746267c")
         self.assertTrue(all("/v1.6.1/" in u for u in turbo_dl.TURBO_DOWNLOAD_URLS))
+
+    def test_bad_path_and_cache_preserved(self):
+        with open(self.fake_exe, "wb") as f:
+            f.write(b"old")
+        with mock.patch.object(shutil, "which", return_value=self.fake_exe):
+            self.assertIsNone(turbo_dl.find_existing_33turbo(self.tmp))
+        self.assertTrue(os.path.isfile(self.fake_exe))
+
+    def test_stall_and_no_delivery_preserve_destination(self):
+        dest = os.path.join(self.tmp, "old.bin")
+        with open(dest, "wb") as f:
+            f.write(b"original")
+        for delay in (0, 5):
+            proc = _FakeProc(b"", delay=delay)
+            with mock.patch.object(subprocess, "Popen", return_value=proc), mock.patch.object(turbo_dl, "STALL_SECONDS", 0):
+                self.assertFalse(turbo_dl.download_with_33turbo(["https://example.org/a"], dest, turbo_exe_override=self.fake_exe))
+            with open(dest, "rb") as f:
+                self.assertEqual(f.read(), b"original")
+            self.assertEqual(proc._terminated, bool(delay))
 
     def test_parse_33turbo_progress_formats(self):
         r1 = turbo_dl.parse_33turbo_progress(
@@ -112,7 +135,7 @@ class TestTurboDlIntegration(unittest.TestCase):
 
             def _writer():
                 os.makedirs(os.path.dirname(dest), exist_ok=True)
-                with open(dest, "wb") as wf:
+                with open(cmd[cmd.index("-o") + 1], "wb") as wf:
                     wf.write(payload)
 
             return _FakeProc(out_bytes, rc=0, write_file=_writer)
@@ -154,7 +177,7 @@ class TestTurboDlIntegration(unittest.TestCase):
 
         def _fake_popen(cmd, **kwargs):
             def _writer():
-                with open(dest, "wb") as wf:
+                with open(cmd[cmd.index("-o") + 1], "wb") as wf:
                     wf.write(b"TAMPERED_BYTES")
 
             return _FakeProc(b"", rc=0, write_file=_writer)

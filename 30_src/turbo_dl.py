@@ -10,21 +10,24 @@ import subprocess
 import sys
 import threading
 import time
+import tempfile
+import uuid
 from typing import Callable, List, Optional, Sequence, Tuple
 
 import httpx
 
 from .config import ROOT
 
+STALL_SECONDS = 180.0
 TURBO_VERSION = "v1.6.1"
 TURBO_EXE_NAME = "33Turbo.exe"
 TURBO_EXPECTED_SHA256 = "8ac376843e25be2313c67e96e71aac89cc84793e13c72cdbf3cdd310d746267c"
 TURBO_TOOLS_DIR = os.path.join(ROOT, "20_env", "tools")
 
 TURBO_DOWNLOAD_URLS: Tuple[str, ...] = (
-    "https://github.com/SELER33/33Turbo/releases/download/v1.6.1/33Turbo.exe",
-    "https://ghfast.top/https://github.com/SELER33/33Turbo/releases/download/v1.6.1/33Turbo.exe",
-    "https://gh-proxy.com/https://github.com/SELER33/33Turbo/releases/download/v1.6.1/33Turbo.exe",
+    f"https://github.com/SELER33/33Turbo/releases/download/{TURBO_VERSION}/{TURBO_EXE_NAME}",
+    f"https://ghfast.top/https://github.com/SELER33/33Turbo/releases/download/{TURBO_VERSION}/{TURBO_EXE_NAME}",
+    f"https://gh-proxy.com/https://github.com/SELER33/33Turbo/releases/download/{TURBO_VERSION}/{TURBO_EXE_NAME}",
 )
 
 _PROGRESS_RE = re.compile(
@@ -79,18 +82,12 @@ def parse_33turbo_progress(segment: str, display_name: str) -> Optional[Tuple[fl
 def find_existing_33turbo(tools_dir: Optional[str] = None) -> Optional[str]:
     tdir = os.path.abspath(tools_dir or TURBO_TOOLS_DIR)
     local_exe = os.path.join(tdir, TURBO_EXE_NAME)
-    if os.path.isfile(local_exe):
-        if _sha256_file(local_exe) == TURBO_EXPECTED_SHA256:
-            return local_exe
+    for path in (local_exe, shutil.which(TURBO_EXE_NAME)):
         try:
-            os.remove(local_exe)
+            if path and os.path.isfile(path) and _sha256_file(path) == TURBO_EXPECTED_SHA256:
+                return os.path.abspath(path)
         except OSError:
-            pass
-
-    for name in ("33Turbo.exe", "33Turbo"):
-        hit = shutil.which(name)
-        if hit and os.path.isfile(hit):
-            return hit
+            continue
     return None
 
 
@@ -109,14 +106,14 @@ def ensure_33turbo_exe(
     tdir = os.path.abspath(tools_dir or TURBO_TOOLS_DIR)
     os.makedirs(tdir, exist_ok=True)
     dest = os.path.join(tdir, TURBO_EXE_NAME)
-    part = dest + ".part"
+    part = dest + "." + uuid.uuid4().hex + ".part"
 
     headers = {"User-Agent": "LocalGameTranslator/2.1"}
     for url in TURBO_DOWNLOAD_URLS:
         if cancel_event and cancel_event.is_set():
             raise RuntimeError("用户取消下载")
         if log_cb:
-            log_cb(f"[33Turbo] 首次引导高速下载引擎 ({TURBO_VERSION}，4.38 MB): {url}")
+            log_cb(f"[33Turbo] 首次引导高速下载引擎 ({TURBO_VERSION}): {url}")
         try:
             with httpx.Client(follow_redirects=True, timeout=httpx.Timeout(15.0, read=45.0)) as client:
                 with client.stream("GET", url, headers=headers) as resp:
@@ -144,6 +141,8 @@ def ensure_33turbo_exe(
                 if log_cb:
                     log_cb(f"[安全拦截] 33Turbo.exe SHA-256 不匹配（实际 {actual[:12]}...），已删除并切换下一源")
                 continue
+            if cancel_event and cancel_event.is_set():
+                raise RuntimeError("用户取消下载")
             os.replace(part, dest)
             if log_cb:
                 log_cb(f"[33Turbo] {TURBO_VERSION} 就绪并校验通过（零注册表/零驻留纯 CLI 模式）")
@@ -192,6 +191,34 @@ def download_with_33turbo(
     os.makedirs(os.path.dirname(dest_abs), exist_ok=True)
     fname = os.path.basename(dest_abs)
 
+    if cancel_event and cancel_event.is_set():
+        raise RuntimeError("用户取消下载")
+    if turbo_exe_override and _sha256_file(turbo_exe) != TURBO_EXPECTED_SHA256:
+        return False
+    try:
+        with tempfile.TemporaryDirectory(prefix=".lgt-", dir=os.path.dirname(dest_abs),
+                                         ignore_cleanup_errors=True) as tmp:
+            staged = os.path.join(tmp, fname)
+            if not _run_get(turbo_exe, clean_urls, staged, expected_sha256, threads,
+                            log_cb, progress_cb, cancel_event):
+                return False
+            if cancel_event and cancel_event.is_set():
+                raise RuntimeError("用户取消下载")
+            os.replace(staged, dest_abs)
+    except OSError as exc:
+        if log_cb:
+            log_cb(f"[33Turbo] 输出失败，回退内置下载器 ({exc})")
+        return False
+    if progress_cb:
+        progress_cb(1.0, f"[33Turbo] {fname} 下载完成")
+    if log_cb:
+        log_cb(f"[33Turbo 完成] {fname}" + ("，SHA-256 已复核" if expected_sha256 else ""))
+    return True
+
+
+def _run_get(turbo_exe, clean_urls, dest_abs, expected_sha256, threads,
+             log_cb, progress_cb, cancel_event):
+    fname = os.path.basename(dest_abs)
     cmd: List[str] = [turbo_exe, "get", clean_urls[0]]
     for mirror_url in clean_urls[1:9]:
         cmd.extend(["--mirror", mirror_url])
@@ -221,12 +248,14 @@ def download_with_33turbo(
 
     tail_lines: List[str] = []
     last_emit = [0.0]
+    last_change = [time.monotonic()]
+    last_sample = [None]
 
     def _reader():
         assert proc.stdout is not None
         buf = bytearray()
         while True:
-            ch = proc.stdout.read(64)
+            ch = proc.stdout.read1(4096)
             if not ch:
                 break
             buf.extend(ch)
@@ -245,69 +274,61 @@ def download_with_33turbo(
                 if len(tail_lines) > 20:
                     del tail_lines[:-20]
                 parsed = parse_33turbo_progress(seg, fname)
+                sample = seg.split("|", 1)[0].strip()
+                if (parsed or "%" in sample) and sample != last_sample[0]:
+                    last_sample[0] = sample
+                    last_change[0] = time.monotonic()
                 if parsed and progress_cb:
                     now = time.time()
                     if now - last_emit[0] >= 0.15 or parsed[0] >= 0.99:
                         last_emit[0] = now
-                        progress_cb(parsed[0], parsed[1])
+                        progress_cb(min(0.99, parsed[0]), parsed[1])
         if buf:
             seg = bytes(buf).decode("utf-8", errors="replace").strip()
             if seg:
                 tail_lines.append(seg)
                 parsed = parse_33turbo_progress(seg, fname)
+                sample = seg.split("|", 1)[0].strip()
+                if (parsed or "%" in sample) and sample != last_sample[0]:
+                    last_sample[0] = sample
+                    last_change[0] = time.monotonic()
                 if parsed and progress_cb:
-                    progress_cb(parsed[0], parsed[1])
+                    progress_cb(min(0.99, parsed[0]), parsed[1])
 
     th = threading.Thread(target=_reader, daemon=True)
     th.start()
 
     try:
         while proc.poll() is None:
-            if cancel_event and cancel_event.is_set():
+            stalled = time.monotonic() - last_change[0] >= STALL_SECONDS
+            if stalled or (cancel_event and cancel_event.is_set()):
                 try:
                     proc.terminate()
                     proc.wait(timeout=2.0)
                 except Exception:
                     try:
                         proc.kill()
+                        proc.wait(timeout=3.0)
                     except Exception:
                         pass
-                th.join(timeout=1.5)
-                raise RuntimeError("用户取消下载")
+                if cancel_event and cancel_event.is_set():
+                    raise RuntimeError("用户取消下载")
+                if log_cb:
+                    log_cb(f"[33Turbo] {STALL_SECONDS:g} 秒无下载进展，回退内置下载器。")
+                return False
             time.sleep(0.1)
     finally:
         th.join(timeout=2.0)
+        if not th.is_alive():
+            proc.stdout.close()
 
     rc = proc.returncode
-    invalid_file = dest_abs + ".invalid"
-    if os.path.isfile(invalid_file):
-        try:
-            os.remove(invalid_file)
-        except OSError:
-            pass
-
-    if rc != 0 or not os.path.isfile(dest_abs):
-        err_hint = tail_lines[-1] if tail_lines else f"exit={rc}"
+    if rc != 0 or not os.path.isfile(dest_abs) or os.path.getsize(dest_abs) == 0:
         if log_cb:
-            log_cb(f"[33Turbo] 下载未完成 ({err_hint})，自动回退至内置多线程下载器...")
+            log_cb(f"[33Turbo] 未交付有效文件（退出码 {rc}），回退内置下载器。")
         return False
-
-    if expected_sha256:
-        actual = _sha256_file(dest_abs)
-        if actual != expected_sha256.lower():
-            try:
-                os.remove(dest_abs)
-            except OSError:
-                pass
-            if log_cb:
-                log_cb(
-                    f"[安全拦截] {fname} 二次 SHA-256 复核失败（期望 {expected_sha256[:12]}...，实际 {actual[:12]}...），已删除并回退内置下载器"
-                )
-            return False
-
-    if progress_cb:
-        progress_cb(1.0, f"[33Turbo] {fname} 下载并校验完成")
-    if log_cb:
-        sha_info = f" SHA-256 = {expected_sha256[:16]}..." if expected_sha256 else ""
-        log_cb(f"  [33Turbo 完成]{sha_info} -> {fname}")
+    if expected_sha256 and _sha256_file(dest_abs) != expected_sha256.lower():
+        if log_cb:
+            log_cb("[33Turbo] SHA-256 复核失败，回退内置下载器。")
+        return False
     return True

@@ -2,10 +2,13 @@
 """纯 Python RPG Maker MV (.rpgsave) / MZ (.rmmzsave) 离线存档修改器（M4，零第三方依赖）。"""
 from __future__ import annotations
 
+import hashlib
 import json
 import os
+import re
 import shutil
 import tempfile
+import time
 import zlib
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
@@ -322,14 +325,14 @@ def restore_rpgm_save_backup(save_path: str) -> str:
 def discover_save_files(game_dir: str) -> List[str]:
     root = os.path.abspath(game_dir)
     found: List[str] = []
-    for sub in ("save", os.path.join("www", "save")):
+    for sub in ("save", "saves", os.path.join("www", "save")):
         d = os.path.join(root, sub)
         if not os.path.isdir(d):
             continue
         try:
             for fn in sorted(os.listdir(d)):
                 low = fn.lower()
-                if not low.endswith((".rpgsave", ".rmmzsave")):
+                if not low.endswith((".rpgsave", ".rmmzsave", ".json")):
                     continue
                 if low.startswith(("config.", "global.")):
                     continue
@@ -337,6 +340,142 @@ def discover_save_files(game_dir: str) -> List[str]:
         except OSError:
             continue
     return found
+
+
+def _save_backup_bucket(save_path: str, backup_root: Optional[str] = None) -> str:
+    if backup_root is None:
+        from .config import WORK_DIR
+        backup_root = os.path.join(WORK_DIR, "save_backups")
+    norm_parent = os.path.normcase(os.path.realpath(os.path.dirname(os.path.abspath(save_path))))
+    stem = re.sub(r"[^\w\-]+", "_", os.path.basename(os.path.dirname(os.path.dirname(os.path.abspath(save_path)))) or "game").strip("_") or "game"
+    bucket_id = f"{stem[:24]}_{hashlib.sha256(norm_parent.encode('utf-8')).hexdigest()[:10]}"
+    bucket = os.path.realpath(os.path.join(backup_root, bucket_id))
+    root_real = os.path.realpath(backup_root)
+    if os.path.commonpath([root_real, bucket]) != root_real:
+        raise ValueError("快照目录超出安全边界")
+    os.makedirs(bucket, exist_ok=True)
+    return bucket
+
+
+def _load_snapshot_index(bucket: str) -> List[Dict[str, Any]]:
+    idx_path = os.path.join(bucket, "index.json")
+    if not os.path.isfile(idx_path):
+        return []
+    try:
+        with open(idx_path, "r", encoding="utf-8") as f:
+            obj = json.load(f)
+        return obj if isinstance(obj, list) else []
+    except Exception:
+        return []
+
+
+def _save_snapshot_index(bucket: str, items: List[Dict[str, Any]]) -> None:
+    idx_path = os.path.join(bucket, "index.json")
+    tmp = idx_path + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump(items, f, ensure_ascii=False, indent=2)
+    os.replace(tmp, idx_path)
+
+
+def create_save_snapshot(
+    save_path: str,
+    note: str = "",
+    backup_root: Optional[str] = None,
+) -> Dict[str, Any]:
+    if not save_path or not os.path.isfile(save_path):
+        raise FileNotFoundError(f"存档文件不存在: {save_path}")
+    bucket = _save_backup_bucket(save_path, backup_root=backup_root)
+    abs_save = os.path.abspath(save_path)
+    now_ns = time.time_ns()
+    ts = time.strftime("%Y%m%d_%H%M%S", time.localtime(now_ns // 1_000_000_000))
+    snap_id = f"{ts}_{now_ns % 1_000_000_000:09d}"
+    base_name = re.sub(r"[^\w.\-]+", "_", os.path.basename(abs_save))
+    snap_fn = f"{snap_id}_{base_name}"
+    snap_abs = os.path.realpath(os.path.join(bucket, snap_fn))
+    if os.path.commonpath([bucket, snap_abs]) != bucket:
+        raise ValueError("快照文件名非法")
+    shutil.copy2(abs_save, snap_abs)
+    h = hashlib.sha256()
+    with open(snap_abs, "rb") as rf:
+        while True:
+            buf = rf.read(65536)
+            if not buf:
+                break
+            h.update(buf)
+    rec = {
+        "id": snap_id,
+        "filename": snap_fn,
+        "source_path": abs_save,
+        "created_at": time.strftime("%Y-%m-%d %H:%M:%S"),
+        "size": os.path.getsize(snap_abs),
+        "note": (note or "").strip(),
+        "sha256": h.hexdigest()[:16],
+    }
+    items = _load_snapshot_index(bucket)
+    items.append(rec)
+    _save_snapshot_index(bucket, items)
+    return rec
+
+
+def list_save_snapshots(
+    save_path: str,
+    backup_root: Optional[str] = None,
+) -> List[Dict[str, Any]]:
+    if not save_path:
+        return []
+    bucket = _save_backup_bucket(save_path, backup_root=backup_root)
+    items = _load_snapshot_index(bucket)
+    items.sort(key=lambda r: str(r.get("id", "")), reverse=True)
+    return [it for it in items if os.path.isfile(os.path.join(bucket, str(it.get("filename", ""))))]
+
+
+def restore_save_snapshot(
+    save_path: str,
+    snapshot_id: str,
+    backup_root: Optional[str] = None,
+) -> str:
+    if not save_path or not os.path.isfile(save_path):
+        raise FileNotFoundError(f"存档文件不存在: {save_path}")
+    bucket = _save_backup_bucket(save_path, backup_root=backup_root)
+    items = _load_snapshot_index(bucket)
+    rec = next((it for it in items if it.get("id") == snapshot_id), None)
+    if not rec:
+        raise FileNotFoundError(f"未找到指定快照: {snapshot_id}")
+    snap_abs = os.path.realpath(os.path.join(bucket, str(rec.get("filename", ""))))
+    if os.path.commonpath([bucket, snap_abs]) != bucket or not os.path.isfile(snap_abs):
+        raise FileNotFoundError("快照文件已丢失或路径非法")
+    shutil.copy2(save_path, save_path + ".last.bak")
+    tmp = save_path + ".restore.tmp"
+    shutil.copy2(snap_abs, tmp)
+    os.replace(tmp, save_path)
+    return snap_abs
+
+
+def delete_save_snapshot(
+    save_path: str,
+    snapshot_id: str,
+    backup_root: Optional[str] = None,
+) -> bool:
+    if not save_path:
+        return False
+    bucket = _save_backup_bucket(save_path, backup_root=backup_root)
+    items = _load_snapshot_index(bucket)
+    kept: List[Dict[str, Any]] = []
+    removed = False
+    for it in items:
+        if it.get("id") == snapshot_id:
+            snap_abs = os.path.realpath(os.path.join(bucket, str(it.get("filename", ""))))
+            if os.path.commonpath([bucket, snap_abs]) == bucket and os.path.isfile(snap_abs):
+                try:
+                    os.remove(snap_abs)
+                except OSError:
+                    pass
+            removed = True
+        else:
+            kept.append(it)
+    if removed:
+        _save_snapshot_index(bucket, kept)
+    return removed
 
 
 def load_rpgm_name_tables(save_path: str) -> Dict[str, Any]:

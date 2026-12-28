@@ -1459,6 +1459,291 @@ _NEST_SKIP_NAMES = frozenset({
 })
 
 
+_GODOT_TEXT_RE = re.compile(
+    r'^\s*(?:text|dialog_text|bbcode_text|placeholder_text|tooltip_text|window/title)\s*=\s*"((?:\\.|[^"\\])*)"\s*$',
+    re.M,
+)
+
+
+def _read_pe_arch(exe_path: str) -> str:
+    try:
+        with open(exe_path, "rb") as f:
+            mz = f.read(64)
+            if len(mz) < 64 or mz[:2] != b"MZ":
+                return ""
+            pe_off = struct.unpack_from("<I", mz, 0x3C)[0]
+            if pe_off <= 0 or pe_off > 4 * 1024 * 1024:
+                return ""
+            f.seek(pe_off)
+            hdr = f.read(6)
+            if len(hdr) < 6 or hdr[:4] != b"PE\x00\x00":
+                return ""
+            machine = struct.unpack_from("<H", hdr, 4)[0]
+            if machine == 0x8664:
+                return "x64"
+            if machine == 0x014C:
+                return "x86"
+            if machine == 0xAA64:
+                return "arm64"
+    except Exception:
+        return ""
+    return ""
+
+
+def _find_godot_pck(game_dir: str) -> Tuple[str, int] | None:
+    try:
+        entries = sorted(os.listdir(game_dir))
+    except OSError:
+        return None
+    for fn in entries:
+        if fn.lower().endswith(".pck"):
+            full = os.path.join(game_dir, fn)
+            if os.path.isfile(full):
+                try:
+                    with open(full, "rb") as f:
+                        if f.read(4) == b"GDPC":
+                            return full, 0
+                except OSError:
+                    continue
+    for fn in entries:
+        if fn.lower().endswith(".exe"):
+            full = os.path.join(game_dir, fn)
+            if os.path.isfile(full):
+                try:
+                    sz = os.path.getsize(full)
+                    if sz > 16:
+                        with open(full, "rb") as f:
+                            f.seek(sz - 12)
+                            tail = f.read(12)
+                            pck_sz, magic = struct.unpack("<Q4s", tail)
+                            if magic == b"GDPC" and 16 <= pck_sz <= sz - 12:
+                                return full, sz - 12 - pck_sz
+                except OSError:
+                    continue
+    if os.path.isfile(os.path.join(game_dir, "project.godot")):
+        return game_dir, -1
+    return None
+
+
+def _parse_godot_pck_entries(path: str, pck_offset: int, max_entries: int = 100000) -> Tuple[int, List[Tuple[str, int, int]]]:
+    with open(path, "rb") as f:
+        f.seek(pck_offset)
+        magic = f.read(4)
+        if magic != b"GDPC":
+            return 0, []
+        ver, _maj, _min, _patch = struct.unpack("<IIII", f.read(16))
+        file_base = 0
+        if ver >= 2:
+            _flags = struct.unpack("<I", f.read(4))[0]
+            file_base = struct.unpack("<Q", f.read(8))[0]
+            f.read(64)
+        else:
+            f.read(64)
+        count = struct.unpack("<I", f.read(4))[0]
+        if count > max_entries:
+            raise ValueError(f"Godot PCK 条目数超出安全上限: {count}")
+        entries: List[Tuple[str, int, int]] = []
+        for _ in range(count):
+            name_len = struct.unpack("<I", f.read(4))[0]
+            if name_len > 2048:
+                break
+            raw_name = f.read(name_len).rstrip(b"\x00").decode("utf-8", errors="replace")
+            offset, size = struct.unpack("<QQ", f.read(16))
+            f.read(16)
+            if ver >= 2:
+                f.read(4)
+            abs_off = pck_offset + (file_base + offset if ver >= 2 else offset)
+            entries.append((raw_name, abs_off, size))
+        return ver, entries
+
+
+def _extract_godot_text_blob(name: str, data: bytes, col: _OrderedTextCollector) -> None:
+    low = name.lower()
+    try:
+        txt = data.decode("utf-8-sig", errors="replace")
+    except Exception:
+        return
+    if low.endswith(".po"):
+        for m in re.finditer(r'msgid\s+"((?:\\.|[^"\\])*)"', txt):
+            val = _unescape_py_str(m.group(1))
+            if val:
+                col.add(val)
+    elif low.endswith((".csv", ".tsv")):
+        import csv
+        delim = "\t" if low.endswith(".tsv") else ","
+        try:
+            reader = csv.reader(io.StringIO(txt), delimiter=delim)
+            rows = list(reader)
+            if len(rows) >= 2:
+                hdr = [h.strip().lower() for h in rows[0]]
+                src_col = 1 if len(hdr) >= 2 and hdr[0] in ("keys", "key", "id") else 0
+                for row in rows[1:]:
+                    if src_col < len(row) and row[src_col].strip():
+                        col.add(row[src_col].strip())
+        except Exception:
+            pass
+    elif low.endswith((".tscn", ".tres", ".godot")):
+        for m in _GODOT_TEXT_RE.finditer(txt):
+            val = _unescape_py_str(m.group(1))
+            if val:
+                col.add(val)
+
+
+def extract_godot(
+    game_dir: str,
+    log_cb: Callable[[str], None] | None = None,
+) -> Tuple[Dict[str, str], int, List[str]]:
+    def emit(m: str):
+        if log_cb:
+            log_cb(m)
+
+    col = _OrderedTextCollector()
+    warnings: List[str] = []
+    scanned = 0
+    hit = _find_godot_pck(game_dir)
+    if not hit:
+        return {}, 0, ["未找到 Godot .pck / project.godot 文件"]
+    pck_path, pck_off = hit
+    max_file_bytes = 32 * 1024 * 1024
+    if pck_off >= 0:
+        try:
+            ver, entries = _parse_godot_pck_entries(pck_path, pck_off)
+            emit(f"[Godot] 识别 Pack v{ver}（{len(entries)} 条目）: {os.path.basename(pck_path)}")
+            with open(pck_path, "rb") as f:
+                for name, abs_off, size in entries:
+                    low = name.lower()
+                    if not low.endswith((".po", ".csv", ".tsv", ".tscn", ".tres", ".godot")):
+                        continue
+                    if size <= 0 or size > max_file_bytes:
+                        continue
+                    f.seek(abs_off)
+                    blob = f.read(size)
+                    _extract_godot_text_blob(name, blob, col)
+                    scanned += 1
+        except Exception as exc:
+            warnings.append(f"Godot PCK 解析失败: {exc}")
+    for root, _, files in os.walk(game_dir):
+        for fn in files:
+            low = fn.lower()
+            if not low.endswith((".po", ".csv", ".tsv", ".tscn", ".tres", "project.godot")):
+                continue
+            fp = os.path.join(root, fn)
+            try:
+                if os.path.getsize(fp) <= max_file_bytes:
+                    with open(fp, "rb") as f:
+                        _extract_godot_text_blob(fn, f.read(), col)
+                    scanned += 1
+            except OSError:
+                continue
+    return col.items, scanned, warnings
+
+
+def _find_srpg_studio_root(game_dir: str) -> str | None:
+    try:
+        entries = {fn.lower() for fn in os.listdir(game_dir)}
+    except OSError:
+        return None
+    if "project.srpgs" in entries or "data.dts" in entries:
+        return game_dir
+    if "plugin" in entries and os.path.isdir(os.path.join(game_dir, "Plugin")):
+        if any(fn.endswith(".dts") for fn in entries) or os.path.isdir(os.path.join(game_dir, "Data")):
+            return game_dir
+    return None
+
+
+def extract_srpg_studio(
+    game_dir: str,
+    log_cb: Callable[[str], None] | None = None,
+) -> Tuple[Dict[str, str], int, List[str]]:
+    col = _OrderedTextCollector()
+    warnings: List[str] = []
+    scanned = 0
+    has_dts = os.path.isfile(os.path.join(game_dir, "data.dts"))
+    for sub in ("", "Data", "Plugin", "Material"):
+        d = os.path.join(game_dir, sub) if sub else game_dir
+        if not os.path.isdir(d):
+            continue
+        for root, _, files in os.walk(d):
+            for fn in sorted(files):
+                low = fn.lower()
+                if not low.endswith((".json", ".txt")):
+                    continue
+                fp = os.path.join(root, fn)
+                try:
+                    if os.path.getsize(fp) > 16 * 1024 * 1024:
+                        continue
+                    raw = _read_text_auto_encoding(fp)
+                    if low.endswith(".json"):
+                        obj = json.loads(raw)
+                        _walk_rpgm_terms(obj, col)
+                    else:
+                        for line in raw.splitlines():
+                            st = line.strip()
+                            if st:
+                                col.add(st)
+                    scanned += 1
+                except Exception:
+                    continue
+    if not col.items and has_dts:
+        warnings.append("检测到加密的 SRPG Studio data.dts；请先导出/解包为明文 JSON/TXT 后再提取。")
+    return col.items, scanned, warnings
+
+
+def inspect_engine_fingerprint(game_dir: str) -> Dict[str, str]:
+    arch = ""
+    try:
+        exes = sorted(
+            (os.path.join(game_dir, fn) for fn in os.listdir(game_dir) if fn.lower().endswith(".exe")),
+            key=lambda p: os.path.getsize(p) if os.path.isfile(p) else 0,
+            reverse=True,
+        )
+        for ep in exes[:3]:
+            a = _read_pe_arch(ep)
+            if a:
+                arch = a
+                break
+    except OSError:
+        pass
+    eng = _detect_extractable_engine_exact(game_dir) or ""
+    label = eng
+    if eng == "rpgm_mv_mz":
+        data_dir = _find_rpgm_data_dir(game_dir)
+        base = os.path.dirname(data_dir) if data_dir else game_dir
+        label = "RPG Maker MZ" if os.path.isfile(os.path.join(base, "js", "rmmz_core.js")) else "RPG Maker MV"
+    elif eng == "renpy":
+        py_ver = ""
+        if os.path.isdir(os.path.join(game_dir, "lib")):
+            for dp, _ds, _fs in os.walk(os.path.join(game_dir, "lib")):
+                if "python3" in dp.lower():
+                    py_ver = "8"
+                    break
+                if "python2" in dp.lower():
+                    py_ver = "7"
+                    break
+        label = f"Ren'Py {py_ver}".strip() if py_ver else "Ren'Py"
+    elif eng == "godot":
+        hit = _find_godot_pck(game_dir)
+        if hit and hit[1] >= 0:
+            try:
+                ver, _ = _parse_godot_pck_entries(hit[0], hit[1], max_entries=100000)
+                label = "Godot 4.x" if ver >= 2 else "Godot 3.x"
+            except Exception:
+                label = "Godot"
+        else:
+            label = "Godot"
+    elif eng == "srpg_studio":
+        label = "SRPG Studio"
+    elif eng == "unity":
+        label = "Unity IL2CPP" if os.path.isfile(os.path.join(game_dir, "GameAssembly.dll")) else "Unity Mono"
+    arch_part = f" ({arch})" if arch else ""
+    return {
+        "engine": eng,
+        "label": label,
+        "arch": arch,
+        "summary": f"{label}{arch_part}".strip(),
+    }
+
+
 def _detect_extractable_engine_exact(game_dir: str) -> str | None:
     sub_game = os.path.join(game_dir, "game")
     if os.path.isdir(sub_game):
@@ -1492,6 +1777,12 @@ def _detect_extractable_engine_exact(game_dir: str) -> str | None:
 
     if _find_unity_root(game_dir):
         return "unity"
+
+    if _find_godot_pck(game_dir):
+        return "godot"
+
+    if _find_srpg_studio_root(game_dir):
+        return "srpg_studio"
 
     return None
 
@@ -1620,6 +1911,10 @@ def extract_from_game_dir(
         items, scanned, warnings = extract_wolf(game_dir, log_cb=log_cb)
     elif engine == "unity":
         items, scanned, warnings = extract_unity(game_dir, log_cb=log_cb)
+    elif engine == "godot":
+        items, scanned, warnings = extract_godot(game_dir, log_cb=log_cb)
+    elif engine == "srpg_studio":
+        items, scanned, warnings = extract_srpg_studio(game_dir, log_cb=log_cb)
     else:
         raise RuntimeError(f"不支持的引擎: {engine}")
 

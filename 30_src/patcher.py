@@ -123,6 +123,66 @@ init -999 python:
                     return "".join(segs)
         return None
 
+    _zh_font_scale = 1.0
+    _zh_collect_missing = False
+    _zh_missing_map = {}
+    _zh_opts_path = os.path.join(config.gamedir, "zh_patch_opts.json")
+    try:
+        if os.path.isfile(_zh_opts_path):
+            with io.open(_zh_opts_path, "r", encoding="utf-8") as _of:
+                _opts_obj = json.load(_of)
+            if isinstance(_opts_obj, dict):
+                _fs_v = _opts_obj.get("font_scale", 1.0)
+                if isinstance(_fs_v, (int, float)):
+                    _zh_font_scale = max(0.70, min(1.15, float(_fs_v)))
+                _zh_collect_missing = bool(_opts_obj.get("collect_missing", False))
+    except Exception:
+        pass
+    _zh_dump_path = os.path.join(config.gamedir, "_untranslated_dump.json")
+
+    def _zh_flush_missing():
+        if not _zh_collect_missing or not _zh_missing_map or getattr(renpy, "android", False):
+            return
+        try:
+            _tmp = _zh_dump_path + ".tmp"
+            with io.open(_tmp, "w", encoding="utf-8") as _df:
+                json.dump(_zh_missing_map, _df, ensure_ascii=False, indent=2)
+            try:
+                os.replace(_tmp, _zh_dump_path)
+            except Exception:
+                if os.path.isfile(_zh_dump_path):
+                    os.remove(_zh_dump_path)
+                os.rename(_tmp, _zh_dump_path)
+        except Exception:
+            pass
+
+    if _zh_collect_missing and not getattr(renpy, "android", False):
+        try:
+            import atexit as _zh_atexit
+            _zh_atexit.register(_zh_flush_missing)
+        except Exception:
+            pass
+
+    def _zh_record_missing(s):
+        if not _zh_collect_missing or not s or len(_zh_missing_map) >= 8000:
+            return
+        _st = s.strip()
+        if not _st or len(_st) > 500 or _st in _zh_missing_map:
+            return
+        if _st.startswith(("http://", "https://", "file://", "/", "\\")):
+            return
+        _has_foreign = False
+        for _ch in _st:
+            _oc = ord(_ch)
+            if (65 <= _oc <= 90) or (97 <= _oc <= 122) or (0x3040 <= _oc <= 0x30FF) or (0xAC00 <= _oc <= 0xD7AF):
+                _has_foreign = True
+                break
+        if not _has_foreign:
+            return
+        _zh_missing_map[_st] = _st
+        if len(_zh_missing_map) % 25 == 0:
+            _zh_flush_missing()
+
     def _zh_translate_text(s):
         if not s or not _zh_patch_map:
             return s
@@ -143,6 +203,7 @@ init -999 python:
                         out.append(p)
                 if changed:
                     return "\n".join(out)
+            _zh_record_missing(s)
         except Exception:
             pass
         return s
@@ -262,6 +323,15 @@ init 999 python:
                     _st.font = _zh_font
             except Exception:
                 pass
+    if abs(_zh_font_scale - 1.0) > 0.005:
+        for _st_name in ("default", "say_dialogue", "choice_button_text", "button_text"):
+            try:
+                _st = getattr(style, _st_name, None)
+                _cur_sz = getattr(_st, "size", None) if _st is not None else None
+                if isinstance(_cur_sz, (int, float)) and _cur_sz > 0:
+                    _st.size = max(12, int(round(_cur_sz * _zh_font_scale)))
+            except Exception:
+                pass
 '''
 
 # NW.js 通用无损运行时补丁模板（覆盖 RPG Maker MV/MZ + YEP 等插件兼容 + 通用 HTML5 / DOM / Canvas / PixiJS）
@@ -273,6 +343,54 @@ NWJS_PATCH_JS = r'''/* 自动生成：NW.js 通用中文补丁（支持 RPG Make
 
   var zhMap = Object.create(null);
   var zhNormMap = Object.create(null);
+  var fontScale = (typeof window.__ZH_PATCH_FONT_SCALE__ === "number" && isFinite(window.__ZH_PATCH_FONT_SCALE__))
+    ? Math.max(0.7, Math.min(1.15, window.__ZH_PATCH_FONT_SCALE__))
+    : 1.0;
+  var collectMissing = !!window.__ZH_PATCH_COLLECT_MISSING__;
+  var missingMap = Object.create(null);
+  var missingCount = 0;
+  var missingFlushTimer = null;
+  var missingDumpPath = "";
+
+  function flushMissing() {
+    if (!collectMissing || missingCount === 0) return;
+    var payload = "";
+    try {
+      payload = JSON.stringify(missingMap, null, 2);
+    } catch (_e0) {
+      return;
+    }
+    try {
+      if (typeof require === "function" && missingDumpPath) {
+        var fs = require("fs");
+        if (fs && typeof fs.writeFileSync === "function") {
+          fs.writeFileSync(missingDumpPath, payload, "utf8");
+          return;
+        }
+      }
+    } catch (_e1) {}
+    try {
+      if (window.localStorage && typeof window.localStorage.setItem === "function") {
+        window.localStorage.setItem("lgt_missing_dump", payload);
+      }
+    } catch (_e2) {}
+  }
+
+  function recordMissing(raw) {
+    if (!collectMissing || !raw || missingCount >= 8000) return;
+    var s = String(raw).trim();
+    if (!s || s.length > 500 || missingMap[s] !== undefined) return;
+    if (/^(?:https?:\/\/|file:\/\/|\/|\\|[A-Za-z]:\\)/.test(s)) return;
+    if (!/[A-Za-z\u3040-\u30ff\uac00-\ud7af]/.test(s)) return;
+    missingMap[s] = s;
+    missingCount++;
+    if (missingFlushTimer === null) {
+      missingFlushTimer = setTimeout(function () {
+        missingFlushTimer = null;
+        flushMissing();
+      }, 2000);
+    }
+  }
   var zhFlatMap = Object.create(null);
   var zhCount = 0;
 
@@ -580,7 +698,34 @@ NWJS_PATCH_JS = r'''/* 自动生成：NW.js 通用中文补丁（支持 RPG Make
     // 4) 单行含 RPG Maker 控制符时按控制符分段翻译
     var escHit = translateByEscSegments(s);
     if (escHit !== null) return escHit;
+    recordMissing(s);
     return s;
+  }
+
+  try {
+    if (typeof require === "function") {
+      var _pathMod = require("path");
+      var _curDir = "";
+      if (document.currentScript && document.currentScript.src) {
+        var _u = new URL(document.currentScript.src, window.location.href);
+        if (_u.protocol === "file:") {
+          var _p = decodeURIComponent(_u.pathname);
+          if (/^\/[A-Za-z]:/.test(_p)) _p = _p.slice(1);
+          _curDir = _pathMod.dirname(_p);
+        }
+      }
+      if (!_curDir && window.location && window.location.pathname) {
+        var _lp = decodeURIComponent(window.location.pathname);
+        if (/^\/[A-Za-z]:/.test(_lp)) _lp = _lp.slice(1);
+        _curDir = _pathMod.dirname(_lp);
+      }
+      if (_curDir && typeof _pathMod.join === "function") {
+        missingDumpPath = _pathMod.join(_curDir, "_untranslated_dump.json");
+      }
+    }
+  } catch (_eDump) {}
+  if (collectMissing) {
+    window.addEventListener("beforeunload", flushMissing);
   }
 
   loadDictionarySync();
@@ -802,14 +947,32 @@ NWJS_PATCH_JS = r'''/* 自动生成：NW.js 通用中文补丁（支持 RPG Make
           return f;
         };
       });
+      if (Math.abs(fontScale - 1.0) > 0.005) {
+        wrapProto(Window_Base.prototype, "standardFontSize", function (orig) {
+          return function () {
+            var base = Number(orig.call(this)) || 28;
+            return Math.max(12, Math.round(base * fontScale));
+          };
+        });
+      }
     }
 
-    if (window.__ZH_PATCH_ANDROID_DEFAULT_FONT__ && window.Game_System && Game_System.prototype) {
-      wrapProto(Game_System.prototype, "mainFontFace", function (_orig) {
-        return function () {
-          return "sans-serif";
-        };
-      });
+    if (window.Game_System && Game_System.prototype) {
+      if (window.__ZH_PATCH_ANDROID_DEFAULT_FONT__) {
+        wrapProto(Game_System.prototype, "mainFontFace", function (_orig) {
+          return function () {
+            return "sans-serif";
+          };
+        });
+      }
+      if (Math.abs(fontScale - 1.0) > 0.005) {
+        wrapProto(Game_System.prototype, "mainFontSize", function (orig) {
+          return function () {
+            var base = Number(orig.call(this)) || 26;
+            return Math.max(12, Math.round(base * fontScale));
+          };
+        });
+      }
     }
 
     if (window.Window_Message && Window_Message.prototype) {
@@ -1652,6 +1815,8 @@ def inject_script_into_html(
     html_path: str,
     script_name: str = "zh_patch_nwjs.js",
     inline_dict: Dict[str, str] | None = None,
+    font_scale: float = 1.0,
+    collect_missing: bool = False,
 ) -> str:
     bak_path = html_path + ".zh_bak"
     if not os.path.isfile(bak_path):
@@ -1663,12 +1828,20 @@ def inject_script_into_html(
     block_re = re.compile(re.escape(PATCH_TAG_START) + r".*?" + re.escape(PATCH_TAG_END), re.S)
     html_src = block_re.sub("", html_src)
 
+    clamped_scale = max(0.70, min(1.15, float(font_scale or 1.0)))
+    opts_parts: List[str] = []
+    if abs(clamped_scale - 1.0) > 0.005:
+        opts_parts.append(f"window.__ZH_PATCH_FONT_SCALE__={clamped_scale:.2f};")
+    if collect_missing:
+        opts_parts.append("window.__ZH_PATCH_COLLECT_MISSING__=true;")
+    opts_tag = f"<script>{''.join(opts_parts)}</script>" if opts_parts else ""
+
     inline_tag = ""
     if inline_dict is not None:
         dumped = json.dumps(inline_dict, ensure_ascii=False, separators=(",", ":")).replace("</", "<\\/")
         inline_tag = f"<script>window.__ZH_PATCH_INLINE_DICT__={dumped};</script>"
 
-    tag = f'\n{PATCH_TAG_START}{inline_tag}<script src="{script_name}"></script>{PATCH_TAG_END}\n'
+    tag = f'\n{PATCH_TAG_START}{opts_tag}{inline_tag}<script src="{script_name}"></script>{PATCH_TAG_END}\n'
     if re.search(r"</body>", html_src, re.I):
         html_src = re.sub(r"</body>", lambda _m: tag + "</body>", html_src, count=1, flags=re.I)
     elif re.search(r"</html>", html_src, re.I):
@@ -2076,6 +2249,8 @@ def install_patch_to_game(
     include_cheat_box: bool = False,
     progress_cb: Optional[Callable[[float, str], None]] = None,
     cancel_event: Optional[Any] = None,
+    font_scale: float = 1.0,
+    collect_missing: bool = False,
 ) -> Tuple[str, str]:
     with open(json_path, "r", encoding="utf-8") as f:
         raw = json.load(f)
@@ -2116,6 +2291,17 @@ def install_patch_to_game(
         old_rpyc = os.path.join(target, "z_zh_patch.rpyc")
         if os.path.isfile(old_rpyc):
             os.remove(old_rpyc)
+        clamped_scale = max(0.70, min(1.15, float(font_scale or 1.0)))
+        opts_path = os.path.join(target, "zh_patch_opts.json")
+        if abs(clamped_scale - 1.0) > 0.005 or collect_missing:
+            with open(opts_path, "w", encoding="utf-8") as of:
+                json.dump(
+                    {"font_scale": round(clamped_scale, 2), "collect_missing": bool(collect_missing)},
+                    of,
+                    ensure_ascii=False,
+                )
+        elif os.path.isfile(opts_path):
+            os.remove(opts_path)
         cb_rpy = os.path.join(target, RENPY_CHEAT_BOX_FILENAME)
         cb_rpyc = os.path.join(target, RENPY_CHEAT_BOX_FILENAME + "c")
         if include_cheat_box:
@@ -2141,6 +2327,8 @@ def install_patch_to_game(
                 os.path.join(rel_game, "z_zh_patch.rpy"),
                 os.path.join(rel_game, "z_zh_patch.rpyc"),
                 os.path.join(rel_game, "zh_patch.json"),
+                os.path.join(rel_game, "zh_patch_opts.json"),
+                os.path.join(rel_game, "_untranslated_dump.json"),
                 os.path.join(rel_game, RENPY_CHEAT_BOX_FILENAME),
                 os.path.join(rel_game, RENPY_CHEAT_BOX_FILENAME + "c"),
                 os.path.join(rel_game, "fonts", "zh_font.ttf"),
@@ -2426,6 +2614,8 @@ def install_patch_to_game(
         html_path,
         "zh_patch_nwjs.js",
         inline_dict=changed if is_standalone_twine else None,
+        font_scale=font_scale,
+        collect_missing=collect_missing,
     )
     cb_js_path = os.path.join(html_dir, CHEAT_BOX_JS_FILENAME)
     if include_cheat_box and not is_standalone_twine:
@@ -2446,7 +2636,11 @@ def install_patch_to_game(
     rel_bak = os.path.relpath(bak_path, game_root)
     rel_dir = os.path.relpath(html_dir, game_root)
     uninst = os.path.join(game_root, "uninstall_zh_patch.bat")
-    del_list = [os.path.join(rel_dir, "zh_patch_nwjs.js"), os.path.join(rel_dir, CHEAT_BOX_JS_FILENAME)]
+    del_list = [
+        os.path.join(rel_dir, "zh_patch_nwjs.js"),
+        os.path.join(rel_dir, "_untranslated_dump.json"),
+        os.path.join(rel_dir, CHEAT_BOX_JS_FILENAME),
+    ]
     if not is_standalone_twine:
         del_list.insert(0, os.path.join(rel_dir, "zh_patch.json"))
     _write_uninstall_bat(
@@ -2641,6 +2835,8 @@ def uninstall_patch_from_game(game_dir: str) -> Tuple[str, str]:
             "z_zh_patch.rpy",
             "z_zh_patch.rpyc",
             "zh_patch.json",
+            "zh_patch_opts.json",
+            "_untranslated_dump.json",
             RENPY_CHEAT_BOX_FILENAME,
             RENPY_CHEAT_BOX_FILENAME + "c",
             os.path.join("fonts", "zh_font.ttf"),
@@ -2753,7 +2949,7 @@ def uninstall_patch_from_game(game_dir: str) -> Tuple[str, str]:
                     f.write(cleaned)
                 restored_html = True
 
-    for rel in ("zh_patch.json", "zh_patch_nwjs.js", CHEAT_BOX_JS_FILENAME):
+    for rel in ("zh_patch.json", "zh_patch_nwjs.js", "_untranslated_dump.json", CHEAT_BOX_JS_FILENAME):
         full = _safe_join_within(html_dir, rel)
         if full:
             _safe_rm(full)
@@ -2818,6 +3014,104 @@ def pick_latest_translated_json() -> str:
         raise FileNotFoundError(f"{OUTPUT_DIR} 中还没有已翻译的 .json 文件，请先运行主程序完成翻译。")
     cands.sort(key=lambda p: os.path.getmtime(p), reverse=True)
     return cands[0]
+
+
+def _unescape_xunity_line(s: str) -> str:
+    return (
+        s.replace("\\r\\n", "\n")
+        .replace("\\n", "\n")
+        .replace("\\r", "\r")
+        .replace("\\=", "=")
+        .replace("\\\\", "\\")
+    )
+
+
+def collect_runtime_missing_strings(
+    game_dir: str,
+    out_json_path: Optional[str] = None,
+) -> Tuple[str, int, List[str]]:
+    from .config import INPUT_DIR
+    from .detector import is_code_or_non_text
+    from .extractor import _safe_game_stem
+
+    root = os.path.abspath(game_dir)
+    if not os.path.isdir(root):
+        raise FileNotFoundError(f"游戏目录不存在: {root}")
+
+    candidates_json = [
+        os.path.join(root, "www", "_untranslated_dump.json"),
+        os.path.join(root, "_untranslated_dump.json"),
+        os.path.join(root, "game", "_untranslated_dump.json"),
+    ]
+    sources: List[str] = []
+    collected: Dict[str, str] = {}
+
+    def _accept(text: str) -> None:
+        if not text:
+            return
+        st = text.strip()
+        if not st or st in collected or len(st) > 500:
+            return
+        if re.search(r"[\u4e00-\u9fff]", st):
+            return
+        if is_code_or_non_text(st):
+            return
+        collected[st] = st
+
+    for jp in candidates_json:
+        if not os.path.isfile(jp):
+            continue
+        try:
+            with open(jp, "r", encoding="utf-8-sig") as f:
+                obj = json.load(f)
+            if isinstance(obj, dict):
+                for k, v in obj.items():
+                    if isinstance(k, str) and (not isinstance(v, str) or not v.strip() or v == k):
+                        _accept(k)
+            elif isinstance(obj, list):
+                for item in obj:
+                    if isinstance(item, str):
+                        _accept(item)
+            sources.append(jp)
+        except Exception:
+            continue
+
+    tr_root = os.path.join(root, "BepInEx", "Translation")
+    if os.path.isdir(tr_root):
+        for lang_dir in sorted(os.listdir(tr_root)):
+            auto_txt = os.path.join(tr_root, lang_dir, "Text", "_AutoGeneratedTranslations.txt")
+            if not os.path.isfile(auto_txt):
+                continue
+            try:
+                with open(auto_txt, "r", encoding="utf-8-sig", errors="replace") as f:
+                    for raw_line in f:
+                        line = raw_line.strip()
+                        if not line or line.startswith("//") or "=" not in line:
+                            continue
+                        parts = re.split(r"(?<!\\)=", line, maxsplit=1)
+                        if len(parts) != 2:
+                            continue
+                        src = _unescape_xunity_line(parts[0])
+                        dst = _unescape_xunity_line(parts[1])
+                        if not dst.strip() or dst == src or not re.search(r"[\u4e00-\u9fff]", dst):
+                            _accept(src)
+                sources.append(auto_txt)
+            except Exception:
+                continue
+
+    if out_json_path is None:
+        os.makedirs(INPUT_DIR, exist_ok=True)
+        out_json_path = os.path.join(INPUT_DIR, f"{_safe_game_stem(root)}_missing_runtime.json")
+    else:
+        os.makedirs(os.path.dirname(os.path.abspath(out_json_path)), exist_ok=True)
+
+    if collected:
+        tmp = out_json_path + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(collected, f, ensure_ascii=False, indent=2)
+        os.replace(tmp, out_json_path)
+
+    return out_json_path, len(collected), sources
 
 
 def main():

@@ -31,6 +31,7 @@ LGT_CHEAT_BOX_JS = r"""/* LocalGameTranslator - Optional In-Game RPG Data Cheat 
     godMode: false,
     oneHitKill: false,
     noEncounter: false,
+    gameSpeed: 1,
     hooksInstalled: false
   };
 
@@ -90,6 +91,29 @@ LGT_CHEAT_BOX_JS = r"""/* LocalGameTranslator - Optional In-Game RPG Data Cheat 
         }
       }
     } catch (_e2) {}
+    try {
+      if (window.SceneManager && typeof SceneManager.updateMain === "function") {
+        var origUpdate = SceneManager.updateMain;
+        if (!origUpdate.__lgtCheatWrapped) {
+          var wrappedUpdate = function () {
+            origUpdate.apply(this, arguments);
+            var spd = state.gameSpeed || 1;
+            if (spd > 1 && !this._lgtSpeedBusy) {
+              this._lgtSpeedBusy = true;
+              try {
+                for (var s = 1; s < spd; s++) {
+                  if (typeof this.updateScene === "function") this.updateScene();
+                }
+              } finally {
+                this._lgtSpeedBusy = false;
+              }
+            }
+          };
+          wrappedUpdate.__lgtCheatWrapped = true;
+          SceneManager.updateMain = wrappedUpdate;
+        }
+      }
+    } catch (_e3) {}
   }
 
   function el(tag, attrs, parent) {
@@ -295,7 +319,7 @@ LGT_CHEAT_BOX_JS = r"""/* LocalGameTranslator - Optional In-Game RPG Data Cheat 
     }, tRow);
 
     if (window.$gamePlayer && typeof $gamePlayer.setMoveSpeed === "function") {
-      var sRow = el("div", { style: "display:flex;flex-wrap:wrap;align-items:center;gap:6px;" }, container);
+      var sRow = el("div", { style: "display:flex;flex-wrap:wrap;align-items:center;gap:6px;margin-bottom:8px;" }, container);
       el("span", { text: "移动速度：" }, sRow);
       var spds = [3, 4, 5, 6];
       for (var s = 0; s < spds.length; s++) {
@@ -308,6 +332,20 @@ LGT_CHEAT_BOX_JS = r"""/* LocalGameTranslator - Optional In-Game RPG Data Cheat 
           }, sRow);
         })(spds[s]);
       }
+    }
+
+    var gsRow = el("div", { style: "display:flex;flex-wrap:wrap;align-items:center;gap:6px;" }, container);
+    el("span", { text: "游戏倍速：" }, gsRow);
+    var gSpds = [1, 2, 3, 4];
+    for (var g = 0; g < gSpds.length; g++) {
+      (function (v) {
+        var cur = (state.gameSpeed || 1) === v;
+        btn(v + "x", cur ? "#7A622E" : "#2B2F36", function () {
+          state.gameSpeed = v;
+          setStatus("游戏倍速已设为 " + v + "x");
+          render();
+        }, gsRow);
+      })(gSpds[g]);
     }
   }
 
@@ -404,6 +442,32 @@ LGT_CHEAT_BOX_JS = r"""/* LocalGameTranslator - Optional In-Game RPG Data Cheat 
       state.itemQuery = qInp.value.trim();
       render();
     }, top);
+    btn("全类 +1", "#385573", function () {
+      var list = state.itemCat === "weapons" ? window.$dataWeapons : (state.itemCat === "armors" ? window.$dataArmors : window.$dataItems);
+      if (!list) return;
+      var cnt = 0;
+      for (var bi = 1; bi < list.length; bi++) {
+        if (list[bi] && list[bi].name) {
+          $gameParty.gainItem(list[bi], 1);
+          cnt++;
+        }
+      }
+      setStatus("已为当前分类 " + cnt + " 种物品各 +1");
+      render();
+    }, top);
+    btn("全类 +10", "#7A622E", function () {
+      var list = state.itemCat === "weapons" ? window.$dataWeapons : (state.itemCat === "armors" ? window.$dataArmors : window.$dataItems);
+      if (!list) return;
+      var cnt = 0;
+      for (var bi = 1; bi < list.length; bi++) {
+        if (list[bi] && list[bi].name) {
+          $gameParty.gainItem(list[bi], 10);
+          cnt++;
+        }
+      }
+      setStatus("已为当前分类 " + cnt + " 种物品各 +10");
+      render();
+    }, top);
 
     var db = state.itemCat === "weapons" ? window.$dataWeapons : (state.itemCat === "armors" ? window.$dataArmors : window.$dataItems);
     if (!db || !db.length) {
@@ -458,6 +522,18 @@ LGT_CHEAT_BOX_JS = r"""/* LocalGameTranslator - Optional In-Game RPG Data Cheat 
       style: "flex:1;min-width:130px;background:#15171A;color:#FFF;border:1px solid #4A4F58;border-radius:4px;padding:4px 6px;"
     }, top);
     btn("筛选", "#7A622E", function () { state.svQuery = qInp.value.trim(); state.svPage = 0; render(); }, top);
+    var quickRow = el("div", { style: "display:flex;flex-wrap:wrap;gap:5px;margin-bottom:8px;align-items:center;" }, container);
+    el("span", { text: "快捷筛选：", style: "color:#AEB6C2;font-size:12px;" }, quickRow);
+    var qTags = [["全部", ""], ["CG", "cg"], ["回想", "回想"], ["Scene", "scene"], ["Unlock", "unlock"]];
+    for (var qt = 0; qt < qTags.length; qt++) {
+      (function (lbl, kw) {
+        btn(lbl, state.svQuery.toLowerCase() === kw ? "#385573" : "#2B2F36", function () {
+          state.svQuery = kw;
+          state.svPage = 0;
+          render();
+        }, quickRow);
+      })(qTags[qt][0], qTags[qt][1]);
+    }
 
     var isSw = state.svCat === "switches";
     var namesArr = (window.$dataSystem && (isSw ? $dataSystem.switches : $dataSystem.variables)) || [];
@@ -699,6 +775,42 @@ init 998 python:
         except Exception:
             pass
 
+    def _lgt_cb_enable_skip_rollback():
+        try:
+            config.allow_skipping = True
+            config.rollback_enabled = True
+            if hasattr(config, "hard_rollback_limit"):
+                config.hard_rollback_limit = max(256, int(config.hard_rollback_limit or 0))
+            if hasattr(renpy.store, "preferences"):
+                renpy.store.preferences.skip_unseen = True
+                renpy.store.preferences.skip_after_choices = True
+            renpy.notify("已强制开启未读快进与回滚")
+            renpy.restart_interaction()
+        except Exception:
+            pass
+
+    def _lgt_cb_unlock_gallery():
+        import re as _re
+        cnt = 0
+        pat = _re.compile(r"(?:cg|gallery|replay|scene|unlock|ending|route|seen)", _re.I)
+        try:
+            pobj = getattr(renpy.store, "persistent", None)
+            if pobj is not None:
+                for attr in dir(pobj):
+                    if attr.startswith("_") or not pat.search(attr):
+                        continue
+                    try:
+                        val = getattr(pobj, attr)
+                        if isinstance(val, bool) and not val:
+                            setattr(pobj, attr, True)
+                            cnt += 1
+                    except Exception:
+                        continue
+            renpy.notify("画廊辅助解锁完成，开启 %d 项开关" % cnt)
+            renpy.restart_interaction()
+        except Exception:
+            pass
+
     if "lgt_cheat_toggle" not in config.overlay_screens:
         config.overlay_screens.append("lgt_cheat_toggle")
 
@@ -735,6 +847,10 @@ screen lgt_cheat_box():
                 text "Ren'Py 数据修改箱 (控制台: Shift+O)" size 22 color "#F2F4F8"
                 textbutton "关闭" action Hide("lgt_cheat_box") xalign 1.0 text_color "#F2F4F8" background "#8A3333" padding (10, 4)
             text "提示：修改变量前请先另存新档；已解锁官方开发者模式。" size 15 color "#F0D394"
+            hbox:
+                spacing 8
+                textbutton "强制快进/回滚" action Function(_lgt_cb_enable_skip_rollback) text_size 14 text_color "#FFFFFF" background "#385573" padding (8, 3)
+                textbutton "画廊辅助解锁" action Function(_lgt_cb_unlock_gallery) text_size 14 text_color "#FFFFFF" background "#7A622E" padding (8, 3)
             hbox:
                 spacing 8
                 text "搜索:" size 16 color "#D5DBE3" yalign 0.5

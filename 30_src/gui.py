@@ -56,7 +56,12 @@ from .deployer import (
     resolve_model_spec,
 )
 from .detector import scan_entries
-from .extractor import detect_extractable_engine, extract_from_game_dir, resolve_extractable_game_dir
+from .extractor import (
+    detect_extractable_engine,
+    extract_from_game_dir,
+    inspect_engine_fingerprint,
+    resolve_extractable_game_dir,
+)
 from .generic_loc import (
     DEFAULT_EXCLUDE_NAMES,
     extract_generic_loc,
@@ -71,6 +76,7 @@ from .patcher import (
     apply_unity_inspector_to_game,
     build_patches_for_output,
     check_translation_match_and_completeness,
+    collect_runtime_missing_strings,
     detect_game_engine,
     install_patch_to_game,
     pick_latest_translated_json,
@@ -79,11 +85,15 @@ from .patcher import (
 )
 from .proofreader import open_proofreader_window
 from .rpgm_save_editor import (
+    create_save_snapshot,
+    delete_save_snapshot,
     discover_save_files,
     extract_save_summary,
+    list_save_snapshots,
     load_rpgm_name_tables,
     load_rpgm_save,
     restore_rpgm_save_backup,
+    restore_save_snapshot,
     save_rpgm_save,
     set_save_actor_stats,
     set_save_gold,
@@ -356,7 +366,7 @@ def freeze(widget, busy):
 class TranslatorApp:
     def __init__(self, root: tk.Tk):
         self.root = root
-        self.root.title("LocalGameTranslator  2.1.6    |    本地游戏翻译")
+        self.root.title("LocalGameTranslator  2.2.0    |    本地游戏翻译")
         _apply_app_icon(self.root)
         self.root.geometry("1020x640")
         self.root.minsize(820, 520)
@@ -587,7 +597,7 @@ class TranslatorApp:
         sidebar.pack(side="left", fill="y")
         ttk.Label(sidebar, text="游戏翻译", style="Brand.TLabel", font=(face, 14, "bold")).pack(anchor="w", padx=12)
         ttk.Label(sidebar, text="LocalGameTranslator", style="Rail.TLabel").pack(anchor="w", padx=12)
-        ttk.Label(sidebar, text="v2.1.6", style="Rail.TLabel").pack(anchor="w", padx=12, pady=(2, 20))
+        ttk.Label(sidebar, text="v2.2.0", style="Rail.TLabel").pack(anchor="w", padx=12, pady=(2, 20))
         self._main = main = ttk.Frame(self.root, padding=(20, 12, 20, 10))
         main.pack(side="left", fill="both", expand=True)
         self._header = header = row(main)
@@ -734,11 +744,18 @@ class TranslatorApp:
         ttk.Label(game, textvariable=self._summary, style="Sub.TLabel", wraplength=610).pack(anchor="w", pady=5)
         self.chk_cheat_box = check(row(game, 9), "附带 RPG 数据修改箱（MV / MZ / Twine / Ren’Py）", self.include_cheat_box_var)
         self.chk_unity_auto_rt = check(row(game, 5), "Unity 自动部署 BepInEx + XUnity", self.unity_auto_rt_var)
+        self.font_scale_var = tk.StringVar(value="100%")
+        self.collect_missing_var = tk.BooleanVar(value=False)
+        patch_opts = row(game, 5)
+        ttk.Label(patch_opts, text="字号缩放").pack(side="left")
+        choice(patch_opts, self.font_scale_var, ("100%", "95%", "90%", "85%", "80%"), 6)
+        check(patch_opts, "收集运行时漏翻词条", self.collect_missing_var)
         rule(game)
         caption(game, "译文与补丁")
         patches = row(game)
         self.btn_install_patch = action(patches, "安装中文补丁", self._install_patch, "Secondary")
         action(patches, "校对与热更新", self._open_proofreader)
+        self.btn_collect_missing = action(patches, "收集漏翻", self._collect_missing_strings)
         self.btn_export = action(patches, "导出补丁包", self._export_patch_pkg)
         self.btn_remove = action(patches, "卸载补丁", self._uninstall_patch, "Danger", "right")
         self.input_var = tk.StringVar()
@@ -1874,7 +1891,15 @@ class TranslatorApp:
             "twine": "Twine / SugarCube",
             "wolf": "Wolf RPG Editor",
             "unity": "Unity (BepInEx + XUnity)",
+            "godot": "Godot (.pck)",
+            "srpg_studio": "SRPG Studio",
         }
+        fp_summary = ""
+        try:
+            fp_info = inspect_engine_fingerprint(resolved_dir)
+            fp_summary = fp_info.get("summary") or ""
+        except Exception:
+            fp_summary = ""
         if ext_eng == "unity" or patch_eng == "unity":
             self._set_generic_jump_visible(False)
             try:
@@ -1901,7 +1926,7 @@ class TranslatorApp:
             self._set_generic_jump_visible(False)
             self._set_unity_controls_enabled(False)
             self.engine_hint_var.set(
-                f"已识别: {eng_labels.get(ext_eng, ext_eng)}{auto_note} — 支持全流程自动汉化（原文提取 + 翻译 + 无损补丁）"
+                f"已识别: {fp_summary or eng_labels.get(ext_eng, ext_eng)}{auto_note} — 支持全流程自动汉化（原文提取 + 翻译 + 无损补丁）"
             )
         elif patch_eng:
             self._set_generic_jump_visible(False)
@@ -2160,6 +2185,11 @@ class TranslatorApp:
         game = oneclick_game_dir or (self._generic_loc_state.get("dir") if on_complete_cb else self._project)
         dm, ins = self.unity_demosaic_var.get(), self.unity_inspector_var.get()
         runtime, cheat = self.unity_auto_rt_var.get(), self.include_cheat_box_var.get()
+        try:
+            fscale = float((self.font_scale_var.get() or "100%").rstrip("%")) / 100.0
+        except Exception:
+            fscale = 1.0
+        want_collect_missing = bool(self.collect_missing_var.get())
         restart = self._restart.get()
         self._restart.set(False)
         _, _, model_rel = check_ready()
@@ -2431,6 +2461,8 @@ class TranslatorApp:
                         include_cheat_box=cheat,
                         progress_cb=lambda frac, txt: self._set_progress(85 + frac * 15.0, "3/3 安装 · " + txt),
                         cancel_event=self.cancel_event,
+                        font_scale=fscale,
+                        collect_missing=want_collect_missing,
                     )
                     self._log(f"[全自动完成:{eng}] {pmsg}")
                     self._set_progress(100.0, f"全自动汉化完成！已翻译 {changed:,} 条并打好补丁，可直接启动游戏！")
@@ -2466,6 +2498,33 @@ class TranslatorApp:
         self.worker_thread.start()
 
     # 动作 4：安装/导出/卸载补丁
+    def _collect_missing_strings(self):
+        if self.is_busy:
+            return
+        game_dir = self.game_dir_var.get().strip()
+        if not game_dir or not os.path.isdir(game_dir):
+            messagebox.showwarning("提示", "请先选择有效的游戏根目录。")
+            return
+        try:
+            out_path, count, sources = collect_runtime_missing_strings(game_dir)
+        except Exception as exc:
+            messagebox.showerror("收集漏翻失败", str(exc))
+            return
+        if count == 0:
+            messagebox.showinfo(
+                "未发现漏翻词条",
+                "未在游戏目录中找到未翻译的运行时漏翻记录。\n"
+                "提示：可先勾选「收集运行时漏翻词条」重新安装补丁并试玩数分钟，或对 Unity 游戏运行后再点击此按钮导入 _AutoGeneratedTranslations.txt。",
+            )
+            return
+        self.input_var.set(out_path)
+        self._log(f"[漏翻补采] 从 {len(sources)} 个来源收集到 {count:,} 条未翻译词条 -> {out_path}")
+        self._show_page(1)
+        messagebox.showinfo(
+            "漏翻收集完成",
+            f"已收集 {count:,} 条未翻译词条并填入「文件翻译」：\n{out_path}\n\n可直接点击「开始翻译」进行增量补翻。",
+        )
+
     def _install_patch(self):
         if self.is_busy:
             return
@@ -2480,6 +2539,11 @@ class TranslatorApp:
         dm_mode = DEMOSAIC_KEY_BY_LABEL.get(self.unity_demosaic_var.get(), "none")
         ins_mode = UNITY_INSPECTOR_KEY_BY_LABEL.get(self.unity_inspector_var.get(), "none")
         want_cb = self.include_cheat_box_var.get()
+        try:
+            fscale = float((self.font_scale_var.get() or "100%").rstrip("%")) / 100.0
+        except Exception:
+            fscale = 1.0
+        want_collect_missing = bool(self.collect_missing_var.get())
         self.cancel_event.clear()
         self._set_busy(True, "deploy")
         self._set_progress(0.0, "正在安装中文补丁 · " + os.path.basename(game_dir))
@@ -2497,6 +2561,8 @@ class TranslatorApp:
                     include_cheat_box=want_cb,
                     progress_cb=lambda frac, txt: self._set_progress(frac * 100.0, txt),
                     cancel_event=self.cancel_event,
+                    font_scale=fscale,
+                    collect_missing=want_collect_missing,
                 )
                 self._log(f"[安装补丁:{eng}] {msg}")
                 self._set_progress(100.0, f"补丁安装成功 ({eng})")
@@ -3612,6 +3678,76 @@ class TranslatorApp:
         ttk.Button(vr_top, text="筛选", command=_refresh_vr).pack(side=tk.LEFT)
         ttk.Button(vr_ed, text="应用", style="Secondary.TButton", command=_apply_vr).pack(side=tk.LEFT, padx=6)
 
+        tab_snap = ttk.Frame(nb, padding=10)
+        nb.add(tab_snap, text="存档快照")
+        snap_note_var = tk.StringVar(value="")
+        snap_top = ttk.Frame(tab_snap)
+        snap_top.pack(fill=tk.X, pady=(0, 6))
+        ttk.Label(snap_top, text="备注:").pack(side=tk.LEFT)
+        ttk.Entry(snap_top, textvariable=snap_note_var, width=28).pack(side=tk.LEFT, fill=tk.X, expand=True, padx=6)
+        snap_lb = tk.Listbox(tab_snap, height=10)
+        snap_lb.pack(fill=tk.BOTH, expand=True, pady=(0, 6))
+        snap_lb.configure(bg="#181A1E", fg="#E6EAF0", selectbackground="#385573")
+        snap_btns = ttk.Frame(tab_snap)
+        snap_btns.pack(fill=tk.X)
+        snap_cache: list = []
+
+        def _refresh_snaps():
+            snap_lb.delete(0, tk.END)
+            snap_cache.clear()
+            cur_p = state["path"] or save_var.get().strip()
+            if not cur_p:
+                return
+            for rec in list_save_snapshots(cur_p):
+                snap_cache.append(rec)
+                note = f"  [{rec['note']}]" if rec.get("note") else ""
+                snap_lb.insert(tk.END, f"{rec.get('created_at', '')}  ({rec.get('size', 0)} B){note}")
+
+        def _create_snap():
+            cur_p = state["path"] or save_var.get().strip()
+            if not cur_p or not os.path.isfile(cur_p):
+                messagebox.showwarning("提示", "请先选择一个有效的存档文件。", parent=win)
+                return
+            try:
+                rec = create_save_snapshot(cur_p, note=snap_note_var.get())
+                snap_note_var.set("")
+                _refresh_snaps()
+                st_var.set(f"已创建存档快照：{rec['created_at']}")
+            except Exception as exc:
+                messagebox.showerror("快照失败", str(exc), parent=win)
+
+        def _restore_snap():
+            sel = snap_lb.curselection()
+            cur_p = state["path"] or save_var.get().strip()
+            if not sel or not cur_p:
+                return
+            rec = snap_cache[sel[0]]
+            if not messagebox.askyesno("还原快照", f"将用 {rec.get('created_at')} 的快照覆盖当前存档（自动保留 .last.bak），继续吗？", parent=win):
+                return
+            try:
+                restore_save_snapshot(cur_p, rec["id"])
+                state["dirty"] = False
+                _load_selected()
+                st_var.set(f"已从快照还原：{rec.get('created_at')}")
+            except Exception as exc:
+                messagebox.showerror("还原失败", str(exc), parent=win)
+
+        def _delete_snap():
+            sel = snap_lb.curselection()
+            cur_p = state["path"] or save_var.get().strip()
+            if not sel or not cur_p:
+                return
+            rec = snap_cache[sel[0]]
+            if not messagebox.askyesno("删除快照", f"确认删除 {rec.get('created_at')} 的快照？", default="no", parent=win):
+                return
+            delete_save_snapshot(cur_p, rec["id"])
+            _refresh_snaps()
+
+        ttk.Button(snap_top, text="保存快照", style="Primary.TButton", command=_create_snap).pack(side=tk.LEFT)
+        ttk.Button(snap_btns, text="刷新列表", command=_refresh_snaps).pack(side=tk.LEFT)
+        ttk.Button(snap_btns, text="还原选中快照", style="Secondary.TButton", command=_restore_snap).pack(side=tk.LEFT, padx=6)
+        ttk.Button(snap_btns, text="删除快照", style="Danger.TButton", command=_delete_snap).pack(side=tk.RIGHT)
+
         def pending(kind):
             if not state.get("loading") and state["data"]:
                 state["pending"].add(kind)
@@ -3653,6 +3789,7 @@ class TranslatorApp:
                 _refresh_items()
                 _refresh_sw()
                 _refresh_vr()
+                _refresh_snaps()
                 state["loading"] = False
                 st_var.set(f"已读取存档 [{fmt}]：{os.path.basename(p)}（角色 {len(ac_labels)} 名）")
             except Exception as exc:

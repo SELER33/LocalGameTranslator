@@ -517,21 +517,60 @@ public class MainActivity extends Activity {
         button.setText(label);
     }
 
+    private void applyControlPreset(int preset) {
+        TextView[] buttons = defaults.keySet().toArray(new TextView[0]);
+        if (preset == 0) {
+            wasdMode = false;
+            getPreferences(MODE_PRIVATE).edit().putBoolean("wasd", false).apply();
+            if (btnDpadMode != null) btnDpadMode.setText("十");
+            for (TextView button : buttons) saveBinding(button, 0);
+            Toast.makeText(this, "已应用预设：RPGM 探索（默认）", Toast.LENGTH_SHORT).show();
+        } else if (preset == 1) {
+            wasdMode = false;
+            getPreferences(MODE_PRIVATE).edit().putBoolean("wasd", false).apply();
+            if (btnDpadMode != null) btnDpadMode.setText("十");
+            int[] vnKeys = new int[]{0, 0, 'H', 'S', 'L', 'A', 0, 0};
+            for (int i = 0; i < buttons.length; i++) {
+                saveBinding(buttons[i], i < vnKeys.length ? vnKeys[i] : 0);
+            }
+            Toast.makeText(this, "已应用预设：视觉小说（H隐藏/S存档/L读档/A自动）", Toast.LENGTH_SHORT).show();
+        } else if (preset == 2) {
+            wasdMode = true;
+            getPreferences(MODE_PRIVATE).edit().putBoolean("wasd", true).apply();
+            if (btnDpadMode != null) btnDpadMode.setText("W");
+            int[] actKeys = new int[]{'J', 'K', 'L', 'U', 'I', 'O', 0, 0};
+            for (int i = 0; i < buttons.length; i++) {
+                saveBinding(buttons[i], i < actKeys.length ? actKeys[i] : 0);
+            }
+            Toast.makeText(this, "已应用预设：动作类（WASD + J/K/L/U/I/O）", Toast.LENGTH_SHORT).show();
+        }
+    }
+
     private void configureKeys() {
         releaseAllKeys();
         final TextView[] buttons = defaults.keySet().toArray(new TextView[0]);
-        String[] rows = new String[buttons.length + 1];
+        final String[] presets = new String[]{
+            "预设：RPGM 探索（默认）",
+            "预设：视觉小说（快进/隐藏/存取档）",
+            "预设：动作类（WASD + J/K/L/U/I/O）"
+        };
+        final String[] rows = new String[presets.length + buttons.length + 1];
+        System.arraycopy(presets, 0, rows, 0, presets.length);
         for (int i = 0; i < buttons.length; i++)
-            rows[i] = labels.get(buttons[i]) + "   →   " + buttons[i].getText();
-        rows[buttons.length] = "恢复全部默认键位";
-        new android.app.AlertDialog.Builder(this).setTitle("主操作区按键")
+            rows[presets.length + i] = labels.get(buttons[i]) + "   →   " + buttons[i].getText();
+        rows[rows.length - 1] = "恢复全部默认键位";
+        new android.app.AlertDialog.Builder(this).setTitle("主操作区按键与预设")
             .setItems(rows, new android.content.DialogInterface.OnClickListener() {
                 @Override public void onClick(android.content.DialogInterface dialog, int which) {
-                    if (which == buttons.length) {
+                    if (which < presets.length) {
+                        applyControlPreset(which);
+                        return;
+                    }
+                    if (which == rows.length - 1) {
                         for (TextView button : buttons) saveBinding(button, 0);
                         return;
                     }
-                    final TextView chosen = buttons[which];
+                    final TextView chosen = buttons[which - presets.length];
                     final String symbols = "ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789";
                     String[] choices = new String[symbols.length() + 1];
                     choices[0] = "默认 · " + labels.get(chosen);

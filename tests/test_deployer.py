@@ -205,6 +205,102 @@ class TestDeployerSecurityAndResume(unittest.TestCase):
         self.assertFalse(os.path.exists(os.path.join(src, "glossary.json")))
         self.assertTrue(os.path.isfile(user_file), "Unrelated user file MUST NEVER be deleted even on full uninstall!")
 
+    def test_hy_mt3_catalog_urls_and_hot_switch(self):
+        self.assertEqual(dep.MODEL_SELECT_KEYS[:2], ("Hy-MT3-1.8B-Q8_0", "Hy-MT3-1.8B-Q4_K_M"))
+        self.assertIn("Hy-MT3-1.8B-Q8_0", dep.MODEL_SELECT_KEYS)
+        self.assertIn("Hy-MT3-1.8B-Q4_K_M", dep.MODEL_SELECT_KEYS)
+        self.assertEqual(dep.resolve_model_key("Q8_0"), "HY-MT1.5-1.8B-Q8_0")
+        self.assertEqual(dep.resolve_model_key("Q4_K_M"), "HY-MT1.5-1.8B-Q4_K_M")
+        self.assertEqual(dep.model_key_from_path("10_model/Hy-MT3-1.8B-Q8_0.gguf"), "Hy-MT3-1.8B-Q8_0")
+        self.assertEqual(dep.model_key_from_path("10_model/unknown.gguf"), "")
+
+        mt3_q8 = dep.resolve_model_spec("Hy-MT3-1.8B-Q8_0")
+        mt3_q4 = dep.resolve_model_spec("Hy-MT3-1.8B-Q4_K_M")
+        self.assertEqual(mt3_q8["filename"], "Hy-MT3-1.8B-Q8_0.gguf")
+        self.assertEqual(mt3_q4["filename"], "Hy-MT3-1.8B-Q4_K_M.gguf")
+        self.assertEqual(
+            dep.EXPECTED_SHA256["Hy-MT3-1.8B-Q8_0.gguf"],
+            "03e246991a57d31fe01ac203331e032eabd327ffd0098e570411b811f6119af8",
+        )
+        self.assertEqual(
+            dep.EXPECTED_SHA256["Hy-MT3-1.8B-Q4_K_M.gguf"],
+            "bae6e591103654ff43ef0de7d1492f6e6df1f955505f6bb2cc52e86fc399a942",
+        )
+
+        urls_mt3 = dict(dep._model_urls("Hy-MT3-1.8B-Q8_0.gguf"))
+        self.assertIn("Tencent-Hunyuan/Hy-MT3-1.8B-GGUF", urls_mt3["ModelScope国内"])
+        self.assertIn("tencent/Hy-MT3-1.8B-GGUF", urls_mt3["HF-Mirror镜像"])
+        self.assertIn("tencent/Hy-MT3-1.8B-GGUF", urls_mt3["HuggingFace原站"])
+
+        urls_mt15 = dict(dep._model_urls("HY-MT1.5-1.8B-Q8_0.gguf"))
+        self.assertIn("Tencent-Hunyuan/HY-MT1.5-1.8B-GGUF", urls_mt15["ModelScope国内"])
+        self.assertIn("tencent/HY-MT1.5-1.8B-GGUF", urls_mt15["HuggingFace原站"])
+
+        # Offline hot-switch test: HY-MT1.5 -> Hy-MT3 (1 download, keeps old weights) -> back to HY-MT1.5 (0 downloads)
+        from gt_core.config import AppConfig
+
+        fake_root = os.path.join(self.tmp, "hotswitch_root")
+        llama_dir = os.path.join(fake_root, "20_env", "llama")
+        model_dir = os.path.join(fake_root, "10_model")
+        os.makedirs(llama_dir, exist_ok=True)
+        os.makedirs(model_dir, exist_ok=True)
+        with open(os.path.join(llama_dir, "llama-server.exe"), "wb") as f:
+            f.write(b"EXE")
+        old_model = os.path.join(model_dir, "HY-MT1.5-1.8B-Q8_0.gguf")
+        with open(old_model, "wb") as f:
+            f.write(b"MT15_WEIGHTS")
+
+        cfg = AppConfig(backend="cpu", model_path="10_model/HY-MT1.5-1.8B-Q8_0.gguf")
+        downloaded = []
+
+        def fake_dl(fname, dest, urls, *_args, **_kwargs):
+            downloaded.append((fname, list(urls)))
+            with open(dest, "wb") as df:
+                df.write(b"MT3_WEIGHTS")
+
+        with mock.patch.multiple(
+            dep,
+            ROOT=fake_root,
+            LLAMA_DIR=llama_dir,
+            MODEL_DIR=model_dir,
+            ensure_base_structure=lambda: None,
+            load_config=lambda: cfg,
+            save_config=lambda c: None,
+            check_disk_space_for_deploy=lambda *_: (0, 99999),
+            _download_verified_from_mirrors=fake_dl,
+        ):
+            dep.deploy_base("cpu", "Hy-MT3-1.8B-Q8_0")
+            self.assertEqual(len(downloaded), 1)
+            self.assertEqual(downloaded[0][0], "Hy-MT3-1.8B-Q8_0.gguf")
+            self.assertIn("Tencent-Hunyuan/Hy-MT3-1.8B-GGUF", dict(downloaded[0][1])["ModelScope国内"])
+            self.assertTrue(os.path.isfile(old_model))
+            self.assertTrue(os.path.isfile(os.path.join(model_dir, "Hy-MT3-1.8B-Q8_0.gguf")))
+            self.assertEqual(cfg.model_path, "10_model/Hy-MT3-1.8B-Q8_0.gguf")
+
+            dep.deploy_base("cpu", "HY-MT1.5-1.8B-Q8_0")
+            self.assertEqual(len(downloaded), 1)
+            self.assertEqual(cfg.model_path, "10_model/HY-MT1.5-1.8B-Q8_0.gguf")
+
+    def test_hardware_model_recommendation(self):
+        q, r = dep.recommend_local_model("nvidia", 8192, 6000, 12, 16384)
+        self.assertEqual(q, "Hy-MT3-1.8B-Q8_0")
+        self.assertIn("20%", r)
+
+        q, _ = dep.recommend_local_model("nvidia", 4096, 3000, 8, 16384)
+        self.assertEqual(q, "Hy-MT3-1.8B-Q4_K_M")
+
+        q, _ = dep.recommend_local_model("nvidia", 2048, 1500, 8, 16384)
+        self.assertEqual(q, "HY-MT1.5-1.8B-Q4_K_M")
+
+        q, _ = dep.recommend_local_model("amd", 0, 0, 12, 16384)
+        self.assertEqual(q, "Hy-MT3-1.8B-Q4_K_M")
+
+        q, _ = dep.recommend_local_model("cpu", 0, 0, 4, 6144)
+        self.assertEqual(q, "HY-MT1.5-1.8B-Q4_K_M")
+
+        q, _ = dep.recommend_local_model("cpu", 0, 0, 8, 16384)
+        self.assertEqual(q, "Hy-MT3-1.8B-Q4_K_M")
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -14,7 +14,10 @@ import sys
 import threading
 import time
 import tkinter as tk
+import webbrowser
 from tkinter import filedialog, messagebox, scrolledtext, ttk
+
+GITHUB_REPO_URL = "https://github.com/SELER33/LocalGameTranslator"
 
 from .apk_patcher import (
     check_apk_json_match,
@@ -25,7 +28,9 @@ from .apk_patcher import (
 )
 from .config import (
     INPUT_DIR,
+    LLAMA_DIR,
     LOGS_DIR,
+    MODEL_DIR,
     OUTPUT_DIR,
     ROOT,
     WORK_DIR,
@@ -34,6 +39,7 @@ from .config import (
 )
 from .deployer import (
     MODEL_CATALOG,
+    MODEL_SELECT_KEYS,
     HardwareInfo,
     check_deploy_location_safety,
     check_ready,
@@ -44,7 +50,10 @@ from .deployer import (
     estimate_portable_bytes,
     launch_self_uninstall_script,
     migrate_workspace,
+    model_key_from_path,
     pack_workspace_zip,
+    resolve_model_key,
+    resolve_model_spec,
 )
 from .detector import scan_entries
 from .extractor import detect_extractable_engine, extract_from_game_dir, resolve_extractable_game_dir
@@ -94,12 +103,14 @@ from .translator import (
     load_checkpoint,
     load_speaker_metadata,
     pick_default_input,
+    read_checkpoint_model,
     refine_failed_with_external_api,
     resolve_external_api_key,
     run_batch_async,
     sha256_file_short,
     test_external_api_connection,
     text_hash,
+    write_checkpoint_header,
 )
 from .unity_runtime import (
     DEMOSAIC_KEY_BY_LABEL,
@@ -115,7 +126,7 @@ from .unity_runtime import (
 USER_MANUAL_TEXT = """按 Ctrl + 1 至 5 切换左侧页面。游戏目录跨页同步，任务进度和运行日志在底部查看。\n\n【一、什么是“基地车模式”？】
 本程序采用单文件绿色免安装设计：把本 exe 放进任意空文件夹双击，程序会自动在同级目录展开以下结构，不往 C 盘或系统目录写入垃圾文件：
   • 00_input\\   ：存放待翻译 JSON（支持本工具提取文件及 MTool 导出的 ManualTransFile.json）
-  • 10_model\\   ：存放本地翻译模型（HY-MT1.5-1.8B GGUF）
+  • 10_model\\   ：存放本地翻译模型（HY-MT1.5 / Hy-MT3 1.8B GGUF）
   • 20_env\\     ：存放自动匹配的 llama.cpp 显卡加速引擎
   • 40_work\\    ：按文件哈希隔离的断点缓存（换新游戏绝不串行）
   • 50_output\\  ：输出译文 .zh.json（兼容 MTool 格式）及便携补丁包
@@ -124,7 +135,7 @@ USER_MANUAL_TEXT = """按 Ctrl + 1 至 5 切换左侧页面。游戏目录跨页
 【二、两种使用流程（参照 MTool 思路开发，支持原生全流程与兼容导入）】
 
   ★ 方式 A：一键全自动汉化（适用 Ren'Py / RPG Maker MV&MZ / Kirikiri / Tyrano / Twine / Wolf / Unity 等）
-    第 1 步（仅首次）：在「运行环境」点击部署按钮，自动识别显卡并从最快镜像下载推理引擎与 HY-MT1.5 模型。
+    第 1 步（仅首次）：在「运行环境」点击部署按钮，自动识别显卡并从最快镜像下载推理引擎与 HY-MT1.5 / Hy-MT3 模型。
     第 2 步：在「游戏汉化」选中「游戏根目录」，直接点击「一键汉化」：
       • 自动提取纯净原文到 00_input\\（自动跳过 Ren'Py 的 tl/ 多语包与 RPG Maker 的插件代码，并生成侧车说话人元数据）；
       • 自动识别游戏第一源语言（英/日等）并高速并发翻译；
@@ -153,12 +164,12 @@ USER_MANUAL_TEXT = """按 Ctrl + 1 至 5 切换左侧页面。游戏目录跨页
     }
   }
   • exact：整句完全一致时直接替换，不走模型；
-  • terms：句内出现该专有名词时，按 HY-MT1.5 原生格式提示模型统一译法，不会破坏语序。
+  • terms：句内出现该专有名词时，按 HY-MT1.5 / Hy-MT3 原生格式提示模型统一译法，不会破坏语序。
 
 【四、常见注意事项】
   1. 笔记本电脑翻译前建议插电并切到性能模式，速度会稳定很多。
   2. 如果启动时有大型游戏占着显存，程序会自动降档并发槽保证不崩溃；关掉占显存软件后速度更快。
-  3. 本工具内置的 HY-MT1.5 属于专用翻译模型，不缺汉字、对成人/口语对白无拒答、且严格校验 %s/{0}/[name] 等占位符，极少数异常条会自动回退原文并记入 60_logs\\*_review.txt。
+  3. 本工具内置的 HY-MT1.5 / Hy-MT3 属于专用翻译模型，不缺汉字、支持本地离线无审查翻译、且严格校验 %s/{0}/[name] 等占位符，极少数异常条会自动回退原文并记入 60_logs\\*_review.txt。
 """
 
 ENGINE_GUIDE_TEXT = """【支持的游戏引擎类型与补丁工作原理】
@@ -345,7 +356,7 @@ def freeze(widget, busy):
 class TranslatorApp:
     def __init__(self, root: tk.Tk):
         self.root = root
-        self.root.title("LocalGameTranslator  2.1.5    |    本地游戏翻译")
+        self.root.title("LocalGameTranslator  2.1.6    |    本地游戏翻译")
         _apply_app_icon(self.root)
         self.root.geometry("1020x640")
         self.root.minsize(820, 520)
@@ -576,7 +587,7 @@ class TranslatorApp:
         sidebar.pack(side="left", fill="y")
         ttk.Label(sidebar, text="游戏翻译", style="Brand.TLabel", font=(face, 14, "bold")).pack(anchor="w", padx=12)
         ttk.Label(sidebar, text="LocalGameTranslator", style="Rail.TLabel").pack(anchor="w", padx=12)
-        ttk.Label(sidebar, text="v2.1.5", style="Rail.TLabel").pack(anchor="w", padx=12, pady=(2, 20))
+        ttk.Label(sidebar, text="v2.1.6", style="Rail.TLabel").pack(anchor="w", padx=12, pady=(2, 20))
         self._main = main = ttk.Frame(self.root, padding=(20, 12, 20, 10))
         main.pack(side="left", fill="both", expand=True)
         self._header = header = row(main)
@@ -672,6 +683,9 @@ class TranslatorApp:
         help_menu = tk.Menu(sidebar, tearoff=False)
         for label, content in (("使用说明书", USER_MANUAL_TEXT), ("支持的游戏类型", ENGINE_GUIDE_TEXT)):
             help_menu.add_command(label=label,command=lambda a=label,b=content:self._show_doc_window(a,b))
+        help_menu.add_separator()
+        help_menu.add_command(label="来源", command=self._show_source_dialog)
+        self._help_menu = help_menu
         help_btn = ttk.Button(sidebar,text="帮助与支持",style="Nav.TButton",command=lambda:help_menu.tk_popup(help_btn.winfo_rootx(),help_btn.winfo_rooty()))
         help_btn.pack(side="bottom",fill="x")
         game, trans, apk, tools, env = self._pages
@@ -814,11 +828,11 @@ class TranslatorApp:
         rule(env)
         config = row(env)
         self.backend_var = tk.StringVar(value=self.cfg.backend)
-        self.quant_var = tk.StringVar(value="Q8_0")
+        self.quant_var = tk.StringVar(value=model_key_from_path(self.cfg.model_path) or MODEL_SELECT_KEYS[0])
         ttk.Label(config, text="加速后端").pack(side="left")
         self.backend_cb = choice(config, self.backend_var, ("cuda","vulkan","cpu"), 9)
-        ttk.Label(config, text="模型精度").pack(side="left")
-        self.quant_cb = choice(config, self.quant_var, ("Q8_0","Q4_K_M"), 10)
+        ttk.Label(config, text="本地模型").pack(side="left")
+        self.quant_cb = choice(config, self.quant_var, MODEL_SELECT_KEYS, 22)
         for box in (self.backend_cb, self.quant_cb):
             box.bind("<<ComboboxSelected>>", lambda e: setattr(self, "_hardware_edited", True))
         from .turbo_dl import find_existing_33turbo, TURBO_VERSION
@@ -1029,22 +1043,21 @@ class TranslatorApp:
             llama_ok, model_ok, model_rel = check_ready()
 
             def _apply():
+                ram_txt = f"  |  内存: {hw.ram_total_mb / 1024:.1f} GB" if hw.ram_total_mb > 0 else ""
+                reason_txt = f"\n{hw.recommended_reason}" if hw.recommended_reason else ""
                 if hw.vram_total_mb > 0:
                     self.hw_var.set(f"显卡: {hw.gpu_name}")
                     self.hw_sub_var.set(
-                        f"显存: 空闲 {hw.vram_free_mb} / {hw.vram_total_mb} MiB  |  推荐配置: {hw.recommended_backend.upper()} + {hw.recommended_quant}"
+                        f"显存: 空闲 {hw.vram_free_mb} / {hw.vram_total_mb} MiB{ram_txt}  |  推荐配置: {hw.recommended_backend.upper()} + {hw.recommended_quant}{reason_txt}"
                     )
                 else:
                     self.hw_var.set(f"硬件: {hw.gpu_name} ({hw.cpu_cores} 线程)")
-                    self.hw_sub_var.set(f"推荐配置: {hw.recommended_backend.upper()} + {hw.recommended_quant}")
+                    self.hw_sub_var.set(
+                        f"推荐配置: {hw.recommended_backend.upper()} + {hw.recommended_quant}{ram_txt}{reason_txt}"
+                    )
                 if not self._hardware_edited:
                     self.backend_var.set(hw.recommended_backend)
-                    if "Q4_K_M" in model_rel:
-                        self.quant_var.set("Q4_K_M")
-                    elif "Q8_0" in model_rel:
-                        self.quant_var.set("Q8_0")
-                    else:
-                        self.quant_var.set(hw.recommended_quant)
+                    self.quant_var.set(model_key_from_path(model_rel) or resolve_model_key(hw.recommended_quant))
                 self._refresh_ready_badge(llama_ok, model_ok, model_rel)
                 self._apply_min_window_size(grow_only=True)
 
@@ -1054,6 +1067,39 @@ class TranslatorApp:
                 pass
 
         threading.Thread(target=_worker, daemon=True).start()
+
+    def _show_source_dialog(self):
+        win = tk.Toplevel(self.root)
+        win.title("项目来源")
+        win.transient(self.root)
+        win.grab_set()
+        style_dark_toplevel(win)
+
+        frm = ttk.Frame(win, padding=16)
+        frm.pack(fill=tk.BOTH, expand=True)
+        btns = ttk.Frame(frm)
+        btns.pack(side=tk.BOTTOM, fill=tk.X, pady=(12, 0))
+
+        ttk.Label(frm, text="GitHub 仓库地址：", style="Section.TLabel").pack(anchor=tk.W, pady=(0, 6))
+        url_var = tk.StringVar(value=GITHUB_REPO_URL)
+        ent = ttk.Entry(frm, textvariable=url_var, state="readonly", width=52)
+        ent.pack(fill=tk.X, pady=(0, 6))
+
+        st_var = tk.StringVar(value="")
+        ttk.Label(frm, textvariable=st_var, style="Sub.TLabel").pack(anchor=tk.W)
+
+        def _open_repo():
+            webbrowser.open(GITHUB_REPO_URL)
+
+        def _copy_url():
+            self.root.clipboard_clear()
+            self.root.clipboard_append(GITHUB_REPO_URL)
+            st_var.set("已复制仓库地址到剪贴板。")
+
+        ttk.Button(btns, text="在浏览器中打开", style="Primary.TButton", command=_open_repo).pack(side=tk.LEFT)
+        ttk.Button(btns, text="复制地址", command=_copy_url).pack(side=tk.LEFT, padx=(8, 0))
+        ttk.Button(btns, text="关闭", command=win.destroy).pack(side=tk.RIGHT)
+        self._fit_dialog_window(win, min_w=460, min_h=170)
 
     def _refresh_ready_badge(self, llama_ok: bool, model_ok: bool, model_rel: str):
         if self.cfg.api_mode == "external":
@@ -1075,6 +1121,10 @@ class TranslatorApp:
             self.ready_lbl.configure(text=f"本地缺少 {'、'.join(miss)}", style="Warn.TLabel")
             self.btn_deploy.configure(text="一键展开部署（自动测速下载）")
         self._nav[4][0].configure(text="05    运行环境" if llama_ok and model_ok else "05    环境待部署")
+        if hasattr(self, "api_mode_lbl_var"):
+            self.api_mode_lbl_var.set(self._format_api_mode_label())
+        if hasattr(self, "quant_var") and hasattr(self, "_space_label"):
+            self._space()
         self._apply_min_window_size(grow_only=True)
 
     # 文件与目录选择
@@ -1090,11 +1140,17 @@ class TranslatorApp:
     def _format_api_mode_label(self) -> str:
         mode = (self.cfg.api_mode or "local").lower()
         model = (self.cfg.external_api_model or "").strip()
+        raw_path = (self.cfg.model_path or "").strip()
+        local_lbl = (
+            model_key_from_path(raw_path)
+            or os.path.splitext(os.path.basename(raw_path))[0]
+            or "本地模型"
+        )
         if mode == "hybrid":
-            return f"推理通道: 本地+混合精修 ({model or '未配模型'})"
+            return f"推理通道: {local_lbl}+混合精修 ({model or '未配模型'})"
         if mode == "external":
             return f"推理通道: 外部 API ({model or '未配模型'})"
-        return "推理通道: 纯本地 HY-MT1.5"
+        return f"推理通道: 纯本地 {local_lbl}"
 
     def _browse_reuse_tm(self):
         path = filedialog.askopenfilename(
@@ -1456,6 +1512,8 @@ class TranslatorApp:
         self._show_doc_window("错误和警告", "\n".join(issues) or "本次运行暂无错误")
 
     def _after_deploy(self):
+        if hasattr(self, "api_mode_lbl_var"):
+            self.api_mode_lbl_var.set(self._format_api_mode_label())
         self._space()
         self._refresh_turbo()
         if self._return_page is not None and self._screen == 4:
@@ -1873,8 +1931,30 @@ class TranslatorApp:
         quant = self.quant_var.get()
         if not selected or not quant:
             return
-        required, free = estimate_deploy_required_mb(selected,quant)
-        self._space_label.set(f"已配置 {self.cfg.backend}  ·  目标 {selected} / {quant}  ·  内置版本 {LLAMA_TAG}  ·  补齐预计需 {required} MiB  ·  可用 {free} MiB")
+        info = resolve_model_spec(quant)
+        fname = str(info["filename"])
+        model_exists = os.path.isfile(os.path.join(MODEL_DIR, fname))
+        cur_fname = os.path.basename((self.cfg.model_path or "").strip())
+        is_current = cur_fname.lower() == fname.lower()
+        if not model_exists:
+            state_txt = f"需下载 ~{info['size_mb']} MiB"
+        elif is_current:
+            state_txt = "当前生效"
+        else:
+            state_txt = "本地已有，可直接热切换"
+        required, free = estimate_deploy_required_mb(selected, quant)
+        self._space_label.set(
+            f"已配置 {self.cfg.backend} / {cur_fname or '未配置'}  ·  目标 {selected} / {quant}（{state_txt}）"
+            f"  ·  内置版本 {LLAMA_TAG}  ·  补齐预计需 {required} MiB  ·  可用 {free} MiB"
+        )
+        if hasattr(self, "btn_deploy") and self.cfg.api_mode != "external":
+            if os.path.isfile(os.path.join(LLAMA_DIR, "llama-server.exe")):
+                if not model_exists:
+                    self.btn_deploy.configure(text="下载并切换模型")
+                elif not is_current:
+                    self.btn_deploy.configure(text="切换为此模型")
+                else:
+                    self.btn_deploy.configure(text="检查/补齐环境")
 
     def _start_deploy(self, repair=False):
         if self.is_busy:
@@ -2127,11 +2207,31 @@ class TranslatorApp:
                 sample_path = os.path.join(LOGS_DIR, f"{safe_stem}_sample.txt")
                 review_path = os.path.join(LOGS_DIR, f"{safe_stem}_review.txt")
 
+                active_model_lbl = (
+                    cfg.external_api_model
+                    if cfg.api_mode == "external"
+                    else os.path.basename(cfg.model_abs_path)
+                )
                 legacy = os.path.join(WORK_DIR, re.sub(r"[^\w\-]+", "_", Path(cur_src).stem).strip("_") + "_" + file_sig + ".jsonl")
                 if not restart and not os.path.isfile(ckpt_path) and os.path.isfile(legacy):
                     self._log("[WARN] 检测到旧版断点，未自动混用。可在旧译文复用中选取对应文件。")
                 if restart and os.path.isfile(ckpt_path):
                     os.replace(ckpt_path, ckpt_path + f".{time.time_ns()}.bak")
+                elif not restart and os.path.isfile(ckpt_path):
+                    ckpt_model = read_checkpoint_model(ckpt_path)
+                    model_mismatch = (
+                        bool(ckpt_model) and ckpt_model.lower() != active_model_lbl.lower()
+                    ) or (
+                        not ckpt_model
+                        and cfg.api_mode != "external"
+                        and "hy-mt1.5" not in active_model_lbl.lower()
+                    )
+                    if model_mismatch:
+                        os.replace(ckpt_path, ckpt_path + f".{time.time_ns()}.bak")
+                        self._log(
+                            f"[模型切换] 检测到当前模型 ({active_model_lbl}) 与旧断点模型 ({ckpt_model or 'HY-MT1.5'}) 不一致，"
+                            "已自动备份旧断点并启用新模型重新翻译。"
+                        )
                 done_map = load_checkpoint(ckpt_path)
                 tm = load_translation_memory(parse_memory_paths(cfg.reuse_memory_path))
                 tm_hits = 0
@@ -2179,6 +2279,7 @@ class TranslatorApp:
                     self._set_progress(10 + pct * .75 if oneclick_game_dir else pct, ("2/3 翻译 · " if oneclick_game_dir else "") + f"{done_n}/{tot_n} · {epm:.0f} 条/分 · 预计 {rem_s}s · {line}")
 
                 if todo_items:
+                    write_checkpoint_header(ckpt_path, active_model_lbl)
                     if cfg.api_mode == "external":
                         conc = max(1, min(32, int(cfg.external_api_concurrency or 4)))
                         self._log(f"[外部 API] 启动外部推理通道 ({cfg.external_api_model}，并发={conc})")

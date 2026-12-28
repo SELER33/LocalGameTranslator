@@ -30,7 +30,7 @@ DEFAULT_CONFIG_PATH = os.path.join(ROOT, "config.json")
 
 @dataclass
 class AppConfig:
-    model_path: str = "10_model/HY-MT1.5-1.8B-Q8_0.gguf"
+    model_path: str = "10_model/Hy-MT3-1.8B-Q8_0.gguf"
     backend: str = "auto"
     source_lang: str = "auto"
     target_lang: str = "zh"

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import base64
 import concurrent.futures
+import ctypes
 import hashlib
 import json
 import os
@@ -43,20 +44,85 @@ EXPECTED_SHA256: Dict[str, str] = {
     "HY-MT1.5-1.8B-Q8_0.gguf": "6789b06d0902f2f5312c0e1703d56ccbddfcfb6c653d22519b7c720f7db9a98e",
     "HY-MT1.5-1.8B-Q6_K.gguf": "c3819200ab9a79cb29b9a05ce8920e2eb01ae7ce520094fc5b57356494f3c641",
     "HY-MT1.5-1.8B-Q4_K_M.gguf": "4383ac0c3c8e476de98ff979c2a3f069f8c4fb385e7860cf2d28da896cc477c7",
+    "Hy-MT3-1.8B-Q8_0.gguf": "03e246991a57d31fe01ac203331e032eabd327ffd0098e570411b811f6119af8",
+    "Hy-MT3-1.8B-Q4_K_M.gguf": "bae6e591103654ff43ef0de7d1492f6e6df1f955505f6bb2cc52e86fc399a942",
 }
 
-MODEL_CATALOG = {
-    "Q8_0": {
-        "filename": "HY-MT1.5-1.8B-Q8_0.gguf",
-        "size_mb": 1820,
-        "label": "HY-MT1.5-1.8B Q8_0 (1.78 GB · 高精度，推荐 >=6GB 显存)",
-    },
-    "Q4_K_M": {
-        "filename": "HY-MT1.5-1.8B-Q4_K_M.gguf",
-        "size_mb": 1085,
-        "label": "HY-MT1.5-1.8B Q4_K_M (1.06 GB · 极速轻量，适合 4GB 显存/CPU)",
-    },
+_HY15_Q8_SPEC = {
+    "filename": "HY-MT1.5-1.8B-Q8_0.gguf",
+    "size_mb": 1820,
+    "repo_ms": "Tencent-Hunyuan/HY-MT1.5-1.8B-GGUF",
+    "repo_hf": "tencent/HY-MT1.5-1.8B-GGUF",
+    "label": "HY-MT1.5-1.8B Q8_0 (1.78 GB · 高精度，推荐 >=6GB 显存)",
 }
+_HY15_Q4_SPEC = {
+    "filename": "HY-MT1.5-1.8B-Q4_K_M.gguf",
+    "size_mb": 1085,
+    "repo_ms": "Tencent-Hunyuan/HY-MT1.5-1.8B-GGUF",
+    "repo_hf": "tencent/HY-MT1.5-1.8B-GGUF",
+    "label": "HY-MT1.5-1.8B Q4_K_M (1.06 GB · 极速轻量，适合 4GB 显存/CPU)",
+}
+_HY3_Q8_SPEC = {
+    "filename": "Hy-MT3-1.8B-Q8_0.gguf",
+    "size_mb": 1821,
+    "repo_ms": "Tencent-Hunyuan/Hy-MT3-1.8B-GGUF",
+    "repo_hf": "tencent/Hy-MT3-1.8B-GGUF",
+    "label": "Hy-MT3-1.8B Q8_0 (1.78 GB · 默认推荐：约 20% 防错别字提升、口语更自然、本地无审查)",
+}
+_HY3_Q4_SPEC = {
+    "filename": "Hy-MT3-1.8B-Q4_K_M.gguf",
+    "size_mb": 1286,
+    "repo_ms": "Tencent-Hunyuan/Hy-MT3-1.8B-GGUF",
+    "repo_hf": "tencent/Hy-MT3-1.8B-GGUF",
+    "label": "Hy-MT3-1.8B Q4_K_M (1.26 GB · 轻量推荐：兼顾速度、防错别字与口语适配、本地无审查)",
+}
+
+MODEL_SELECT_KEYS = (
+    "Hy-MT3-1.8B-Q8_0",
+    "Hy-MT3-1.8B-Q4_K_M",
+    "HY-MT1.5-1.8B-Q8_0",
+    "HY-MT1.5-1.8B-Q4_K_M",
+)
+
+MODEL_CATALOG = {
+    "Hy-MT3-1.8B-Q8_0": _HY3_Q8_SPEC,
+    "Hy-MT3-1.8B-Q4_K_M": _HY3_Q4_SPEC,
+    "HY-MT1.5-1.8B-Q8_0": _HY15_Q8_SPEC,
+    "HY-MT1.5-1.8B-Q4_K_M": _HY15_Q4_SPEC,
+    "Q8_0": _HY15_Q8_SPEC,
+    "Q4_K_M": _HY15_Q4_SPEC,
+}
+
+_LEGACY_MODEL_KEY_MAP = {
+    "Q8_0": "HY-MT1.5-1.8B-Q8_0",
+    "Q4_K_M": "HY-MT1.5-1.8B-Q4_K_M",
+}
+
+
+def resolve_model_key(quant: str) -> str:
+    key = (quant or "").strip()
+    if key in _LEGACY_MODEL_KEY_MAP:
+        return _LEGACY_MODEL_KEY_MAP[key]
+    if key in MODEL_SELECT_KEYS:
+        return key
+    for k in MODEL_SELECT_KEYS:
+        if k.lower() == key.lower():
+            return k
+    return "Hy-MT3-1.8B-Q8_0"
+
+
+def resolve_model_spec(quant: str) -> Dict[str, object]:
+    return MODEL_CATALOG[resolve_model_key(quant)]
+
+
+def model_key_from_path(model_path: str) -> str:
+    fname = os.path.basename((model_path or "").strip()).lower()
+    if not fname:
+        return ""
+    for k in MODEL_SELECT_KEYS:
+        if str(MODEL_CATALOG[k]["filename"]).lower() == fname:
+            return k
+    return ""
 
 LLAMA_ASSETS = {
     "cuda": [
@@ -120,8 +186,8 @@ def estimate_deploy_required_mb(
     if not os.path.isfile(server_exe):
         req_mb += BACKEND_PEAK_MB.get(backend, 500)
 
-    info = MODEL_CATALOG.get(quant, MODEL_CATALOG["Q8_0"])
-    model_dest = os.path.join(base, "10_model", info["filename"])
+    info = resolve_model_spec(quant)
+    model_dest = os.path.join(base, "10_model", str(info["filename"]))
     if not os.path.isfile(model_dest):
         req_mb += int(info["size_mb"])
 
@@ -205,6 +271,66 @@ class HardwareInfo:
     cpu_cores: int
     recommended_backend: str
     recommended_quant: str
+    ram_total_mb: int = 0
+    recommended_reason: str = ""
+
+
+def _query_system_ram_mb() -> int:
+    if os.name == "nt":
+        try:
+            class _MemStatusEx(ctypes.Structure):
+                _fields_ = [
+                    ("dwLength", ctypes.c_ulong),
+                    ("dwMemoryLoad", ctypes.c_ulong),
+                    ("ullTotalPhys", ctypes.c_ulonglong),
+                    ("ullAvailPhys", ctypes.c_ulonglong),
+                    ("ullTotalPageFile", ctypes.c_ulonglong),
+                    ("ullAvailPageFile", ctypes.c_ulonglong),
+                    ("ullTotalVirtual", ctypes.c_ulonglong),
+                    ("ullAvailVirtual", ctypes.c_ulonglong),
+                    ("ullAvailExtendedVirtual", ctypes.c_ulonglong),
+                ]
+
+            stat_ex = _MemStatusEx()
+            stat_ex.dwLength = ctypes.sizeof(_MemStatusEx)
+            if ctypes.windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(stat_ex)):
+                return int(stat_ex.ullTotalPhys // (1024 * 1024))
+        except Exception:
+            return 0
+    return 0
+
+
+def recommend_local_model(
+    vendor: str,
+    vram_total_mb: int,
+    vram_free_mb: int,
+    cpu_cores: int,
+    ram_total_mb: int,
+) -> Tuple[str, str]:
+    if vram_total_mb > 0:
+        if vram_total_mb >= 5500 and (vram_free_mb == 0 or vram_free_mb >= 2800):
+            return (
+                "Hy-MT3-1.8B-Q8_0",
+                "显存充足，推荐三代高精度（约 20% 防错别字提升、口语更自然、本地无审查）",
+            )
+        if vram_total_mb >= 3500:
+            return (
+                "Hy-MT3-1.8B-Q4_K_M",
+                "显存适中，推荐三代轻量版（1.26 GB，兼顾速度、防错别字与口语适配）",
+            )
+        return (
+            "HY-MT1.5-1.8B-Q4_K_M",
+            "显存偏低，优先推荐 1.06 GB 极轻量化版以保证稳定运行",
+        )
+    if 0 < ram_total_mb < 8000:
+        return (
+            "HY-MT1.5-1.8B-Q4_K_M",
+            "系统内存偏小，优先推荐 1.06 GB 极轻量化版以降低内存压力",
+        )
+    return (
+        "Hy-MT3-1.8B-Q4_K_M",
+        "推荐三代轻量版（兼顾推理速度、约 20% 防错别字提升与口语适配性）",
+    )
 
 
 def compute_sha256(path: str) -> str:
@@ -300,6 +426,7 @@ def _run_quiet(cmd: List[str], timeout: float = 5.0) -> str:
 
 def detect_hardware() -> HardwareInfo:
     cores = os.cpu_count() or 4
+    ram_total_mb = _query_system_ram_mb()
 
     nv = _run_quiet(
         ["nvidia-smi", "--query-gpu=name,memory.total,memory.free", "--format=csv,noheader,nounits"]
@@ -324,7 +451,7 @@ def detect_hardware() -> HardwareInfo:
                 except Exception:
                     cuda_ok = True
             backend = "cuda" if cuda_ok else "vulkan"
-            quant = "Q8_0" if total_mb >= 5500 else "Q4_K_M"
+            quant, reason = recommend_local_model("nvidia", total_mb, free_mb, cores, ram_total_mb)
             return HardwareInfo(
                 gpu_name=name,
                 vendor="nvidia",
@@ -334,6 +461,8 @@ def detect_hardware() -> HardwareInfo:
                 cpu_cores=cores,
                 recommended_backend=backend,
                 recommended_quant=quant,
+                ram_total_mb=ram_total_mb,
+                recommended_reason=reason,
             )
 
     ps_out = _run_quiet(
@@ -352,6 +481,7 @@ def detect_hardware() -> HardwareInfo:
                 break
         up = best.upper()
         vendor = "amd" if ("AMD" in up or "RADEON" in up) else ("intel" if "INTEL" in up else "gpu")
+        quant, reason = recommend_local_model(vendor, 0, 0, cores, ram_total_mb)
         return HardwareInfo(
             gpu_name=best,
             vendor=vendor,
@@ -360,9 +490,12 @@ def detect_hardware() -> HardwareInfo:
             cuda_version="",
             cpu_cores=cores,
             recommended_backend="vulkan",
-            recommended_quant="Q4_K_M",
+            recommended_quant=quant,
+            ram_total_mb=ram_total_mb,
+            recommended_reason=reason,
         )
 
+    quant, reason = recommend_local_model("cpu", 0, 0, cores, ram_total_mb)
     return HardwareInfo(
         gpu_name="仅 CPU（未检测到独立显卡）",
         vendor="cpu",
@@ -371,7 +504,9 @@ def detect_hardware() -> HardwareInfo:
         cuda_version="",
         cpu_cores=cores,
         recommended_backend="cpu",
-        recommended_quant="Q4_K_M",
+        recommended_quant=quant,
+        ram_total_mb=ram_total_mb,
+        recommended_reason=reason,
     )
 
 
@@ -409,11 +544,20 @@ def check_ready() -> Tuple[bool, bool, str]:
     return llama_ok, False, cfg.model_path
 
 
-def _model_urls(filename: str) -> List[Tuple[str, str]]:
+def _model_urls(filename: str, info: Dict[str, object] | None = None) -> List[Tuple[str, str]]:
+    spec = info
+    if spec is None:
+        fl = filename.lower()
+        for k in MODEL_SELECT_KEYS:
+            if str(MODEL_CATALOG[k]["filename"]).lower() == fl:
+                spec = MODEL_CATALOG[k]
+                break
+    repo_ms = str(spec["repo_ms"]) if spec and "repo_ms" in spec else "Tencent-Hunyuan/HY-MT1.5-1.8B-GGUF"
+    repo_hf = str(spec["repo_hf"]) if spec and "repo_hf" in spec else "tencent/HY-MT1.5-1.8B-GGUF"
     return [
-        ("ModelScope国内", f"https://modelscope.cn/models/Tencent-Hunyuan/HY-MT1.5-1.8B-GGUF/resolve/master/{filename}"),
-        ("HF-Mirror镜像", f"https://hf-mirror.com/tencent/HY-MT1.5-1.8B-GGUF/resolve/main/{filename}"),
-        ("HuggingFace原站", f"https://huggingface.co/tencent/HY-MT1.5-1.8B-GGUF/resolve/main/{filename}"),
+        ("ModelScope国内", f"https://modelscope.cn/models/{repo_ms}/resolve/master/{filename}"),
+        ("HF-Mirror镜像", f"https://hf-mirror.com/{repo_hf}/resolve/main/{filename}"),
+        ("HuggingFace原站", f"https://huggingface.co/{repo_hf}/resolve/main/{filename}"),
     ]
 
 
@@ -722,8 +866,8 @@ def deploy_base(
     os.makedirs(tmp_dir, exist_ok=True)
 
     server_exe = os.path.join(LLAMA_DIR, "llama-server.exe")
-    info = MODEL_CATALOG.get(quant, MODEL_CATALOG["Q8_0"])
-    fname = info["filename"]
+    info = resolve_model_spec(quant)
+    fname = str(info["filename"])
     model_dest = os.path.join(MODEL_DIR, fname)
     need_engine = repair or not os.path.isfile(server_exe)
     need_model = not os.path.isfile(model_dest)
@@ -765,7 +909,7 @@ def deploy_base(
             check_cancel()
             download = os.path.join(tmp_dir, fname)
             emit(f"[模型] 正在下载 {fname}")
-            _download_verified_from_mirrors(fname,download,_model_urls(fname),emit,
+            _download_verified_from_mirrors(fname,download,_model_urls(fname, info),emit,
                                             progress(len(assets)/total,.95/total),cancel_event)
             staged.append((download,model_dest))
         check_cancel()

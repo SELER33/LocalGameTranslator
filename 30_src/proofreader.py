@@ -691,10 +691,11 @@ def open_proofreader_window(
             return
 
         cfg_now = load_config()
+        local_name = os.path.splitext(os.path.basename((cfg_now.model_path or "").strip()))[0] or "本地模型"
         mode_zh = {
             "external": f"外部 API ({cfg_now.external_api_model or '未配置'})",
-            "hybrid": f"本地模型 + 外部 API 混合",
-        }.get((cfg_now.api_mode or "local").lower(), "本地模型 (HY-MT1.5)")
+            "hybrid": f"{local_name} + 外部 API 混合",
+        }.get((cfg_now.api_mode or "local").lower(), f"本地模型 ({local_name})")
 
         if len(targets) > 30:
             if not messagebox.askyesno(

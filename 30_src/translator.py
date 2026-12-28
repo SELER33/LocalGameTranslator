@@ -85,6 +85,41 @@ def pick_default_input() -> str:
     return cands[0]
 
 
+def read_checkpoint_model(path: str, max_lines: int = 8) -> str:
+    if not os.path.isfile(path):
+        return ""
+    try:
+        with open(path, "r", encoding="utf-8") as f:
+            for _ in range(max_lines):
+                line = f.readline()
+                if not line:
+                    break
+                line = line.strip()
+                if not line:
+                    continue
+                try:
+                    rec = json.loads(line)
+                except Exception:
+                    continue
+                if isinstance(rec, dict) and isinstance(rec.get("_meta"), dict):
+                    model = rec["_meta"].get("model")
+                    if isinstance(model, str) and model.strip():
+                        return model.strip()
+    except OSError:
+        return ""
+    return ""
+
+
+def write_checkpoint_header(path: str, model_name: str) -> None:
+    if not model_name or (os.path.isfile(path) and os.path.getsize(path) > 0):
+        return
+    parent = os.path.dirname(path)
+    if parent:
+        os.makedirs(parent, exist_ok=True)
+    with open(path, "w", encoding="utf-8") as f:
+        f.write(json.dumps({"_meta": {"model": model_name}}, ensure_ascii=False) + "\n")
+
+
 def load_checkpoint(path: str) -> Dict[str, str]:
     done: Dict[str, str] = {}
     if not os.path.isfile(path):

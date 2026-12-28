@@ -582,6 +582,80 @@ class TestDesktopNavigation(unittest.TestCase):
         self.assertGreaterEqual(gap_collapsed, 0)
         self.assertLessEqual(gap_collapsed, 40, f"collapsed log empty gap={gap_collapsed}px")
 
+    def test_model_selector_includes_hy_mt3_and_updates_hot_switch_button(self):
+        import tempfile
+        import shutil
+        from unittest.mock import patch
+
+        app = self.app
+        vals = tuple(app.quant_cb.cget("values"))
+        self.assertEqual(vals[0], "Hy-MT3-1.8B-Q8_0")
+        self.assertEqual(vals[1], "Hy-MT3-1.8B-Q4_K_M")
+        self.assertIn("Hy-MT3-1.8B-Q8_0", vals)
+        self.assertIn("Hy-MT3-1.8B-Q4_K_M", vals)
+        self.assertIn("HY-MT1.5-1.8B-Q8_0", vals)
+        self.assertIn("HY-MT1.5-1.8B-Q4_K_M", vals)
+        menu_labels = [
+            app._help_menu.entrycget(i, "label")
+            for i in range((app._help_menu.index("end") or -1) + 1)
+            if app._help_menu.type(i) == "command"
+        ]
+        self.assertIn("来源", menu_labels)
+
+        tmp = tempfile.mkdtemp(prefix="ut_model_sel_")
+        self.addCleanup(shutil.rmtree, tmp, ignore_errors=True)
+        llama_dir = os.path.join(tmp, "20_env", "llama")
+        model_dir = os.path.join(tmp, "10_model")
+        os.makedirs(llama_dir, exist_ok=True)
+        os.makedirs(model_dir, exist_ok=True)
+        with open(os.path.join(llama_dir, "llama-server.exe"), "wb") as f:
+            f.write(b"EXE")
+        with open(os.path.join(model_dir, "HY-MT1.5-1.8B-Q8_0.gguf"), "wb") as f:
+            f.write(b"OLD")
+        with open(os.path.join(model_dir, "Hy-MT3-1.8B-Q4_K_M.gguf"), "wb") as f:
+            f.write(b"NEW")
+
+        app.cfg.api_mode = "local"
+        app.cfg.model_path = "10_model/HY-MT1.5-1.8B-Q8_0.gguf"
+        with patch.object(gui, "LLAMA_DIR", llama_dir), patch.object(gui, "MODEL_DIR", model_dir):
+            app.quant_var.set("Hy-MT3-1.8B-Q8_0")
+            self.assertEqual(app.btn_deploy.cget("text"), "下载并切换模型")
+            self.assertIn("需下载", app._space_label.get())
+
+            app.quant_var.set("Hy-MT3-1.8B-Q4_K_M")
+            self.assertEqual(app.btn_deploy.cget("text"), "切换为此模型")
+            self.assertIn("可直接热切换", app._space_label.get())
+
+            app.quant_var.set("HY-MT1.5-1.8B-Q8_0")
+            self.assertEqual(app.btn_deploy.cget("text"), "检查/补齐环境")
+            self.assertIn("当前生效", app._space_label.get())
+
+    def test_model_switch_refreshes_page1_summary_and_checkpoint_meta(self):
+        import json
+        import shutil
+        import tempfile
+        from gt_core import translator
+
+        app = self.app
+        app.cfg.api_mode = "local"
+        app.cfg.model_path = "10_model/Hy-MT3-1.8B-Q8_0.gguf"
+        app._after_deploy()
+        self.root.update()
+        self.assertIn("Hy-MT3-1.8B-Q8_0", app.api_mode_lbl_var.get())
+        self.assertNotIn("HY-MT1.5", app.api_mode_lbl_var.get())
+        self.assertIn("Hy-MT3-1.8B-Q8_0", app._summary.get())
+        self.assertNotIn("HY-MT1.5", app._summary.get())
+
+        tmp = tempfile.mkdtemp(prefix="ut_ckpt_meta_")
+        self.addCleanup(shutil.rmtree, tmp, ignore_errors=True)
+        ckpt = os.path.join(tmp, "game.jsonl")
+        translator.write_checkpoint_header(ckpt, "Hy-MT3-1.8B-Q8_0.gguf")
+        with open(ckpt, "a", encoding="utf-8") as f:
+            f.write(json.dumps({"h": "abc123", "v": "你好"}, ensure_ascii=False) + "\n")
+        self.assertEqual(translator.read_checkpoint_model(ckpt), "Hy-MT3-1.8B-Q8_0.gguf")
+        loaded = translator.load_checkpoint(ckpt)
+        self.assertEqual(loaded, {"abc123": "你好"})
+
 
 if __name__ == "__main__":
     unittest.main()

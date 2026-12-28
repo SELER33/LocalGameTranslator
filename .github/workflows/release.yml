@@ -7,9 +7,9 @@ on:
   workflow_dispatch:
     inputs:
       version:
-        description: "Semver version (3-part, e.g. 2.1.4)"
+        description: "Semver version (3-part, e.g. 2.1.5)"
         required: true
-        default: "2.1.4"
+        default: "2.1.5"
 
 permissions:
   contents: write
@@ -79,7 +79,7 @@ jobs:
           $tag = "${{ github.ref_name }}"
           if ($tag -match "^v(\d+\.\d+\.\d+)$") { $ver = "$($Matches[1])" }
           elseif ("${{ inputs.version }}") { $ver = "${{ inputs.version }}" }
-          else { $ver = "2.1.4" }
+          else { $ver = "2.1.5" }
           python build_exe.py --version $ver --compiler mingw64
       - name: Generate SHA256 checksum
         shell: pwsh
@@ -103,31 +103,7 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           $tag = "${{ github.ref_name }}"
-          $hash = (Get-FileHash GameTranslator.exe -Algorithm SHA256).Hash.ToLower()
-          $hashShell = (Get-FileHash lgt_webview_shell.apk -Algorithm SHA256).Hash.ToLower()
-          $sizeMb = [math]::Round((Get-Item GameTranslator.exe).Length / 1MB, 2)
-          $shellKb = [math]::Round((Get-Item lgt_webview_shell.apk).Length / 1KB, 1)
-          $lines = @()
-          if (Test-Path "RELEASE_NOTES.md") {
-            $lines += (Get-Content -Path "RELEASE_NOTES.md" -Raw -Encoding UTF8).TrimEnd()
-            $lines += ""
-            $lines += "---"
-            $lines += ""
-          }
-          $lines += @(
-            "## 自动构建与校验信息（GitHub Actions 云端可重现构建）",
-            "",
-            "- 标签版本：$tag",
-            "- 单文件产物：GameTranslator.exe（$sizeMb MB，Nuitka + MinGW64 原生编译，无 UPX）",
-            "- SHA-256（EXE）：$hash",
-            "- 实验性 WebView 壳模板：lgt_webview_shell.apk（$shellKb KB，仅用于第一梯队 HTML5 Win 版转 APK）",
-            "- SHA-256（Shell APK）：$hashShell",
-            "- 源码提交：${{ github.sha }}",
-            "- 构建流水线：https://github.com/${{ github.repository }}/actions/runs/${{ github.run_id }}"
-          )
-          $notesFile = "release_notes_auto.md"
-          ($lines -join "`n") | Set-Content -Path $notesFile -Encoding UTF8
-
+          $notesFile = "RELEASE_NOTES.md"
           gh release view $tag *> $null
           if ($LASTEXITCODE -eq 0) {
             gh release upload $tag GameTranslator.exe lgt_webview_shell.apk SHA256SUMS.txt --clobber

@@ -813,6 +813,8 @@ def extract_generic_loc(
         os.makedirs(INPUT_DIR, exist_ok=True)
         raw_stem = os.path.basename(insp.game_root.rstrip("\\/")) or "generic_game"
         safe_stem = re.sub(r'[\\/:*?"<>|]+', "_", raw_stem).strip(" ._") or "generic_game"
+        import hashlib
+        safe_stem += "_" + hashlib.sha256(os.path.normcase(os.path.realpath(insp.source_root)).encode()).hexdigest()[:12]
         out_json_path = os.path.join(INPUT_DIR, f"{safe_stem}_generic_extracted.json")
     abs_out = os.path.abspath(out_json_path)
     os.makedirs(os.path.dirname(abs_out) or ".", exist_ok=True)
@@ -911,6 +913,7 @@ def rebuild_generic_loc(
     lang_code: str = "zh-Hans",
     lang_name: str = "简体中文",
     log_cb: Optional[Callable[[str], None]] = None,
+    expected_root: Optional[str] = None,
 ) -> GenericLocRebuildResult:
     if mode not in ("zip", "dir", "inplace"):
         raise ValueError(f"不支持的回填模式: {mode}")
@@ -925,12 +928,26 @@ def rebuild_generic_loc(
     with open(loc_map_path, "r", encoding="utf-8-sig") as mf:
         loc_map = json.load(mf)
     source_root = os.path.abspath(str(loc_map.get("source_root") or ""))
+    if not loc_map.get("source_root") or (expected_root is not None and
+        os.path.normcase(os.path.realpath(expected_root)) != os.path.normcase(os.path.realpath(source_root))):
+        raise ValueError("映射表与当前语言包目录不匹配，请重新提取。")
+    root = os.path.normcase(os.path.realpath(source_root))
+    if out_path:
+        dest = os.path.normcase(os.path.realpath(out_path))
+        if dest == root or dest.startswith(root + os.sep):
+            raise ValueError("输出位置不能位于原语言包内")
     if not os.path.isdir(source_root):
         raise FileNotFoundError(f"原语言包源目录不存在: {source_root}")
 
     entry_by_rel: Dict[str, Dict[str, Any]] = {
         str(fe["rel"]).replace("\\", "/"): fe for fe in (loc_map.get("files") or [])
     }
+    for rel in entry_by_rel:
+        full = os.path.normcase(os.path.realpath(os.path.join(source_root,rel)))
+        if not full.startswith(root + os.sep):
+            raise ValueError("映射表中的文件超出源目录")
+    if expected_root and not any(r.get("text") in changed for fe in entry_by_rel.values() for r in fe.get("records",[])):
+        raise ValueError("译文与映射表没有匹配条目")
 
     stem = os.path.basename(zh_json_path)
     for suf in (".zh.json", ".json"):

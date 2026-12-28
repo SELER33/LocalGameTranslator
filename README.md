@@ -77,7 +77,7 @@
   - **自动识别架构**：Mono 游戏支持 6 种去码方案（`DumbRenderer` / `CombinedMesh` / `Live2D MaterialReplace` / `ShaderReplace` / `CubismModel` / `DumbType`）图形化一键热切换，IL2CPP 游戏自动适配 `net6` 版本；
   - **自动补齐与无损卸载**：若目标 Unity 游戏尚未安装 BepInEx，会自动无损补齐框架；全部文件登记至 `zh_patch_manifest.json`，点击「卸载补丁」一键还原且绝不误删玩家原有 Mod；
   - **生效范围说明**：仅对 Unity 实时渲染叠加的马赛克层（3D 遮罩、Shader/Material、Live2D Cubism 层）有效，对已写死在 2D CG 原图中的像素马赛克无效。
-- **硬盘迁移 / 便携打包 / 一键卸载（三连击防误触）**：在「运行环境」页**连续点击 3 次「迁移 / 卸载...」**进入管理窗口：
+- **硬盘迁移 / 便携打包 / 一键卸载**：在「运行环境」页**点击「管理本地文件」**进入管理窗口：
   - **一键跨盘迁移**：跳过临时缓存，将程序、模型、加速引擎与译文直接无损复制到新硬盘/新文件夹，免去重新下载；
   - **极速打包转移包（`.zip`）**：以 0 压缩率 + ZIP64 在 5–10 秒内打成单个便携包，拷进 U 盘或换电脑解压即用；
   - **白名单安全卸载**：严格按白名单清理本工具文件，绝不误删桌面/下载区其他个人文件；默认保留 `50_output\` 译文与 `glossary.json` 术语表，也支持彻底清除。
@@ -135,7 +135,7 @@ python -m unittest discover -s tests -v
 
 :: 从源码重现单文件 EXE（Nuitka 原生编译，无 UPX）
 pip install nuitka zstandard ordered-set
-python build_exe.py --version 2.1.4
+python build_exe.py --version 2.1.5
 ```
 
 ## 许可协议

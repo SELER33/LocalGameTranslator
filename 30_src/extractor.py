@@ -1631,7 +1631,9 @@ def extract_from_game_dir(
 
     if out_json_path is None:
         os.makedirs(INPUT_DIR, exist_ok=True)
-        out_json_path = os.path.join(INPUT_DIR, f"{game_name}_extracted.json")
+        import hashlib
+        project = hashlib.sha256(os.path.normcase(os.path.realpath(game_dir)).encode()).hexdigest()[:12]
+        out_json_path = os.path.join(INPUT_DIR, f"{game_name}_{project}_extracted.json")
     else:
         os.makedirs(os.path.dirname(os.path.abspath(out_json_path)), exist_ok=True)
 
@@ -1663,7 +1665,7 @@ def main():
         description="原生游戏原文提取器（Ren'Py / RPGM MV&MZ / RPGM XP&VX&Ace / Kirikiri / Tyrano / Twine / Wolf / Unity）"
     )
     ap.add_argument("game_dir", help="游戏根目录路径")
-    ap.add_argument("--out", default=None, help="输出 JSON 路径（默认 00_input/<游戏名>_extracted.json）")
+    ap.add_argument("--out", default=None, help="输出 JSON 路径（默认 00_input/<游戏名>_<项目标识>_extracted.json）")
     args = ap.parse_args()
 
     res = extract_from_game_dir(args.game_dir, out_json_path=args.out, log_cb=lambda m: print(m, flush=True))

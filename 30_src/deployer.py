@@ -706,6 +706,7 @@ def deploy_base(
     log_cb: Callable[[str], None] | None = None,
     progress_cb: Callable[[float, str], None] | None = None,
     cancel_event: threading.Event | None = None,
+    repair: bool = False,
 ):
     def emit(msg: str):
         if log_cb:
@@ -721,64 +722,98 @@ def deploy_base(
     os.makedirs(tmp_dir, exist_ok=True)
 
     server_exe = os.path.join(LLAMA_DIR, "llama-server.exe")
-    if not os.path.isfile(server_exe):
-        assets = LLAMA_ASSETS.get(backend, LLAMA_ASSETS["vulkan"])
-        emit(f"[部署 1/2] 准备下载并校验推理引擎 llama.cpp ({backend.upper()})...")
-        for asset in assets:
-            zip_path = os.path.join(tmp_dir, asset)
-            _download_verified_from_mirrors(
-                asset, zip_path, _github_urls(asset), emit, progress_cb, cancel_event
-            )
-            emit(f"  正在安全解压 {asset} -> 20_env\\llama\\ ...")
-            if progress_cb:
-                progress_cb(0.98, f"正在安全解压 {asset}...")
-            safe_extract_zip(zip_path, LLAMA_DIR)
-            try:
-                os.remove(zip_path)
-            except OSError:
-                pass
-        emit("[部署 1/2] llama.cpp 运行时校验与解压完成。")
-    else:
-        emit("[部署 1/2] 检测到本地已有 llama-server.exe，跳过下载。")
-
     info = MODEL_CATALOG.get(quant, MODEL_CATALOG["Q8_0"])
     fname = info["filename"]
     model_dest = os.path.join(MODEL_DIR, fname)
-    if not os.path.isfile(model_dest):
-        emit(f"[部署 2/2] 准备下载并校验翻译模型 {fname} ({info['size_mb']} MB)...")
-        _download_verified_from_mirrors(
-            fname, model_dest, _model_urls(fname), emit, progress_cb, cancel_event
-        )
-        emit(f"[部署 2/2] 模型 {fname} 已就绪。")
-    else:
-        emit(f"[部署 2/2] 检测到本地已有 {fname}，跳过下载。")
+    need_engine = repair or not os.path.isfile(server_exe)
+    need_model = not os.path.isfile(model_dest)
+    if repair and not need_model:
+        emit("[校验] 正在检查本地模型完整性")
+        need_model = compute_sha256(model_dest).lower() != EXPECTED_SHA256[fname].lower()
+    if repair:
+        needed = BACKEND_PEAK_MB.get(backend,500) + (info["size_mb"] if need_model else 0) + 512
+        if free_mb < needed:
+            raise RuntimeError(f"修复时需保留旧文件，请至少预留 {needed} MiB")
+    def check_cancel():
+        if cancel_event and cancel_event.is_set():
+            raise RuntimeError("已取消部署")
+    def progress(start, span):
+        def report(frac, text):
+            if progress_cb:
+                progress_cb(start + span * min(1,max(0,frac)),text)
+        return report
+    assets = LLAMA_ASSETS[backend] if need_engine else []
+    total = max(1,len(assets) + int(need_model))
+    with tempfile.TemporaryDirectory(prefix="install_",dir=tmp_dir) as stage:
+        staged = []
+        if need_engine:
+            fresh = os.path.join(stage,"llama")
+            os.makedirs(fresh)
+            for index, asset in enumerate(assets):
+                check_cancel()
+                archive = os.path.join(tmp_dir,asset)
+                emit(f"[引擎] 正在校验下载 {asset}")
+                _download_verified_from_mirrors(asset,archive,_github_urls(asset),emit,
+                                                progress(index/total,.95/total),cancel_event)
+                check_cancel()
+                safe_extract_zip(archive,fresh)
+                os.remove(archive)
+            if not os.path.isfile(os.path.join(fresh,"llama-server.exe")):
+                raise RuntimeError("运行包中缺少 llama-server.exe，保留原安装")
+            staged.append((fresh, LLAMA_DIR))
+        if need_model:
+            check_cancel()
+            download = os.path.join(tmp_dir, fname)
+            emit(f"[模型] 正在下载 {fname}")
+            _download_verified_from_mirrors(fname,download,_model_urls(fname),emit,
+                                            progress(len(assets)/total,.95/total),cancel_event)
+            staged.append((download,model_dest))
+        check_cancel()
+        applied = []
+        try:
+            for source, dest in staged:
+                backup = None
+                if os.path.exists(dest):
+                    backup = dest + ".backup-" + str(time.time_ns())
+                    os.replace(dest,backup)
+                applied.append((source,dest,backup))
+                os.replace(source,dest)
+            cfg = load_config()
+            cfg.model_path = f"10_model/{fname}"
+            cfg.backend = backend
+            if backend == "cpu":
+                cfg.gpu_layers = 0
+                cfg.auto_vram = False
+                cfg.parallel_slots = 4
+                cfg.ctx_size = 2048
+                cfg.ubatch_size = 256
+                cfg.flash_attn = "off"
+            elif backend == "vulkan":
+                cfg.gpu_layers = 99
+                cfg.auto_vram = False
+                cfg.parallel_slots = 16
+                cfg.ctx_size = 8192
+                cfg.ubatch_size = 512
+                cfg.flash_attn = "on"
+            else:
+                cfg.gpu_layers = 99
+                cfg.auto_vram = True
+                cfg.flash_attn = "on"
+            save_config(cfg)
 
-    cfg = load_config()
-    cfg.model_path = f"10_model/{fname}"
-    cfg.backend = backend
-    if backend == "cpu":
-        cfg.gpu_layers = 0
-        cfg.auto_vram = False
-        cfg.parallel_slots = 4
-        cfg.ctx_size = 2048
-        cfg.ubatch_size = 256
-        cfg.flash_attn = "off"
-    elif backend == "vulkan":
-        cfg.gpu_layers = 99
-        cfg.auto_vram = False
-        cfg.parallel_slots = 16
-        cfg.ctx_size = 8192
-        cfg.ubatch_size = 512
-        cfg.flash_attn = "on"
-    else:
-        cfg.gpu_layers = 99
-        cfg.auto_vram = True
-        cfg.flash_attn = "on"
-    save_config(cfg)
-
+        except Exception:
+            for source,dest,backup in reversed(applied):
+                if os.path.exists(dest):
+                    os.replace(dest,source)
+                if backup:
+                    os.replace(backup,dest)
+            raise
+        for source,dest,backup in applied:
+            if backup:
+                emit(f"[备份] {backup}")
     if progress_cb:
         progress_cb(1.0, "基地车展开完成，全部就绪！")
-    emit("[完成] 基地车展开完毕，所有文件均通过 SHA-256 校验，现在可以直接开始翻译与打补丁！")
+    emit("[完成] 本地运行环境已就绪，本次下载均已校验。")
 
 
 # 基地车迁移 / 零压缩便携打包 / 白名单安全卸载（防误删桌面/下载区等非工具文件）

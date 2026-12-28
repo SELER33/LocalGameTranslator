@@ -195,6 +195,241 @@ class TestDesktopNavigation(unittest.TestCase):
             self.app = gui.TranslatorApp(root)
         root.update()
 
+    def test_projects_restore_independent_state(self):
+        app = self.app
+        app.game_dir_var.set("projectA")
+        app.lang_var.set("ja")
+        app.input_var.set("first.json")
+        app._bind_output("first.zh.json")
+        app.game_dir_var.set("projectB")
+        self.assertEqual((app._bound, app.input_var.get()), ("",""))
+        self.assertFalse(app._unity_controls_enabled)
+        app.game_dir_var.set("projectA")
+        self.assertEqual((app._bound, app.input_var.get(),app.lang_var.get()), ("first.zh.json","first.json","ja"))
+
+    def test_android_modes_embed_and_preserve_fields(self):
+        app=self.app
+        app._show_page(2)
+        app.btn_win_to_apk.invoke()
+        self.root.update()
+        self.assertTrue(app._android_forms[1].winfo_ismapped())
+        app._win_game_var.set("local-game")
+        app.btn_patch_apk.invoke()
+        self.root.update()
+        self.assertFalse(app._android_forms[1].winfo_ismapped())
+        self.assertTrue(app._android_forms[0].winfo_ismapped())
+        self.assertEqual(app._win_game_var.get(),"local-game")
+
+    def test_output_identity_and_redaction(self):
+        a=gui.output_id("a/file.json","a","123")
+        self.assertNotEqual(a,gui.output_id("b/file.json","b","123"))
+        self.assertNotEqual(a,gui.output_id("a/file.json","a","124"))
+        self.assertNotIn("sample-value",gui.redact("token=sample-value Bearer sample-value"))
+
+    def test_cancel_does_not_destroy_active_worker(self):
+        from unittest.mock import patch
+        self.app._set_busy(True,"translate")
+        with patch.object(gui.messagebox, "askyesno", return_value=True):
+            self.app._on_close()
+        self.assertTrue(self.app.cancel_event.is_set())
+        self.assertTrue(self.root.winfo_exists())
+
+    def test_failed_result_is_not_a_completed_checkpoint(self):
+        import asyncio, tempfile
+        from unittest.mock import patch
+        from gt_core import translator
+        with tempfile.TemporaryDirectory() as folder:
+            path=os.path.join(folder,"test.jsonl")
+            for ok in (False,True):
+                with patch.object(translator,"translate_one",return_value=("测试",ok,"ok" if ok else "bad",1)):
+                    asyncio.run(translator.run_batch_async("http://localhost",[("id","Test text here")],"en",
+                                gui.Glossary(), self.app.cfg,path,1))
+                self.assertEqual("id" in translator.load_checkpoint(path),ok)
+
+    def test_cross_project_language_map_rejected(self):
+        import json, tempfile
+        from pathlib import Path
+        with tempfile.TemporaryDirectory() as folder:
+            root=Path(folder)
+            other=root/"other"
+            other.mkdir()
+            zh=root/"a.json"
+            mp=root/"a.loc_map.json"
+            zh.write_text(json.dumps({"New Game":"新游戏"}),encoding="utf8")
+            mp.write_text(json.dumps({"source_root":str(other),"files":[]}),encoding="utf8")
+            with self.assertRaisesRegex(ValueError,"目录不匹配"):
+                gui.rebuild_generic_loc(str(zh),str(mp),mode="inplace",expected_root=str(root))
+            self.assertFalse(list(other.iterdir()))
+
+    def test_proofreader_switch_keeps_draft(self):
+        import tkinter as tk
+        from tkinter import ttk
+        from unittest.mock import patch
+        import tempfile,json
+        from pathlib import Path
+        def walk(widget):
+            for child in widget.winfo_children():
+                yield child
+                yield from walk(child)
+        with tempfile.TemporaryDirectory() as folder, patch.object(gui.messagebox,"showerror") as error:
+            p=Path(folder)/"sample.zh.json"
+            p.write_text(json.dumps({"New Game":"新游戏","Load Game":"读取"}),encoding="utf8")
+            guards=[]
+            gui.open_proofreader_window(self.root,initial_json=str(p),guards=guards)
+            self.root.update()
+            win=self.root.grab_current()
+            widgets=list(walk(win))
+            mode=next(x for x in widgets if isinstance(x,ttk.Combobox) and "全部条目" in x["values"])
+            mode.set("全部条目")
+            mode.event_generate("<<ComboboxSelected>>")
+            self.root.update()
+            tree=next(x for x in widgets if isinstance(x,ttk.Treeview))
+            tree.selection_set("0")
+            self.root.update()
+            target=next(x for x in widgets if isinstance(x,tk.Text) and str(x["state"])=="normal")
+            target.insert("end","修改")
+            tree.selection_set("1")
+            self.root.update()
+            tree.selection_set("0")
+            self.root.update()
+            self.assertEqual(target.get("1.0","end-1c"),"新游戏修改")
+            with patch.object(gui.messagebox,"askyesno",return_value=False):
+                self.assertFalse(guards[0]())
+            with patch.object(gui.messagebox,"askyesno",return_value=True):
+                self.assertTrue(guards[0]())
+            error.assert_not_called()
+
+    def test_unity_existing_mode_and_buttons(self):
+        import tempfile
+        with tempfile.TemporaryDirectory() as folder:
+            self.app.game_dir_var.set(folder)
+            u=types.SimpleNamespace(backend="mono",unity_version="2018",arch="x64",has_bepinex=True,has_xunity=True)
+            self.app._render_engine((folder,"unity","","unity","",folder,folder,None,
+                                     (u,["DumbRendererDemosaic.dll"],"none"),True))
+            self.root.update()
+            self.assertTrue(self.app.unity_demosaic_cb.instate(["!disabled","readonly"]))
+            self.assertEqual(self.app.unity_demosaic_var.get(),gui.DEMOSAIC_MODES[1][1])
+            self.assertTrue(self.app.btn_apply_demosaic.instate(["disabled"]))
+            self.app.unity_demosaic_var.set(gui.DEMOSAIC_MODES[0][1])
+            self.assertEqual(self.app.btn_apply_demosaic["text"],"移除")
+            self.assertTrue(self.app.btn_apply_demosaic.instate(["!disabled"]))
+            self.assertTrue(self.app.btn_remove.winfo_ismapped())
+
+    def test_engine_repair_commit_and_rollback(self):
+        from gt_core import deployer
+        from gt_core.config import AppConfig
+        from unittest.mock import patch
+        from pathlib import Path
+        import tempfile, zipfile
+        with tempfile.TemporaryDirectory() as folder:
+            runtime=Path(folder,"20_env","llama")
+            model=Path(folder,"10_model")
+            runtime.mkdir(parents=True)
+            model.mkdir()
+            exe=runtime/"llama-server.exe"
+            weights=model/deployer.MODEL_CATALOG["Q4_K_M"]["filename"]
+            exe.write_bytes(b"old")
+            weights.write_bytes(b"old")
+            def mock_asset(name,dest,*args):
+                if name.endswith(".zip"):
+                    with zipfile.ZipFile(dest,"w") as z:
+                        z.writestr("llama-server.exe",b"new")
+                else:
+                    Path(dest).write_bytes(b"new")
+            with patch.multiple(deployer,ROOT=folder,LLAMA_DIR=str(runtime),MODEL_DIR=str(model),
+                    ensure_base_structure=lambda:None,load_config=AppConfig,
+                    check_disk_space_for_deploy=lambda *_:(0,99999),
+                    _download_verified_from_mirrors=mock_asset),patch.object(deployer,"save_config") as save:
+                save.side_effect=OSError("模拟配置保存失败")
+                with self.assertRaisesRegex(OSError,"模拟配置保存失败"):
+                    deployer.deploy_base("cpu","Q4_K_M",repair=True)
+                self.assertEqual((exe.read_bytes(),weights.read_bytes()),(b"old",b"old"))
+                save.side_effect=None
+                deployer.deploy_base("cpu","Q4_K_M",repair=True)
+                self.assertEqual((exe.read_bytes(),weights.read_bytes()),(b"new",b"new"))
+                backup=next(runtime.parent.glob("llama.backup-*"))
+                self.assertEqual((backup/"llama-server.exe").read_bytes(),b"old")
+
+    def test_save_editor_switch_confirmation_and_actor_draft(self):
+        from tkinter import ttk
+        from unittest.mock import patch
+        from pathlib import Path
+        import tempfile, json
+        def walk(w):
+            for child in w.winfo_children():
+                yield child
+                yield from walk(child)
+        with tempfile.TemporaryDirectory() as folder, patch.object(gui.messagebox,"showerror") as error, \
+                patch.object(gui.messagebox,"showwarning") as warn, patch.object(gui.messagebox,"askyesno") as confirm:
+            save=Path(folder,"save")
+            save.mkdir()
+            data={"party":{"_gold":10},"actors":{"_data":[None]+[
+                {"_actorId":i,"_name":"actor"+str(i),"_level":5,"_classId":1,"_hp":50,
+                 "_mp":10,"_exp":{"1":10},"_paramPlus":[0]*8} for i in [1,2]]}}
+            for i in [1,2]:
+                (save/f"file{i}.rpgsave").write_text(json.dumps(data),encoding="utf8")
+            self.app.game_dir_var.set(folder)
+            self.app._open_rpgm_save_editor_dialog()
+            self.root.update()
+            widgets=list(walk(self.root.grab_current()))
+            slots,actors=[w for w in widgets if isinstance(w,ttk.Combobox)][:2]
+            level=next(w for w in widgets if type(w) is ttk.Entry and w.get()=="5")
+            level.delete(0,"end")
+            level.insert(0,"7")
+            for index in [1,0]:
+                actors.current(index)
+                actors.event_generate("<<ComboboxSelected>>")
+                self.root.update()
+            self.assertEqual(level.get(),"7")
+            confirm.return_value=False
+            slots.current(1)
+            slots.event_generate("<<ComboboxSelected>>")
+            self.root.update()
+            self.assertTrue(slots.get().endswith("file1.rpgsave"))
+            confirm.return_value=True
+            next(w for w in widgets if isinstance(w,ttk.Button) and w["text"].startswith("保存修改")).invoke()
+            self.assertEqual(gui.load_rpgm_save(str(save/"file1.rpgsave"))[1]["actors"]["_data"][1]["_level"],7)
+            self.assertEqual(gui.load_rpgm_save(str(save/"file2.rpgsave"))[1]["actors"]["_data"][1]["_level"],5)
+            self.assertTrue(self.app._guards[0]())
+            error.assert_not_called()
+            warn.assert_not_called()
+
+    def test_paused_job_skips_patch(self):
+        import tempfile,json
+        from pathlib import Path
+        from unittest.mock import patch
+        from gt_core.config import AppConfig
+        with tempfile.TemporaryDirectory() as folder, patch.object(gui.messagebox,"showerror") as error:
+            src=Path(folder,"texts.json")
+            src.write_text(json.dumps({"Start a new game":"Start a new game"}),encoding="utf8")
+            app=self.app
+            app._session_log=Path(folder,"temp.log")
+            app.lang_var.set("en")
+            cfg=AppConfig()
+            cfg.api_mode="external"
+            def extracted(*args,**kwargs):
+                return types.SimpleNamespace(out_json_path=str(src),warnings=[],extracted_count=1)
+            async def run(*args,**kwargs):
+                app.cancel_event.set()
+                return {},[],dict(done=0,ok=0,retried_ok=0,failed=0,batch_total=0,batch_aligned=0,tokens=0)
+            with patch.multiple(gui,load_config=lambda:cfg,check_ready=lambda:(False,False,""),
+                    OUTPUT_DIR=folder,WORK_DIR=folder,LOGS_DIR=folder,extract_from_game_dir=extracted,
+                    run_batch_async=run),patch.object(gui,"install_patch_to_game") as install:
+                app._launch_translation_job(None,folder)
+                def wait():
+                    if app.is_busy:
+                        self.root.after(25,wait)
+                    else:
+                        self.root.quit()
+                self.root.after(40,wait)
+                self.root.after(7000,self.root.quit)
+                self.root.mainloop()
+                error.assert_not_called()
+                install.assert_not_called()
+                self.assertFalse(app.is_busy)
+                self.assertIn("已暂停",app.status_var.get())
+                self.assertFalse(json.loads(next(Path(folder).glob("*_report.json")).read_text(encoding="utf8"))["completed"])
+
     def test_page_state_and_log(self):
         app = self.app
         app.input_var.set("sample.json")
@@ -207,12 +442,13 @@ class TestDesktopNavigation(unittest.TestCase):
             self.assertTrue(button.instate(["selected"]))
         self.assertEqual(app.input_var.get(), "sample.json")
         self.assertTrue(app.include_cheat_box_var.get())
-        app._toggle.invoke()
-        self.root.update()
         self.assertFalse(app.log_box.winfo_ismapped())
         app._toggle.invoke()
         self.root.update()
         self.assertTrue(app.log_box.winfo_ismapped())
+        app._toggle.invoke()
+        self.root.update()
+        self.assertFalse(app.log_box.winfo_ismapped())
 
     def test_busy_controls_and_cancel(self):
         app = self.app
@@ -293,13 +529,22 @@ class TestDesktopNavigation(unittest.TestCase):
                 record_count=1,
             )
             with patch.object(gui, "extract_generic_loc", return_value=fake_res):
-                out = app._generic_loc_widgets["do_extract"]()
-            self.root.update()
-            self.assertEqual(out, fake_json)
+                app._generic_loc_widgets["do_extract"]()
+                import time
+                deadline = time.monotonic()+3
+                while app.is_busy and time.monotonic()<deadline:
+                    self.root.update()
+                    time.sleep(.01)
+            self.assertEqual(app.input_var.get(), fake_json)
             self.assertEqual(app._screen, 3)
             self.assertTrue(win.winfo_exists())
             self.assertEqual(app._generic_loc_widgets["map_var"].get(), fake_map)
-            m_info.assert_called_once()
+            m_info.assert_not_called()
+            app._generic_loc_widgets["zh_var"].set("old.json")
+            app._generic_loc_widgets["exclude"].set("ignore.json")
+            self.assertEqual(app._generic_loc_widgets["map_var"].get(), "")
+            self.assertEqual(app._generic_loc_widgets["zh_var"].get(), "")
+            self.assertFalse(app._generic_loc_state.get("extracted_json"))
             win.destroy()
 
         # 2) 切换为常规内置引擎后，隐藏小众游戏直达按钮

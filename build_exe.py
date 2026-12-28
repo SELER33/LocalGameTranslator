@@ -32,7 +32,7 @@ def _to_pe_4part_version(version: str) -> str:
     return ".".join(parts[:4])
 
 
-def build(version: str = "2.1.4", jobs: int = 0, compiler: str = "mingw64", keep_tmp: bool = False) -> str:
+def build(version: str = "2.1.5", jobs: int = 0, compiler: str = "mingw64", keep_tmp: bool = False) -> str:
     pe_version = _to_pe_4part_version(version)
     tmp_root = os.path.join(ROOT, "20_env", "tmp")
     stage = os.path.join(tmp_root, "build_stage")
@@ -78,7 +78,7 @@ def build(version: str = "2.1.4", jobs: int = 0, compiler: str = "mingw64", keep
         "--enable-plugin=tk-inter",
         "--include-package=gt_core",
         "--include-package-data=py3langid",
-        "--onefile-tempdir-spec={PROGRAM_DIR}/20_env/app_cache/{VERSION}-desktop-turbo161",
+        "--onefile-tempdir-spec={PROGRAM_DIR}/20_env/app_cache/{VERSION}-desktop-turbo161-ui3",
         "--onefile-cache-mode=cached",
         "--company-name=LocalGameTranslator",
         "--product-name=LocalGameTranslator",
@@ -127,7 +127,7 @@ def build(version: str = "2.1.4", jobs: int = 0, compiler: str = "mingw64", keep
 
 def main():
     ap = argparse.ArgumentParser(description="Reproducible Nuitka build script for GameTranslator.exe")
-    ap.add_argument("--version", default="2.1.4", help="Semver version (3-part, e.g. 2.1.4)")
+    ap.add_argument("--version", default="2.1.5", help="Semver version (3-part, e.g. 2.1.5)")
     ap.add_argument("--jobs", type=int, default=0, help="Parallel C compile jobs (0=auto)")
     ap.add_argument("--compiler", choices=("mingw64", "msvc"), default="mingw64")
     ap.add_argument("--keep-tmp", action="store_true", help="Keep intermediate Nuitka build dirs")

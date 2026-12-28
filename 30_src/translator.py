@@ -671,7 +671,7 @@ async def run_batch_async(
                             else:
                                 stats["failed"] += 1
                                 failed_reviews.append((src, zh, reason))
-                            if ckpt_fp:
+                            if ckpt_fp and ok:
                                 pending_ckpt.append((h, zh))
                     else:
                         h, src = unit[0]
@@ -691,7 +691,7 @@ async def run_batch_async(
                         else:
                             stats["failed"] += 1
                             failed_reviews.append((src, zh, reason))
-                        if ckpt_fp:
+                        if ckpt_fp and ok:
                             pending_ckpt.append((h, zh))
 
                     if ckpt_fp and len(pending_ckpt) >= cfg.checkpoint_flush_every:

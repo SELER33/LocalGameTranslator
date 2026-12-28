@@ -14,7 +14,7 @@ from typing import Callable, Dict, List, Tuple
 from .config import AppConfig, LOGS_DIR, OUTPUT_DIR, ROOT, load_config
 from .detector import is_code_or_non_text, scan_entries
 from .glossary import Glossary
-from .patcher import install_patch_to_game, pick_latest_translated_json
+from .patcher import install_patch_to_game, check_translation_match_and_completeness
 from .quality import extract_placeholders, validate_translation
 
 _REVIEW_BLOCK_RE = re.compile(r"^\[([^\]]+)\]\r?\nSRC:\s*(.*?)\r?\nZH\s*:\s*(.*?)(?=\r?\n\r?\n\[|\Z)", re.M | re.S)
@@ -369,6 +369,7 @@ def open_proofreader_window(
     initial_json: str | None = None,
     initial_game_dir: str | None = None,
     log_cb: Callable[[str], None] | None = None,
+    guards=None,
 ):
     import tkinter as tk
     from tkinter import filedialog, messagebox, scrolledtext, ttk
@@ -380,6 +381,12 @@ def open_proofreader_window(
     win.minsize(960, 680)
     win.transient(parent)
     style_dark_toplevel(win)
+
+    win.grab_set()
+    import hashlib
+    def fingerprint(p):
+        with open(p,"rb") as f:
+            return hashlib.sha256(f.read()).digest()
 
     PAGE_SIZE = 500
     state = {
@@ -402,7 +409,7 @@ def open_proofreader_window(
     top1.pack(fill=tk.X, pady=(0, 6))
     ttk.Label(top1, text="译文 JSON:").pack(side=tk.LEFT)
     json_var = tk.StringVar(value=initial_json or "")
-    ttk.Entry(top1, textvariable=json_var).pack(side=tk.LEFT, fill=tk.X, expand=True, padx=6)
+    ttk.Entry(top1, textvariable=json_var,state="readonly").pack(side=tk.LEFT, fill=tk.X, expand=True, padx=6)
 
     def _browse_json():
         if state["auto_busy"]:
@@ -414,7 +421,7 @@ def open_proofreader_window(
             filetypes=[("JSON 文件", "*.json"), ("所有文件", "*.*")],
         )
         if p:
-            json_var.set(p)
+
             _load_file(p)
 
     btn_open_json = ttk.Button(top1, text="打开文件...", command=_browse_json)
@@ -519,7 +526,7 @@ def open_proofreader_window(
     right_ed = ttk.Frame(ed_grid)
     right_ed.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
     ttk.Label(right_ed, text="译文 (可编辑):").pack(anchor=tk.W)
-    tgt_box = scrolledtext.ScrolledText(right_ed, height=4, wrap=tk.WORD, font=("Microsoft YaHei UI", 9))
+    tgt_box = scrolledtext.ScrolledText(right_ed, undo=True, maxundo=100, height=4, wrap=tk.WORD, font=("Microsoft YaHei UI", 9))
     style_dark_text(tgt_box, readonly=False)
     tgt_box.pack(fill=tk.BOTH, expand=True)
 
@@ -538,6 +545,24 @@ def open_proofreader_window(
         n_mod = sum(1 for e in all_e if e.is_modified)
         stats_var.set(f"总计 {len(all_e):,} | 异常 {n_issue:,} | 筛选命中 {len(state['filtered']):,} | 已改 {n_mod:,}")
 
+    def commit():
+        if state["selected"] and not state["auto_busy"] and tgt_box.get("1.0","end-1c") != state["selected"][1].tgt:
+            _apply_edit()
+
+    def discard():
+        commit()
+        n = sum(e.is_modified for e in state["all_entries"])
+        return not n or messagebox.askyesno("未保存修改", f"放弃 {n} 条修改？", default="no", parent=win)
+
+    def detach():
+        commit()
+        state["selected"] = None
+        tgt_box.delete("1.0",tk.END)
+        src_box.configure(state=tk.NORMAL)
+        src_box.delete("1.0",tk.END)
+        src_box.configure(state=tk.DISABLED)
+        reason_var.set("请选择一条译文")
+
     def _render_page():
         tree.delete(*tree.get_children())
         flt_list = state["filtered"]
@@ -551,16 +576,25 @@ def open_proofreader_window(
         _update_stats()
 
     def _goto_page(p: int):
+        if state["auto_busy"]:
+            return
+        detach()
         state["page"] = p
         _render_page()
 
     def _apply_filter(*_args):
+        if state["auto_busy"]:
+            return
+        detach()
         mode = label_to_mode.get(mode_var.get(), "issues")
         state["filtered"] = filter_entries(state["all_entries"], mode=mode, keyword=kw_var.get())
         state["page"] = 0
         _render_page()
 
     def _on_lang_changed(*_args):
+        if state["auto_busy"]:
+            return
+        detach()
         code = lang_lbl_to_code.get(lang_var.get(), "en")
         state["primary_lang"] = code
         for e in state["all_entries"]:
@@ -568,6 +602,9 @@ def open_proofreader_window(
         _apply_filter()
 
     def _on_select(_ev=None):
+        if state["auto_busy"]:
+            return
+        commit()
         sel = tree.selection()
         if not sel:
             return
@@ -581,6 +618,7 @@ def open_proofreader_window(
             src_box.configure(state=tk.DISABLED)
             tgt_box.delete("1.0", tk.END)
             tgt_box.insert("1.0", ent.tgt)
+            tgt_box.edit_reset()
             reason_var.set(f"诊断: {ent.reason}" if ent.reason else "诊断: 校验通过")
 
     def _apply_edit(_ev=None):
@@ -618,6 +656,8 @@ def open_proofreader_window(
 
     def _set_auto_busy(busy: bool):
         state["auto_busy"] = busy
+        tgt_box.configure(state=tk.DISABLED if busy else tk.NORMAL)
+        tree.configure(selectmode="none" if busy else "browse")
         st = tk.DISABLED if busy else tk.NORMAL
         for b in (
             btn_open_json,
@@ -640,6 +680,11 @@ def open_proofreader_window(
 
     def _run_auto_translate(targets: List[ProofreadEntry], label: str, show_done_dialog: bool):
         if state["auto_busy"]:
+            return
+        commit()
+        if len(targets) > 1:
+            targets = [e for e in targets if not e.is_modified]
+        elif targets and targets[0].is_modified and not messagebox.askyesno("已有修改", "覆盖这条手动修改？",parent=win,default="no"):
             return
         if not targets:
             messagebox.showinfo("提示", "没有可自动翻译的条目。", parent=win)
@@ -687,6 +732,7 @@ def open_proofreader_window(
                 )
 
                 def _finish_ok():
+                    tgt_box.configure(state=tk.NORMAL)
                     for ent in targets:
                         state["raw_data"][ent.src] = ent.tgt
                     sel = state["selected"]
@@ -735,9 +781,10 @@ def open_proofreader_window(
         _run_auto_translate([ent], label=f"第 #{ent.index} 条", show_done_dialog=False)
 
     def _auto_translate_batch():
-        flt_list = state["filtered"]
+        commit()
+        flt_list = [entry for entry in state["filtered"] if not entry.is_modified]
         if not flt_list:
-            messagebox.showinfo("提示", "当前筛选结果为空，请切换筛选条件后再试。", parent=win)
+            messagebox.showinfo("提示", "没有可重译条目，已跳过修改过的译文。", parent=win)
             return
         flagged = [e for e in flt_list if e.flags]
         if flagged:
@@ -757,7 +804,17 @@ def open_proofreader_window(
     def _on_win_close():
         if state["auto_busy"]:
             state["cancel_event"].set()
+            auto_status_var.set("正在停止，结束后请再次关闭")
+            return False
+        if not discard():
+            return False
+        if guards is not None:
+            guards.remove(_on_win_close)
         win.destroy()
+        return True
+
+    if guards is not None:
+        guards.append(_on_win_close)
 
     win.protocol("WM_DELETE_WINDOW", _on_win_close)
 
@@ -774,7 +831,15 @@ def open_proofreader_window(
             messagebox.showwarning("提示", "请先在上方选择有效的游戏根目录再执行热更新。", parent=win)
             return
         try:
+            if fingerprint(jp) != state["fingerprint"]:
+                raise RuntimeError("译文已被其他任务修改，请先核对文件。")
+            if gd:
+                check = check_translation_match_and_completeness(jp,gd)
+                warning = "名称不一致或翻译未完成。\n" if check["name_mismatch"] or check["incomplete"] else ""
+                if not messagebox.askyesno("确认热更新",f"{warning}{jp}\n→ {gd}\n确认保存并安装？",default="no",parent=win):
+                    return
             saved_p, pmsg = save_and_hot_patch(jp, state["raw_data"], game_dir=gd)
+            state["fingerprint"] = fingerprint(jp)
             for e in state["all_entries"]:
                 e.orig_tgt = e.tgt
             _render_page()
@@ -785,7 +850,7 @@ def open_proofreader_window(
             else:
                 if log_cb:
                     log_cb(f"[校对保存] 已保存修改到 {saved_p}")
-                messagebox.showinfo("保存成功", f"已保存修改到:\n{saved_p}", parent=win)
+                auto_status_var.set(f"已保存 {os.path.basename(saved_p)}")
         except Exception as e:
             messagebox.showerror("保存失败", str(e), parent=win)
 
@@ -794,6 +859,8 @@ def open_proofreader_window(
             return
         if not path or not os.path.isfile(path):
             return
+        if not discard():
+            return
         try:
             with open(path, "r", encoding="utf-8") as f:
                 raw = json.load(f)
@@ -801,6 +868,8 @@ def open_proofreader_window(
                 raise ValueError("JSON 顶层必须是 {原文: 译文} 对象。")
             rev_p = guess_review_path(path)
             rmap = load_review_reasons(rev_p)
+            state["fingerprint"] = fingerprint(path)
+            json_var.set(path)
             pl = detect_proofread_primary_lang(path, raw)
             state["json_path"] = os.path.abspath(path)
             state["raw_data"] = raw
@@ -828,7 +897,7 @@ def open_proofreader_window(
     )
     btn_auto_one.pack(side=tk.LEFT, padx=(0, 6))
     btn_auto_batch = ttk.Button(
-        btn_bar, text="自动翻译全部异常条", style="Secondary.TButton", command=_auto_translate_batch
+        btn_bar, text="重译筛选异常（跳过手改）", style="Secondary.TButton", command=_auto_translate_batch
     )
     btn_auto_batch.pack(side=tk.LEFT, padx=(0, 6))
     btn_auto_stop = ttk.Button(
@@ -849,10 +918,6 @@ def open_proofreader_window(
     tree.bind("<<TreeviewSelect>>", _on_select)
     tgt_box.bind("<Control-Return>", _apply_edit)
 
-    if not json_var.get().strip():
-        try:
-            json_var.set(pick_latest_translated_json())
-        except Exception:
-            pass
+
     if json_var.get().strip() and os.path.isfile(json_var.get().strip()):
         _load_file(json_var.get().strip())

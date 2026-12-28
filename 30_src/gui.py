@@ -140,7 +140,7 @@ USER_MANUAL_TEXT = """按 Ctrl + 1 至 5 切换左侧页面。游戏目录跨页
     • 上下文增强模式：勾选「上下文增强（说话人+前文）」后自动携带说话人与前 2 句上下文，显著改善口吻与人称连贯性；
     • 外部 API 混合模式：点击「外部 API / 混合模式...」可配置 Ollama / 局域网 / 云端 OpenAI 兼容接口，支持仅对本地质检失败的疑难长句做二段精修（hybrid）或全程外接（external）；
     • 译文校对与热更新：点击「游戏汉化」中的「校对与热更新」，按占位符/失败复核/长度异常/关键字快速修改译文，并一键热更新到游戏目录无需重翻；
-    • 迁移硬盘 / 打包回收 / 一键卸载：在「运行环境」连续点击 3 次【迁移 / 卸载...】按钮可打开管理窗口（防误触），支持一键跨盘迁移、零压缩打包便携 ZIP 转移包，以及严格白名单安全卸载（默认保留译文与术语表）。
+    • 迁移硬盘 / 打包回收 / 一键卸载：在「运行环境」点击【管理本地文件】打开管理窗口，支持一键跨盘迁移、零压缩打包便携 ZIP 转移包，以及严格白名单安全卸载（默认保留译文与术语表）。
 
 【三、术语表（glossary.json）怎么用？】
 点击界面「编辑术语表」即可修改根目录下的 glossary.json：
@@ -300,10 +300,52 @@ def _apply_app_icon(root: tk.Tk) -> bool:
         return False
 
 
+import hashlib
+from pathlib import Path
+
+
+def project_key(path):
+    return os.path.normcase(os.path.realpath(path)) if path else ""
+
+
+def output_id(src, game, signature):
+    stem = re.sub(r"[^\w\-]+", "_", Path(src).stem).strip("_")[:80] or "input"
+    key = hashlib.sha256(project_key(game or src).encode()).hexdigest()[:12]
+    return f"{stem}_{key}_{signature}"
+
+
+def read_dictionary(path):
+    with open(path, encoding="utf-8-sig") as stream:
+        data = json.load(stream)
+    if not isinstance(data, dict) or not data or not all(isinstance(v, str) for v in data.values()):
+        raise ValueError("请选择非空的原文与译文字符串字典 JSON。")
+    return data
+
+
+def redact(text):
+    text = re.sub(r"(?i)(bearer\s+|(?:api[_-]?key|token|password)\s*[:=]\s*)[^\s&,]+", r"\1***", text)
+    for directory in (ROOT, os.path.expanduser("~")):
+        text = re.sub(re.escape(directory).replace("\\\\", r"[\\/]"), "<目录>", text, flags=re.I)
+    return text
+
+
+def enable(widget, flag):
+    widget.state(["!disabled" if flag else "disabled"])
+
+
+def freeze(widget, busy):
+    for child in widget.winfo_children():
+        if isinstance(child, (ttk.Entry, ttk.Checkbutton, ttk.Radiobutton, ttk.Button)):
+            if busy:
+                child.was_disabled = child.instate(["disabled"])
+            enable(child, not busy and not getattr(child, "was_disabled", False))
+        freeze(child, busy)
+
+
 class TranslatorApp:
     def __init__(self, root: tk.Tk):
         self.root = root
-        self.root.title("LocalGameTranslator  2.1.4    |    本地游戏翻译")
+        self.root.title("LocalGameTranslator  2.1.5    |    本地游戏翻译")
         _apply_app_icon(self.root)
         self.root.geometry("1020x640")
         self.root.minsize(820, 520)
@@ -312,8 +354,7 @@ class TranslatorApp:
         self.worker_thread: threading.Thread | None = None
         self.cancel_event = threading.Event()
         self.is_busy = False
-        self._manage_click_count = 0
-        self._manage_reset_job = None
+
         self._detected_generic_loc = False
         self._generic_loc_win: tk.Toplevel | None = None
         self._generic_loc_state: dict[str, str] = {
@@ -327,10 +368,34 @@ class TranslatorApp:
         ensure_base_structure()
         self.cfg = load_config()
 
+        self._projects = {}
+        self._recent = []
+        self._project = ""
+        self._plugin_project = None
+        self._bound = ""
+        self._engine = ""
+        self._unity_info = None
+        self._offsets = {}
+        self._generation = 0
+        self._guards = []
+        self._allowed = {}
+        self._closing = False
+        self._session_log = Path(LOGS_DIR) / (time.strftime("ui_%Y%m%d_%H%M%S") + f"_{os.getpid()}.log")
+        self._return_page = None
         self._setup_style()
         self._build_ui()
+        self._toggle_log()
         self._apply_min_window_size()
         self._init_state_async()
+        def cancel_callbacks(event):
+            if event.widget is self.root:
+                for token in self.root.tk.splitlist(self.root.tk.call("after", "info")):
+                    self.root.after_cancel(token)
+        self.root.bind("<Destroy>", cancel_callbacks, add="+")
+        self._sync_controls()
+        self._install_drop()
+        self.root.bind("<Control-o>", lambda e: None if self.is_busy else (self._browse_input() if self._screen == 1 else self._browse_game_dir()))
+        self.root.bind("<Escape>", lambda e: self._request_cancel() if self.is_busy and self._mode in ("translate","deploy") else None)
         self.root.protocol("WM_DELETE_WINDOW", self._on_close)
 
     def _apply_min_window_size(self, grow_only: bool = False):
@@ -484,7 +549,11 @@ class TranslatorApp:
             action(line, label, browse, side="right")
             if clear:
                 action(line, "清除", lambda: variable.set(""), side="right")
-            field = ttk.Entry(line, textvariable=variable, style="Desk.TEntry", width=18)
+            field = (ttk.Combobox(line, textvariable=variable, style="Desk.TCombobox", width=18,
+                                  postcommand=lambda: field.configure(values=self._recent))
+                     if variable is self.game_dir_var else ttk.Entry(line, textvariable=variable, style="Desk.TEntry", width=18))
+            field.bind("<MouseWheel>", lambda e: "break")
+            self._tip(field, variable.get)
             field.pack(side="left", fill="x", expand=True)
             self._actions.append(field)
             return field
@@ -507,13 +576,17 @@ class TranslatorApp:
         sidebar.pack(side="left", fill="y")
         ttk.Label(sidebar, text="游戏翻译", style="Brand.TLabel", font=(face, 14, "bold")).pack(anchor="w", padx=12)
         ttk.Label(sidebar, text="LocalGameTranslator", style="Rail.TLabel").pack(anchor="w", padx=12)
-        ttk.Label(sidebar, text="v2.1.4", style="Rail.TLabel").pack(anchor="w", padx=12, pady=(2, 20))
+        ttk.Label(sidebar, text="v2.1.5", style="Rail.TLabel").pack(anchor="w", padx=12, pady=(2, 20))
         self._main = main = ttk.Frame(self.root, padding=(20, 12, 20, 10))
         main.pack(side="left", fill="both", expand=True)
         self._header = header = row(main)
-        action(header, "打开输出目录", lambda: _open_path(OUTPUT_DIR), side="right", lock=False)
+        action(header, "打开输出目录", lambda: _open_path(os.path.dirname(self._bound) if self._bound else OUTPUT_DIR), side="right", lock=False)
+
         self._heading = ttk.Label(header, style="Page.TLabel", font=(face, 16, "bold"))
         self._heading.pack(side="left")
+        self._project_label = ttk.Label(header, text="未选择游戏", style="Sub.TLabel", width=1)
+        self._project_label.pack(side="left", padx=14, fill="x", expand=True)
+        self._tip(self._project_label, lambda: self.game_dir_var.get() + "\n" + self._bound)
         rule(main)
 
         body = ttk.Frame(main)
@@ -542,13 +615,20 @@ class TranslatorApp:
         self._pct.pack(side="left", padx=(0, 10))
         self._status = ttk.Label(status, textvariable=self.status_var, width=1)
         self._status.pack(fill="x", expand=True, side="left")
+        self._tip(self._status, self.status_var.get)
         self._log_bar = bar = row(footer, 6)
         self._toggle = action(bar, "收起日志", self._toggle_log, lock=False)
+        action(bar, "错误", self._errors, side="right", lock=False)
+        self._latest = ttk.Label(bar, style="Sub.TLabel", width=1)
         self._copy_button = action(bar, "复制日志", self._copy_log, side="right", lock=False)
         ttk.Checkbutton(bar, text="跟随最新", variable=self._follow, cursor="hand2").pack(side="right")
+        self._latest.pack(side="left", fill="x", expand=True)
         self.log_box = scrolledtext.ScrolledText(footer, height=6, width=20, wrap=tk.WORD,
             state=tk.DISABLED, font=("Consolas", 9), padx=8, pady=5)
         style_dark_text(self.log_box, readonly=True)
+        self.log_box.tag_configure("error", foreground="#F79C94")
+        self.log_box.tag_configure("warn", foreground="#E9C47D")
+        self.log_box.tag_configure("ok", foreground="#8DD6B4")
         self.log_box.vbar.pack_forget()
         log_scroll = ttk.Scrollbar(self.log_box.frame, command=self.log_box.yview)
         log_scroll.pack(side="right", fill="y", before=self.log_box._w)
@@ -589,9 +669,11 @@ class TranslatorApp:
             self._nav.append((btn, mark))
             btn.bind("<Return>", lambda e, n=i: self._show_page(n))
             self.root.bind(f"<Control-Key-{i+1}>", lambda e, n=i: self._show_page(n))
+        help_menu = tk.Menu(sidebar, tearoff=False)
         for label, content in (("使用说明书", USER_MANUAL_TEXT), ("支持的游戏类型", ENGINE_GUIDE_TEXT)):
-            ttk.Button(sidebar, text=label, style="Nav.TButton", cursor="hand2",
-                       command=lambda a=label,b=content: self._show_doc_window(a,b)).pack(side="bottom", fill="x")
+            help_menu.add_command(label=label,command=lambda a=label,b=content:self._show_doc_window(a,b))
+        help_btn = ttk.Button(sidebar,text="帮助与支持",style="Nav.TButton",command=lambda:help_menu.tk_popup(help_btn.winfo_rootx(),help_btn.winfo_rooty()))
+        help_btn.pack(side="bottom",fill="x")
         game, trans, apk, tools, env = self._pages
         self.game_dir_var = tk.StringVar()
         self.engine_hint_var = tk.StringVar(value="选择游戏所在文件夹，自动识别引擎和可用操作。")
@@ -610,7 +692,7 @@ class TranslatorApp:
                 self._generic_jump_row = ttk.Frame(game)
                 self.btn_jump_generic = ttk.Button(
                     self._generic_jump_row,
-                    text="进入小众引擎翻译窗口 (04 游戏工具)...",
+                    text="打开语言包工具",
                     style="Primary.TButton",
                     cursor="hand2",
                     command=self._jump_to_generic_loc,
@@ -618,7 +700,7 @@ class TranslatorApp:
                 self.btn_jump_generic.pack(side="left", padx=(0, 8))
                 ttk.Label(
                     self._generic_jump_row,
-                    text="已检测到通用明文/语言包，点此直接切换并打开处理窗口",
+                    text="提取 → 翻译 → 导出或回填",
                     style="Sub.TLabel",
                 ).pack(side="left")
             rule(page)
@@ -626,8 +708,16 @@ class TranslatorApp:
         actions = row(game)
         self.btn_oneclick_all = action(actions, "一键汉化", self._start_oneclick_pipeline, "Primary")
         self.btn_extract = action(actions, "仅提取原文 JSON", self._start_extract_only, "Secondary")
-        action(actions, "翻译设置", lambda: self._show_page(1), lock=False)
-        hint(game, "一键汉化会依次提取原文、翻译并安装补丁。仅提取的结果会填入「文件翻译」。")
+        self._game_actions = actions
+        quick = ttk.Frame(game)
+        def show_settings():
+            if quick.winfo_manager():
+                quick.pack_forget()
+            else:
+                quick.pack(fill="x", after=actions, pady=5)
+        action(actions, "翻译设置", show_settings, lock=False)
+        self._summary = tk.StringVar()
+        ttk.Label(game, textvariable=self._summary, style="Sub.TLabel", wraplength=610).pack(anchor="w", pady=5)
         self.chk_cheat_box = check(row(game, 9), "附带 RPG 数据修改箱（MV / MZ / Twine / Ren’Py）", self.include_cheat_box_var)
         self.chk_unity_auto_rt = check(row(game, 5), "Unity 自动部署 BepInEx + XUnity", self.unity_auto_rt_var)
         rule(game)
@@ -635,24 +725,45 @@ class TranslatorApp:
         patches = row(game)
         self.btn_install_patch = action(patches, "安装中文补丁", self._install_patch, "Secondary")
         action(patches, "校对与热更新", self._open_proofreader)
-        action(patches, "导出补丁包", self._export_patch_pkg)
-        action(patches, "卸载补丁", self._uninstall_patch, "Danger", "right")
+        self.btn_export = action(patches, "导出补丁包", self._export_patch_pkg)
+        self.btn_remove = action(patches, "卸载补丁", self._uninstall_patch, "Danger", "right")
         self.input_var = tk.StringVar()
         self.reuse_tm_var = tk.StringVar(value=self.cfg.reuse_memory_path or "")
         caption(trans, "待翻译的 JSON 文件")
-        entry(trans, self.input_var, self._browse_input, "选择文件")
-        row(trans, 12)
-        caption(trans, "旧版译文复用（可选）")
-        entry(trans, self.reuse_tm_var, self._browse_reuse_tm, "选择旧译文", True)
+        self._input_entry = entry(trans, self.input_var, self._browse_input, "选择文件")
+        self._preview = tk.StringVar(value="支持拖入 JSON 文件")
+        ttk.Label(trans, textvariable=self._preview, style="Sub.TLabel", wraplength=620).pack(anchor="w", pady=4)
+        tm = ttk.Frame(trans)
+        toggle = row(trans)
+        def fold_memory():
+            if tm.winfo_manager():
+                tm.pack_forget()
+            else:
+                tm.pack(fill="x", after=toggle)
+        action(toggle, "旧译文复用", fold_memory, lock=False)
+        entry(tm, self.reuse_tm_var, self._browse_reuse_tm, "选择旧译文", True)
+        if self.reuse_tm_var.get():
+            fold_memory()
+        self._restart = tk.BooleanVar()
+        check(toggle, "重新翻译（保留旧断点备份）", self._restart)
         rule(trans)
         opts = row(trans)
         self.lang_var = tk.StringVar(value=self.cfg.source_lang or "auto")
         ttk.Label(opts, text="源语言").pack(side="left")
-        choice(opts, self.lang_var, ("auto","en","ja","ko","ru","es","fr","de"), 7)
+        languages = {code: f"{LANG_DISPLAY_ZH.get(code, '自动')} {code}" for code in ("auto","en","ja","ko","ru","es","fr","de","pt","it")}
+        display = tk.StringVar(value=languages.get(self.lang_var.get(), self.lang_var.get()))
+        language = choice(opts, display, tuple(languages.values()), 12)
+        language.bind("<<ComboboxSelected>>", lambda e: self.lang_var.set(display.get().split()[-1]))
+        self.lang_var.trace_add("write", lambda *_: display.set(languages.get(self.lang_var.get(), self.lang_var.get())))
         self.skip_sec_var = tk.BooleanVar(value=self.cfg.skip_secondary_languages)
         self.context_mode_var = tk.BooleanVar(value=bool(self.cfg.context_mode))
         check(opts, "仅翻第一语言", self.skip_sec_var)
-        check(opts, "上下文增强", self.context_mode_var)
+        self._tip(check(opts, "上下文增强", self.context_mode_var), lambda: "参考相邻对白和角色名，可能增加耗时与用量。")
+        selector = choice(quick, display, tuple(languages.values()),12)
+        selector.bind("<<ComboboxSelected>>",lambda e: self.lang_var.set(display.get().split()[-1]))
+        check(quick,"仅翻第一语言",self.skip_sec_var)
+        check(quick,"上下文增强",self.context_mode_var)
+        action(quick,"推理通道",self._open_api_dialog)
         api = row(trans, 10)
         self.btn_api_cfg = action(api, "外部 API / 混合模式", self._open_api_dialog)
         self.api_mode_lbl_var = tk.StringVar(value=self._format_api_mode_label())
@@ -661,17 +772,16 @@ class TranslatorApp:
         run = row(trans)
         self.btn_translate = action(run, "开始翻译", self._start_translate, "Primary")
         self.btn_scan = action(run, "仅扫描语种", self._start_scan_only, "Secondary")
-        action(run, "编辑术语表", lambda: _open_path(os.path.join(ROOT, "glossary.json")))
+        action(run, "编辑术语表", self._glossary)
         action(run, "校对译文", self._open_proofreader)
-        caption(apk, "已有 Android 安装包")
-        self.btn_patch_apk = action(row(apk), "注入到 APK...", self._open_apk_patch_dialog, "Primary")
-        hint(apk, "选择原版 APK，注入译文并重新签名。Ren’Py 推荐使用此方式。")
-        rule(apk)
-        caption(apk, "从 Windows 游戏目录生成安装包")
-        self.btn_win_to_apk = action(row(apk), "Win 版转 APK (实验性)...", self._open_win_to_apk_dialog, "Primary")
-        hint(apk, "支持 Twine、RPG Maker MV / MZ、TyranoBuilder 和通用 HTML5。可在弹窗内更换游戏目录。")
-        rule(apk)
-        check(row(apk), "附带 RPG 数据修改箱（与游戏汉化页同步）", self.include_cheat_box_var)
+        modes = row(apk)
+        self.btn_patch_apk = action(modes, "注入到 APK", self._open_apk_patch_dialog, "Primary")
+        self.btn_win_to_apk = action(modes, "Win 版转 APK (实验性)...", self._open_win_to_apk_dialog)
+        self._tip(self.btn_win_to_apk, lambda: WIN_TO_APK_EXPERIMENTAL_NOTICE)
+        self._android = row(apk, 8)
+        self._android_forms = {}
+
+        self._open_apk_patch_dialog()
         self.btn_save_editor = action(row(tools), "RPG 存档修改箱...", self._open_rpgm_save_editor_dialog, "Primary")
         hint(tools, "离线编辑 MV / MZ 存档，保存前自动备份 .orig.bak。")
         rule(tools)
@@ -689,7 +799,10 @@ class TranslatorApp:
             setattr(self, cb.replace("_cb", "_var"), var)
             setattr(self, cb, choice(line, var, values, 32))
             setattr(self, btn, action(line, "应用 / 切换", callback, "Secondary"))
-        hint(tools, "去码仅影响实时渲染。检查器通过 GPL-3.0 外部组件按需加载。")
+        self._plugin_hint = tk.StringVar(value="选择 Unity 游戏后可用")
+        ttk.Label(tools, textvariable=self._plugin_hint, style="Sub.TLabel",wraplength=610).pack(anchor="w",pady=4)
+        for v in (self.unity_demosaic_var,self.unity_inspector_var):
+            v.trace_add("write", self._plugin_state)
         self.game_dir_var.trace_add("write", self._on_game_dir_changed)
         caption(env, "硬件与模型")
         self.ready_lbl = ttk.Label(env, text="检测中…", style="Warn.TLabel")
@@ -715,13 +828,36 @@ class TranslatorApp:
             hit = find_existing_33turbo()
             status = "已校验" if hit else "待按需下载，可回退内置通道"
             turbo_text.set(f"33Turbo {TURBO_VERSION}  ·  {status}")
-        action(turbo_row, "检查下载引擎", refresh_turbo)
+        action(turbo_row, "校验下载引擎", refresh_turbo)
         ttk.Label(turbo_row, textvariable=turbo_text, style="Sub.TLabel").pack(side="left")
+        self._refresh_turbo = refresh_turbo
         refresh_turbo()
-        self.btn_deploy = action(row(env, 14), "部署运行环境", self._start_deploy, "Primary")
+        deploy = row(env, 10)
+        self.btn_deploy = action(deploy, "部署运行环境", self._start_deploy, "Primary")
+        action(deploy, "重新检查", lambda: (self._refresh_ready_badge(*check_ready()), self._refresh_turbo(), self._space()))
+        action(deploy, "修复 / 更新引擎", lambda:self._start_deploy(True))
+        self._space_label = tk.StringVar()
+        ttk.Label(env,textvariable=self._space_label,style="Sub.TLabel",wraplength=620).pack(anchor="w",pady=5)
+        for variable in (self.backend_var,self.quant_var):
+            variable.trace_add("write", self._space)
+        self._space()
         rule(env)
-        self.btn_manage_base = action(row(env), "迁移 / 卸载...", self._on_manage_base_click, "Danger")
-        hint(env, "5 秒内连续点击三次进入管理窗口。工作目录 " + ROOT)
+        self.btn_manage_base = action(row(env), "管理本地文件", self._on_manage_base_click)
+        hint(env, f"工作目录 {ROOT}")
+        self._vars = (self.input_var, self.reuse_tm_var, self.include_cheat_box_var, self.unity_auto_rt_var,
+                      self.unity_demosaic_var, self.unity_inspector_var, self.lang_var, self.skip_sec_var, self.context_mode_var)
+        self._defaults = ("", "", False, True, DEMOSAIC_MODES[0][1], UNITY_INSPECTOR_MODES[0][1],
+                          self.lang_var.get(), self.skip_sec_var.get(), self.context_mode_var.get())
+        def summary(*_):
+            self._summary.set("  ·  ".join((display.get(), self.api_mode_lbl_var.get(),
+                "主语言" if self.skip_sec_var.get() else "多语言", "上下文开" if self.context_mode_var.get() else "上下文关")))
+        for var in (*self._vars[6:], self.api_mode_lbl_var, display):
+            var.trace_add("write", summary)
+        summary()
+        self.input_var.trace_add("write", self._preview_input)
+        self._restart.trace_add("write", lambda *_: self.btn_translate.configure(text="重新翻译" if self._restart.get() else "继续翻译" if getattr(self, "_has_checkpoint", False) else "开始翻译"))
+        for i, (button, _) in enumerate(self._nav):
+            self._tip(button, lambda i=i: f"Ctrl + {i+1}   ·   Ctrl + O 选择文件或目录")
         self._show_page(0)
         self._nav[4][0].configure(width=16)
         self._canvas.bind("<Configure>", self._fit_page_text, add="+")
@@ -767,6 +903,10 @@ class TranslatorApp:
                     child.configure(wraplength=max(260, event.width - 12))
 
     def _show_page(self, index):
+        if self._pages[self._screen].winfo_manager():
+            if index == self._screen:
+                return
+            self._offsets[self._screen] = self._canvas.yview()[0]
         self._pages[self._screen].pack_forget()
         self._screen = index
         self._pages[index].pack(fill="x")
@@ -777,6 +917,7 @@ class TranslatorApp:
             mark.configure(bg="#62ADFF" if n == index else "#121923")
         self._canvas.yview_moveto(0)
         self.root.after_idle(self._sync_body_height)
+        self.root.after_idle(lambda: self._canvas.yview_moveto(self._offsets.get(index, 0)) if self._screen == index else None)
 
     def _toggle_log(self):
         self._log_open = not self._log_open
@@ -788,7 +929,7 @@ class TranslatorApp:
         self.root.after_idle(self._sync_body_height)
 
     def _copy_log(self):
-        content = self.log_box.get("1.0", "end-1c")
+        content = redact(self._session_log.read_text(encoding="utf8") if self._session_log.exists() else self.log_box.get("1.0", "end-1c"))
         if content:
             self.root.clipboard_clear()
             self.root.clipboard_append(content)
@@ -802,42 +943,58 @@ class TranslatorApp:
 
         def _append():
             self.log_box.configure(state=tk.NORMAL)
-            self.log_box.insert(tk.END, line)
+            line_safe = redact(line)
+            try:
+                with self._session_log.open("a", encoding="utf8") as log:
+                    log.write(line_safe)
+            except OSError:
+                pass
+            tag = "error" if re.search("失败|错误|ERROR|出错", line) else "warn" if re.search("WARN|暂停|警告", line) else "ok" if re.search("完成|成功", line) else ""
+            self._latest.configure(text=line_safe.strip().splitlines()[0])
+            self.log_box.insert(tk.END, line_safe, tag)
+            if int(self.log_box.index("end-1c").split(".")[0]) > 1200:
+                self.log_box.delete("1.0", "end-1201lines")
             if self._follow.get():
                 self.log_box.see(tk.END)
             self.log_box.configure(state=tk.DISABLED)
 
-        self.root.after(0, _append)
+        _append() if threading.current_thread() is threading.main_thread() else self.root.after(0, _append)
 
     def _set_progress(self, pct: float, status: str):
         def _upd():
-            self.progress["value"] = max(0.0, min(100.0, pct))
+            self.progress["value"] = self.progress["value"] if pct < 0 else max(0.0, min(100.0, pct))
             self._pct.configure(text=f"{self.progress['value']:.0f}%")
             self.status_var.set(status)
 
         self.root.after(0, _upd)
 
     def _set_busy(self, busy: bool, mode: str = ""):
-        self.is_busy = busy
+
 
         def _upd():
+            self.is_busy = busy
+            self._mode = mode
             for widget in self._actions:
                 widget.state(["disabled" if busy else "!disabled"])
+            self._sync_controls()
             if not busy:
-                self._refresh_unity_controls_state()
+
                 if self.status_var.get().startswith("已请求停止"):
                     self.status_var.set("任务已结束，详情见日志。")
             for button, task in ((self.btn_stop, "translate"), (self.btn_cancel_deploy, "deploy")):
                 button.pack_forget()
                 button.configure(state="disabled")
-                if busy and mode == task:
+                if busy and (mode == task or (task == "deploy" and mode == "apk")):
                     button.configure(state="normal")
                     button.pack(side="right", before=self._pct, padx=(8, 0))
             if busy:
                 self.progress["value"] = 0
                 self._pct.configure(text="0%")
 
-        self.root.after(0, _upd)
+        if threading.current_thread() is threading.main_thread():
+            _upd()
+        else:
+            self.root.after(0, _upd)
 
     def _show_doc_window(self, title: str, content: str):
         win = tk.Toplevel(self.root)
@@ -862,6 +1019,7 @@ class TranslatorApp:
         try:
             latest = pick_default_input()
             self.input_var.set(latest)
+            self._auto_input = latest
         except Exception:
             pass
 
@@ -898,6 +1056,13 @@ class TranslatorApp:
         threading.Thread(target=_worker, daemon=True).start()
 
     def _refresh_ready_badge(self, llama_ok: bool, model_ok: bool, model_rel: str):
+        if self.cfg.api_mode == "external":
+            ok = bool(self.cfg.external_api_model and self.cfg.external_api_base_url)
+            self.ready_lbl.configure(text=("外部 API 已配置" if ok else "外部 API 待配置") + "  ·  本地模型 " + (os.path.basename(model_rel) if model_ok else "未安装"),
+                                     style="Ready.TLabel" if ok else "Warn.TLabel")
+            self._nav[4][0].configure(text="05    运行环境" if ok else "05    API 待配置")
+            self.btn_deploy.configure(text="检查本地环境" if model_ok and llama_ok else "部署本地环境（可选）")
+            return
         if llama_ok and model_ok:
             self.ready_lbl.configure(text=f"已就绪 ({os.path.basename(model_rel)})", style="Ready.TLabel")
             self.btn_deploy.configure(text="检查/补齐环境")
@@ -907,7 +1072,7 @@ class TranslatorApp:
                 miss.append("推理引擎")
             if not model_ok:
                 miss.append("翻译模型")
-            self.ready_lbl.configure(text=f"未展开：缺少 {'、'.join(miss)}", style="Warn.TLabel")
+            self.ready_lbl.configure(text=f"本地缺少 {'、'.join(miss)}", style="Warn.TLabel")
             self.btn_deploy.configure(text="一键展开部署（自动测速下载）")
         self._nav[4][0].configure(text="05    运行环境" if llama_ok and model_ok else "05    环境待部署")
         self._apply_min_window_size(grow_only=True)
@@ -939,11 +1104,15 @@ class TranslatorApp:
         )
         if path:
             cur = self.reuse_tm_var.get().strip()
-            self.reuse_tm_var.set(f"{cur};{path}" if cur and path not in cur else path)
+            self.reuse_tm_var.set(";".join(dict.fromkeys([*parse_memory_paths(cur), path])))
 
     def _open_proofreader(self):
         gd = self.game_dir_var.get().strip() or None
-        open_proofreader_window(self.root, initial_json=None, initial_game_dir=gd, log_cb=self._log)
+        if self.is_busy:
+            return
+        path = self._translation(gd, False)
+        if path:
+            open_proofreader_window(self.root, initial_json=path, initial_game_dir=gd, log_cb=self._log, guards=self._guards)
 
     def _open_api_dialog(self):
         win = tk.Toplevel(self.root)
@@ -1029,6 +1198,7 @@ class TranslatorApp:
             save_config(cfg)
             self.cfg = cfg
             self.api_mode_lbl_var.set(self._format_api_mode_label())
+            self._refresh_ready_badge(*check_ready())
             self._log(f"[API设置] 已保存推理通道: mode={cfg.api_mode}, model={cfg.external_api_model or '(本地)'}")
             win.destroy()
 
@@ -1039,35 +1209,9 @@ class TranslatorApp:
         ttk.Button(btns, text="取消", command=win.destroy).pack(side=tk.RIGHT, padx=(0, 6))
         self._fit_dialog_window(win, min_w=640, min_h=380)
 
-    def _reset_manage_clicks(self):
-        self._manage_click_count = 0
-        self._manage_reset_job = None
-        try:
-            self.btn_manage_base.configure(text="迁移 / 卸载...")
-        except Exception:
-            pass
-
     def _on_manage_base_click(self):
-        if self.is_busy:
-            return
-        if self._manage_reset_job is not None:
-            try:
-                self.root.after_cancel(self._manage_reset_job)
-            except Exception:
-                pass
-            self._manage_reset_job = None
-
-        self._manage_click_count += 1
-        if self._manage_click_count < 3:
-            remain = 3 - self._manage_click_count
-            self.btn_manage_base.configure(text=f"迁移/卸载 (再点{remain}次)")
-            self._log(f"[防误触] 请在 5 秒内再连续点击 {remain} 次「迁移 / 卸载」按钮进入管理界面。")
-            self._manage_reset_job = self.root.after(5000, self._reset_manage_clicks)
-            return
-
-        self._reset_manage_clicks()
-        self._open_manage_base_dialog()
-
+        if not self.is_busy:
+            self._open_manage_base_dialog()
     def _open_manage_base_dialog(self):
         win = tk.Toplevel(self.root)
         win.title("基地车迁移 / 打包回收 / 一键卸载")
@@ -1115,6 +1259,7 @@ class TranslatorApp:
 
         def _set_dlg_busy(flag: bool):
             op_busy[0] = flag
+            close_button.configure(text="取消任务" if flag else "关闭")
             st = tk.DISABLED if flag else tk.NORMAL
             btn_mig.configure(state=st)
             btn_zip.configure(state=st)
@@ -1277,8 +1422,255 @@ class TranslatorApp:
         u_btns.pack(fill=tk.X)
         btn_uninst = ttk.Button(u_btns, text="执行卸载 / 清理", style="Danger.TButton", command=_run_uninstall)
         btn_uninst.pack(side=tk.LEFT)
-        ttk.Button(u_btns, text="关闭", command=win.destroy).pack(side=tk.RIGHT)
+        def close_manager():
+            if op_busy[0]:
+                op_cancel.set()
+                prog_var.set("正在取消，请等待文件操作结束…")
+                return
+            win.destroy()
+        win.protocol("WM_DELETE_WINDOW", close_manager)
+        close_button = ttk.Button(u_btns, text="关闭", command=close_manager)
+        close_button.pack(side=tk.RIGHT)
         self._fit_dialog_window(win, min_w=720, min_h=520)
+
+    def _tip(self, widget, get):
+        def hide(event=None):
+            if getattr(widget, "_hint", None):
+                widget._hint.destroy()
+                widget._hint = None
+        def show(e):
+            hide()
+            value = get()
+            if value:
+                popup = widget._hint = tk.Toplevel(self.root)
+                popup.overrideredirect(True)
+                ttk.Label(popup, text=value, padding=6, wraplength=500).pack()
+                popup.geometry(f"+{e.x_root+8}+{e.y_root+22}")
+        widget.bind("<Enter>", show, add="+")
+        for event in ("<Leave>", "<ButtonPress>", "<Destroy>"):
+            widget.bind(event, hide, add="+")
+
+    def _errors(self):
+        text = self._session_log.read_text(encoding="utf8") if self._session_log.exists() else ""
+        issues = [s for s in text.splitlines() if re.search("失败|错误|WARN|ERROR|出错|警告", s)]
+        self._show_doc_window("错误和警告", "\n".join(issues) or "本次运行暂无错误")
+
+    def _after_deploy(self):
+        self._space()
+        self._refresh_turbo()
+        if self._return_page is not None and self._screen == 4:
+            self._show_page(self._return_page)
+        self._return_page = None
+
+    def _plugin_state(self,*_):
+        from .unity_runtime import UNITY_RUNTIME_CATALOG, UNITY_RUNTIME_CACHE_DIR
+        if not self._unity_info:
+            self._plugin_hint.set("选择 Unity 游戏后可用")
+            return
+        profile, dlls, inspector = self._unity_info
+        backend = "il2cpp" if profile.backend.lower() == "il2cpp" else "mono"
+        active = next((k for k,_,files in DEMOSAIC_MODES if set(files) == set(dlls)), "other")
+        if any("il2cpp" in name.lower() for name in dlls):
+            active = "dumb_renderer"
+        details = []
+        for button, selected, current, pkg in (
+            (self.btn_apply_demosaic, DEMOSAIC_KEY_BY_LABEL.get(self.unity_demosaic_var.get()), active, "demosaic"),
+            (self.btn_apply_inspector, UNITY_INSPECTOR_KEY_BY_LABEL.get(self.unity_inspector_var.get()), inspector,
+             "inspector_rue" if self.unity_inspector_var.get() == UNITY_INSPECTOR_MODES[1][1] else "inspector_ue")):
+            same = selected == current
+            button.configure(text=("未安装" if current=="none" else "已安装") if same else
+                             "移除" if selected=="none" else "安装" if current=="none" else "切换")
+            enable(button, not same and not self.is_busy)
+            if selected != "none" and not same:
+                meta = UNITY_RUNTIME_CATALOG.get(pkg + "_" + backend)
+                if meta:
+                    path = Path(UNITY_RUNTIME_CACHE_DIR,meta["filename"])
+                    details.append(str(meta["label"]) + (" · 有缓存，使用前校验" if path.is_file() else " · 需下载"))
+        self._plugin_hint.set("  /  ".join(details) or "当前模式与所选一致。选择其他模式可切换。")
+
+    def _sync_controls(self):
+        self._project_label.configure(text=(os.path.basename(self._project) or "未选择游戏") +
+                                     ("  ·  " + os.path.basename(self._bound) if self._bound else ""))
+        unity = self._engine == "unity"
+        self._set_unity_controls_enabled(unity)
+        self._plugin_state()
+        for widget, show in ((self.chk_unity_auto_rt, unity), (self.chk_cheat_box, bool(self._engine and self._cheats))):
+            if show and not widget.winfo_manager():
+                widget.pack(side="left")
+            elif not show:
+                widget.pack_forget()
+        for widget, flag in {self.btn_install_patch: False, self.btn_remove: False, self.btn_export: False,
+                             self.btn_extract: not self._project, self.btn_oneclick_all: not self._project, **self._allowed}.items():
+            enable(widget, flag and not self.is_busy)
+        if self._allowed.get(self.btn_remove):
+            if not self.btn_remove.winfo_manager():
+                self.btn_remove.pack(side="right")
+        else:
+            self.btn_remove.pack_forget()
+        enable(self.btn_jump_generic, not self.is_busy)
+        if self._generic_loc_win and self._generic_loc_win.winfo_exists():
+            self._generic_loc_widgets.get("sync", lambda: None)()
+
+    def _async(self, job, version, done, valid=None):
+        results = []
+        def task():
+            try:
+                results.append((True, job()))
+            except Exception as exc:
+                results.append((False, str(exc)))
+        def poll():
+            if not (valid() if valid else self._generation == version):
+                return
+            if not results:
+                self.root.after(50, poll)
+            elif results[0][0]:
+                done(results[0][1])
+            else:
+                self._log("[错误] " + results[0][1])
+                self.status_var.set(results[0][1])
+        threading.Thread(target=task, daemon=True).start()
+        self.root.after(50, poll)
+
+    def _preview_input(self, *_):
+        path = self.input_var.get().strip()
+        self._bound = ""
+        self._sync_controls()
+        self._has_checkpoint = False
+        self._preview.set("正在检查…" if path else "可拖入 JSON 文件")
+        project = self._project
+        self.btn_translate.configure(text="开始翻译")
+        def valid():
+            return self.input_var.get().strip() == path and self._project == project
+        def scan():
+            try:
+                data = read_dictionary(path)
+                key = output_id(path, project, sha256_file_short(path, 8))
+                date = time.strftime("%m-%d %H:%M", time.localtime(os.path.getmtime(path)))
+                return f"{date}  ·  {len(data):,} 条  →  {key}.zh.json", os.path.isfile(os.path.join(WORK_DIR, key + ".jsonl"))
+            except Exception as exc:
+                return str(exc), False
+        def show(result):
+            self._has_checkpoint = result[1]
+            self._preview.set(("自动选择 · " if path == getattr(self, "_auto_input", "") else "") + result[0])
+            self.btn_translate.configure(text="重新翻译" if self._restart.get() else "继续翻译" if result[1] else "开始翻译")
+        if path:
+            self.root.after(300, lambda: self._async(scan, None, show, valid) if valid() else None)
+
+    def _bind_output(self, path):
+        self._bound = path
+        self._sync_controls()
+
+    def _translation(self, game, validate=True):
+        path = self._bound
+        while True:
+            if not os.path.isfile(path):
+                path = filedialog.askopenfilename(title="选择当前项目译文", initialdir=OUTPUT_DIR, filetypes=[("译文", "*.json")])
+            if not path:
+                return
+            try:
+                read_dictionary(path)
+                if game and validate:
+                    info = check_translation_match_and_completeness(path, game)
+                    issues = ("名称不匹配 " if info["name_mismatch"] else "") + ("译文未完成" if info["incomplete"] else "")
+                    answer = messagebox.askyesnocancel("核对补丁目标", f"{issues}\n{path}\n→ {game}\n是：继续    否：重选", default="no" if issues else "yes")
+                    if answer is None:
+                        return
+                    if not answer:
+                        path = ""
+                        continue
+                self._bind_output(path)
+                return path
+            except Exception as exc:
+                messagebox.showerror("译文无效", str(exc))
+                return
+
+    def _confirm_plugins(self, game):
+        items = []
+        if self._engine == "unity":
+            if self.unity_auto_rt_var.get():
+                items.append("按需安装 BepInEx + XUnity")
+            items.extend([self.unity_demosaic_var.get(), self.unity_inspector_var.get()])
+        if self.include_cheat_box_var.get():
+            items.append("附带数据修改箱")
+        return not items or messagebox.askyesno("确认附加操作", game + "\n" + "\n".join(items), default="no")
+
+    def _install_drop(self):
+        if sys.platform != "win32":
+            return
+        from ctypes import wintypes as w
+        shell, com = ctypes.windll.shell32, ctypes.windll.comctl32
+        ptr = ctypes.c_ssize_t
+        callback = ctypes.WINFUNCTYPE(ptr, w.HWND, w.UINT, w.WPARAM, w.LPARAM, ptr, ptr)
+        com.DefSubclassProc.restype = ptr
+        com.DefSubclassProc.argtypes = [w.HWND,w.UINT,w.WPARAM,w.LPARAM]
+        shell.DragQueryFileW.argtypes = [w.HANDLE,w.UINT,w.LPWSTR,w.UINT]
+        def dropped(path):
+            if self.is_busy or self.root.grab_current():
+                return
+            if os.path.isdir(path):
+                self.game_dir_var.set(path)
+                self._show_page(0)
+            elif path.lower().endswith(".json"):
+                self.input_var.set(path)
+                self._show_page(1)
+        @callback
+        def proc(hwnd, msg, wp, lp, ident, ref):
+            if msg == 0x233:
+                buf = ctypes.create_unicode_buffer(32768)
+                shell.DragQueryFileW(wp, 0, buf, len(buf))
+                shell.DragFinish(w.HANDLE(wp))
+                self.root.after_idle(dropped, buf.value)
+                return 0
+            return com.DefSubclassProc(hwnd,msg,wp,lp)
+        self._drop_proc = proc
+        hwnd = w.HWND(ctypes.windll.user32.GetParent(self.root.winfo_id()))
+        if com.SetWindowSubclass(hwnd, proc, 1, 0):
+            shell.DragAcceptFiles(hwnd, True)
+
+    def _glossary(self):
+        path = Path(self.cfg.glossary_abs_path)
+        try:
+            data = json.loads(path.read_text(encoding="utf-8-sig")) if path.exists() else {}
+            if not isinstance(data, dict):
+                raise ValueError("术语表格式错误")
+        except Exception as exc:
+            messagebox.showerror("术语表", str(exc))
+            return
+        win = tk.Toplevel(self.root)
+        win.title("术语表   ·   每行一组，原文与译文用 Tab 分隔")
+        style_dark_toplevel(win)
+        win.grab_set()
+        tabs = ttk.Notebook(win)
+        tabs.pack(fill="both", expand=True)
+        boxes = {}
+        for key, title in (("exact","整句"), ("phrase" if "phrase" in data and "terms" not in data else "terms","词组")):
+            box = boxes[key] = tk.Text(tabs, width=66, height=16, tabs=("230p",), undo=True)
+            style_dark_text(box)
+            tabs.add(box, text=title + "    原文 → 译文")
+            for src, tgt in data.get(key, {}).items():
+                box.insert("end", src + "\t" + tgt + "\n")
+        def save():
+            try:
+                for key, box in boxes.items():
+                    values = {}
+                    for i, line in enumerate(box.get("1.0","end").splitlines(), 1):
+                        if not line.strip():
+                            continue
+                        pair = line.split("\t")
+                        if len(pair)!=2 or not all(x.strip() for x in pair) or pair[0] in values:
+                            tabs.select(box)
+                            raise ValueError(f"第 {i} 行分隔错误、空值或重复")
+                        values[pair[0]] = pair[1]
+                    data[key] = values
+                tmp = path.with_suffix(".json.tmp")
+                tmp.write_text(json.dumps(data, indent=2, ensure_ascii=False), encoding="utf8")
+                if path.exists():
+                    shutil.copy2(path, str(path)+".bak")
+                os.replace(tmp,path)
+                win.destroy()
+            except Exception as exc:
+                messagebox.showerror("保存失败",str(exc),parent=win)
+        ttk.Button(win,text="保存术语表",command=save).pack(pady=6)
 
     def _browse_game_dir(self):
         d = filedialog.askdirectory(title="选择游戏根目录")
@@ -1302,9 +1694,33 @@ class TranslatorApp:
         self._set_unity_controls_enabled(getattr(self, "_unity_controls_enabled", True))
 
     def _on_game_dir_changed(self, *_args):
+        path = self.game_dir_var.get().strip()
+        key = project_key(path)
+        self._generation += 1
+        if key != self._project:
+            self._projects[self._project] = ([v.get() for v in self._vars], self._bound)
+            self._project = key
+            if hasattr(self, "_win_game_var"):
+                self._win_game_var.set(path)
+            values, bound = self._projects.get(key, (self._defaults, ""))
+            for variable, value in zip(self._vars, values):
+                variable.set(value)
+            self._bound = bound
+            self._restart.set(False)
+            win = self._generic_loc_win
+            if win and win.winfo_exists():
+                self._generic_loc_widgets["dir_var"].set(path)
+        self._engine = ""
+        self._unity_info = None
+        self.btn_oneclick_all.configure(text="一键汉化")
+        self.btn_install_patch.configure(text="安装中文补丁")
+        self._allowed = {}
+        self._sync_controls()
+        self._set_generic_jump_visible(False)
+        self.engine_hint_var.set("识别中…" if path else "请选择游戏目录")
         if self._detect_job is not None:
             self.root.after_cancel(self._detect_job)
-        self._detect_job = self.root.after(240, self._inspect_selected_game)
+        self._detect_job = self.root.after(240, lambda: self._inspect_selected_game(True))
 
     def _jump_to_generic_loc(self):
         self._show_page(3)
@@ -1312,6 +1728,12 @@ class TranslatorApp:
 
     def _set_generic_jump_visible(self, visible: bool):
         self._detected_generic_loc = visible
+        for button in (self.btn_extract, self.btn_oneclick_all):
+            if visible:
+                button.pack_forget()
+            elif not button.winfo_manager():
+                before = self._game_actions.pack_slaves()[0]
+                button.pack(side="left", before=before, padx=(0,7))
         jump_row = getattr(self, "_generic_jump_row", None)
         hint_lbl = getattr(self, "_game_hint_lbl", None)
         if jump_row is None:
@@ -1327,14 +1749,22 @@ class TranslatorApp:
             if jump_row.winfo_manager():
                 jump_row.pack_forget()
 
-    def _inspect_selected_game(self):
+    def _inspect_selected_game(self, background=False):
+        if not background and self._detect_job:
+            self.root.after_cancel(self._detect_job)
         self._detect_job = None
         d = self.game_dir_var.get().strip()
         if not d or not os.path.isdir(d):
             self._set_generic_jump_visible(False)
-            self._set_unity_controls_enabled(True)
+            self._set_unity_controls_enabled(False)
             self.engine_hint_var.set("支持 Ren'Py / RPGM MV&MZ&Ace / Kirikiri / Tyrano / Twine / Wolf / Unity(XUnity)")
             return
+        if background:
+            self._async(lambda: self._detect(d), self._generation, self._render_engine)
+            return
+        self._render_engine(self._detect(d))
+
+    def _detect(self, d):
         ext_eng, ext_root, ext_err = None, d, ""
         try:
             ext_eng, ext_root = resolve_extractable_game_dir(d)
@@ -1346,7 +1776,33 @@ class TranslatorApp:
         except Exception as e:
             patch_err = str(e)
 
+
         resolved_dir = patch_root if patch_eng else ext_root
+        gl = inspect_generic_loc_dir(d) if not patch_eng else None
+        unity = None
+        if "unity" in (ext_eng, patch_eng):
+            try:
+                unity = inspect_unity_game(resolved_dir), detect_installed_demosaic_dlls(resolved_dir), detect_installed_unity_inspector(resolved_dir)
+            except Exception:
+                pass
+        installed = any(os.path.isfile(os.path.join(folder, marker)) for folder in (resolved_dir, os.path.dirname(target) if os.path.isfile(target) else target) if folder
+                        for marker in ("zh_patch_manifest.json", "uninstall_zh_patch.bat", "zh_patch.json", "z_zh_patch.rpy"))
+        installed = installed or os.path.isfile(target + ".zh_bak")
+        return d, ext_eng, ext_err, patch_eng, patch_err, target, resolved_dir, gl, unity, installed
+
+    def _render_engine(self, result):
+        d, ext_eng, ext_err, patch_eng, patch_err, target, resolved_dir, gl, unity, installed = result
+        self._recent = [d] + [x for x in self._recent if x != d][:7]
+        self._engine = patch_eng or ext_eng or ""
+        self._unity_info = unity
+        self._allowed = {self.btn_extract: bool(ext_eng), self.btn_oneclick_all: bool(ext_eng and patch_eng),
+                         self.btn_install_patch: bool(patch_eng), self.btn_remove: installed and bool(patch_eng),
+                         self.btn_export: patch_eng in ("renpy","nwjs","unity","rpgm_ruby","wolf"),
+                         self.btn_save_editor: ext_eng == "rpgm_mv_mz"}
+        self.btn_install_patch.configure(text="更新中文补丁" if installed else "安装中文补丁")
+        self.btn_oneclick_all.configure(text="一键更新汉化" if installed else "一键汉化")
+        self._cheats = ext_eng in ("rpgm_mv_mz","twine","renpy") or patch_eng in ("renpy","twine","nwjs")
+        self._sync_controls()
         auto_note = ""
         if os.path.normcase(os.path.abspath(resolved_dir)) != os.path.normcase(os.path.abspath(d)):
             auto_note = f"（已自动定位: {os.path.basename(resolved_dir)}）"
@@ -1363,17 +1819,22 @@ class TranslatorApp:
         }
         if ext_eng == "unity" or patch_eng == "unity":
             self._set_generic_jump_visible(False)
-            self._set_unity_controls_enabled(True)
             try:
-                up = inspect_unity_game(resolved_dir)
+                up, dm_dlls, ins_cur = unity
                 ver_tag = f"Unity {up.unity_version}" if up.unity_version else "Unity"
-                rt_state = "BepInEx+XUnity 已就绪" if (up.has_bepinex and up.has_xunity) else "打补丁时将自动部署 BepInEx+XUnity"
-                dm_dlls = detect_installed_demosaic_dlls(resolved_dir)
+                rt_state = "BepInEx+XUnity 已就绪" if (up.has_bepinex and up.has_xunity) else "运行库待部署，请检查自动部署选项"
+                if self._plugin_project != self._project:
+                    self._plugin_project = self._project
+                    for key, label, files in DEMOSAIC_MODES:
+                        if set(files) == set(dm_dlls) or (key=="dumb_renderer" and any("il2cpp" in n.lower() for n in dm_dlls)):
+                            self.unity_demosaic_var.set(label)
+                            break
+                    self.unity_inspector_var.set(dict(UNITY_INSPECTOR_MODES).get(ins_cur, UNITY_INSPECTOR_MODES[0][1]))
                 dm_state = f" | 已装去码: {', '.join(dm_dlls)}" if dm_dlls else ""
-                ins_cur = detect_installed_unity_inspector(resolved_dir)
+                self._plugin_state()
                 ins_state = f" | 已装检查器: {ins_cur}" if ins_cur != "none" else ""
                 self.engine_hint_var.set(
-                    f"已识别: {ver_tag} ({up.backend.upper()}/{up.arch}){auto_note} — {rt_state}（黑体锚定）{dm_state}{ins_state}"
+                    f"已识别: {ver_tag} ({up.backend.upper()}/{up.arch}){auto_note} — {rt_state}{dm_state}{ins_state}"
                 )
                 return
             except Exception:
@@ -1392,12 +1853,12 @@ class TranslatorApp:
                 f"已识别: {eng_labels.get(patch_eng, patch_eng.upper())} ({rel}){auto_note} — 支持无损打补丁（兼容导入 MTool JSON 翻译）"
             )
         else:
-            self._set_unity_controls_enabled(True)
+            self._set_unity_controls_enabled(False)
             if "未解压的压缩包" in (ext_err + patch_err):
                 self._set_generic_jump_visible(False)
                 self.engine_hint_var.set("提示：检测到目录内含未解压的压缩包（.zip/.rar/.7z），请先解压后再选择游戏根目录")
             else:
-                gl = inspect_generic_loc_dir(d)
+
                 if gl.supported:
                     self.engine_hint_var.set(f"{gl.summary} — 可直接点击下方按钮前往小众引擎翻译窗口")
                     self._set_generic_jump_visible(True)
@@ -1406,7 +1867,16 @@ class TranslatorApp:
                     self.engine_hint_var.set("未识别为已知引擎目录，请确认选择了游戏根目录")
 
     # 动作 1：基地车展开部署
-    def _start_deploy(self):
+    def _space(self,*_):
+        from .deployer import estimate_deploy_required_mb, LLAMA_TAG
+        selected = self.backend_var.get()
+        quant = self.quant_var.get()
+        if not selected or not quant:
+            return
+        required, free = estimate_deploy_required_mb(selected,quant)
+        self._space_label.set(f"已配置 {self.cfg.backend}  ·  目标 {selected} / {quant}  ·  内置版本 {LLAMA_TAG}  ·  补齐预计需 {required} MiB  ·  可用 {free} MiB")
+
+    def _start_deploy(self, repair=False):
         if self.is_busy:
             return
         writable, loc_msg = check_deploy_location_safety(ROOT)
@@ -1418,14 +1888,18 @@ class TranslatorApp:
                 return
         backend = self.backend_var.get()
         quant = self.quant_var.get()
+        repair = repair or (backend != self.cfg.backend and check_ready()[0])
+        if repair and not messagebox.askyesno("更新本地引擎", f"将重新下载并校验内置 {backend} 引擎，保留上次运行库备份。检查所选模型，损坏时重新下载。继续？",default="no"):
+            return
         self.cancel_event.clear()
         self._set_busy(True, "deploy")
-        self._set_progress(0.0, "开始测速并展开运行环境...")
+        self._set_progress(0.0, "准备部署运行环境…")
         self._log(f"开始展开基地车环境: backend={backend}, model={quant}")
 
         def _worker():
             try:
                 deploy_base(
+                    repair=repair,
                     backend=backend,
                     quant=quant,
                     log_cb=self._log,
@@ -1435,10 +1909,11 @@ class TranslatorApp:
                 self.cfg = load_config()
                 llama_ok, model_ok, model_rel = check_ready()
                 self.root.after(0, lambda: self._refresh_ready_badge(llama_ok, model_ok, model_rel))
-                self.root.after(0, lambda: messagebox.showinfo("部署完成", "运行引擎与翻译模型已全部就绪！"))
+                self.root.after(0, self._after_deploy)
+                self._set_progress(100, "部署完成")
             except Exception as e:
                 self._log(f"[部署中断/失败] {e}")
-                self._set_progress(0.0, f"部署未完成: {e}")
+                self._set_progress(-1, "部署已取消" if self.cancel_event.is_set() else f"部署未完成: {e}")
                 if not self.cancel_event.is_set():
                     self.root.after(0, lambda err=str(e): messagebox.showerror("部署失败", err))
             finally:
@@ -1457,16 +1932,17 @@ class TranslatorApp:
             src_path = self.input_var.get().strip()
             if not src_path or not os.path.isfile(src_path):
                 return
+        lang, skip = self.lang_var.get(), self.skip_sec_var.get()
         self._set_busy(True, "scan")
+        self.status_var.set("正在扫描语言…")
         self._log(f"正在扫描语种与过滤统计: {src_path}")
 
         def _worker():
             try:
                 t0 = time.time()
-                with open(src_path, "r", encoding="utf-8") as f:
-                    data = json.load(f)
+                data = read_dictionary(src_path)
                 keys = list(data.keys())
-                scan = scan_entries(keys, forced_lang=self.lang_var.get(), skip_secondary=self.skip_sec_var.get())
+                scan = scan_entries(keys, forced_lang=lang, skip_secondary=skip)
                 p_name = LANG_DISPLAY_ZH.get(scan.primary_lang, scan.primary_lang)
                 self._log(
                     f"[扫描完成 {time.time()-t0:.2f}s] 总计 {scan.total:,} 条 | 主语言: {p_name}({scan.primary_lang}) | "
@@ -1479,6 +1955,7 @@ class TranslatorApp:
                 )
             except Exception as e:
                 self._log(f"[扫描失败] {e}")
+                self._set_progress(0, "扫描失败")
                 self.root.after(0, lambda err=str(e): messagebox.showerror("扫描失败", err))
             finally:
                 self._set_busy(False)
@@ -1524,14 +2001,7 @@ class TranslatorApp:
                 msg = f"提取完成（{res.engine}，耗时 {dt:.1f}s）：共 {res.extracted_count:,} 条原文 -> {os.path.basename(res.out_json_path)}"
                 self._log(f"[提取成功] {msg}")
                 self._set_progress(100.0, msg)
-                self.root.after(
-                    0,
-                    lambda: messagebox.showinfo(
-                        "提取完成",
-                        f"引擎：{res.engine}\n已扫描 {res.files_scanned} 个文件，提取 {res.extracted_count:,} 条纯净原文。\n\n"
-                        f"已自动填入「文件翻译」：{res.out_json_path}\n现在直接点击「开始翻译」即可！",
-                    ),
-                )
+
             except Exception as e:
                 self._log(f"[提取失败] {e}")
                 self._set_progress(0.0, f"提取失败: {e}")
@@ -1543,6 +2013,10 @@ class TranslatorApp:
 
     def _check_backend_ready(self) -> bool:
         cfg = load_config()
+        if cfg.api_mode == "hybrid" and not (cfg.external_api_base_url and cfg.external_api_model):
+            self._show_page(1)
+            messagebox.showwarning("混合模式", "请先配置外部 API 地址与模型。")
+            return False
         if cfg.api_mode == "external":
             if not cfg.external_api_base_url or not cfg.external_api_model:
                 self._show_page(1)
@@ -1551,6 +2025,7 @@ class TranslatorApp:
             return True
         llama_ok, model_ok, _ = check_ready()
         if not (llama_ok and model_ok):
+            self._return_page = self._screen
             self._show_page(4)
             messagebox.showwarning("环境未就绪", "请先在「运行环境」点击部署按钮下载推理引擎与翻译模型（或在「外部 API / 混合模式...」切换全程外部 API）。")
             return False
@@ -1560,11 +2035,7 @@ class TranslatorApp:
         if self.is_busy:
             return
         game_dir = self.game_dir_var.get().strip()
-        if game_dir and os.path.isdir(game_dir) and self._is_generic_loc_only(game_dir):
-            self._jump_to_generic_loc()
-            return
-        if not self._check_backend_ready():
-            return
+
         if not game_dir or not os.path.isdir(game_dir):
             self._browse_game_dir()
             game_dir = self.game_dir_var.get().strip()
@@ -1573,26 +2044,48 @@ class TranslatorApp:
         if self._is_generic_loc_only(game_dir):
             self._jump_to_generic_loc()
             return
+        if not self._engine:
+            self._inspect_selected_game()
+        if not self._allowed.get(self.btn_oneclick_all):
+            return
+        if not self._check_backend_ready() or not self._confirm_plugins(game_dir):
+            return
         self._launch_translation_job(src_path=None, oneclick_game_dir=game_dir)
 
     def _start_translate(self):
         if self.is_busy:
             return
-        if not self._check_backend_ready():
-            return
+
         src_path = self.input_var.get().strip()
         if not src_path or not os.path.isfile(src_path):
             self._browse_input()
             src_path = self.input_var.get().strip()
             if not src_path or not os.path.isfile(src_path):
                 return
+        try:
+            read_dictionary(src_path)
+        except Exception as exc:
+            messagebox.showerror("输入文件无效", str(exc))
+            return
+        if not self._check_backend_ready():
+            return
         self._launch_translation_job(src_path=src_path, oneclick_game_dir=None)
 
     def _launch_translation_job(self, src_path: str | None, oneclick_game_dir: str | None, on_complete_cb=None):
+        cfg = load_config()
+        cfg.source_lang = self.lang_var.get()
+        cfg.skip_secondary_languages = self.skip_sec_var.get()
+        cfg.context_mode = self.context_mode_var.get()
+        cfg.reuse_memory_path = self.reuse_tm_var.get().strip()
+        game = oneclick_game_dir or (self._generic_loc_state.get("dir") if on_complete_cb else self._project)
+        dm, ins = self.unity_demosaic_var.get(), self.unity_inspector_var.get()
+        runtime, cheat = self.unity_auto_rt_var.get(), self.include_cheat_box_var.get()
+        restart = self._restart.get()
+        self._restart.set(False)
         _, _, model_rel = check_ready()
         self.cancel_event.clear()
         self._set_busy(True, "translate")
-        self._set_progress(0.0, "准备启动全自动汉化..." if oneclick_game_dir else "正在扫描语种并加载模型...")
+        self._set_progress(0.0, "1/3 提取游戏文本…" if oneclick_game_dir else "正在扫描语种并加载模型...")
 
         def _worker():
             try:
@@ -1604,26 +2097,20 @@ class TranslatorApp:
                         self._log(f"[WARN] {w}")
                     cur_src = ext_res.out_json_path
                     self.root.after(0, lambda p=cur_src: self.input_var.set(p))
+                    self._set_progress(10, "2/3 扫描并翻译…")
                     self._log(f"[全自动 1/3] 原文提取完成（{ext_res.extracted_count:,} 条）-> {cur_src}")
 
-                cfg = load_config()
                 if model_rel:
                     cfg.model_path = model_rel
-                cfg.source_lang = self.lang_var.get()
-                cfg.skip_secondary_languages = self.skip_sec_var.get()
-                cfg.context_mode = self.context_mode_var.get()
-                cfg.reuse_memory_path = self.reuse_tm_var.get().strip()
-                save_config(cfg)
+                if self.cancel_event.is_set():
+                    self._set_progress(-1, "已停止，尚未开始翻译")
+                    return
 
                 t_all = time.time()
-                with open(cur_src, "r", encoding="utf-8") as f:
-                    data = json.load(f)
-                if not isinstance(data, dict):
-                    raise RuntimeError("输入 JSON 顶层必须是 {原文: 原文} 字典对象。")
+                data = read_dictionary(cur_src)
                 keys = list(data.keys())
                 file_sig = sha256_file_short(cur_src, 8)
-                stem = os.path.splitext(os.path.basename(cur_src))[0]
-                safe_stem = re.sub(r"[^\w\-]+", "_", stem).strip("_") or "input"
+                safe_stem = output_id(cur_src, game, file_sig)
 
                 scan = scan_entries(keys, forced_lang=cfg.source_lang, skip_secondary=cfg.skip_secondary_languages)
                 p_name = LANG_DISPLAY_ZH.get(scan.primary_lang, scan.primary_lang)
@@ -1634,12 +2121,17 @@ class TranslatorApp:
                 )
 
                 glossary = Glossary.load(cfg.glossary_abs_path)
-                ckpt_path = os.path.join(WORK_DIR, f"{safe_stem}_{file_sig}.jsonl")
+                ckpt_path = os.path.join(WORK_DIR, f"{safe_stem}.jsonl")
                 out_path = os.path.join(OUTPUT_DIR, f"{safe_stem}.zh.json")
                 report_path = os.path.join(LOGS_DIR, f"{safe_stem}_report.json")
                 sample_path = os.path.join(LOGS_DIR, f"{safe_stem}_sample.txt")
                 review_path = os.path.join(LOGS_DIR, f"{safe_stem}_review.txt")
 
+                legacy = os.path.join(WORK_DIR, re.sub(r"[^\w\-]+", "_", Path(cur_src).stem).strip("_") + "_" + file_sig + ".jsonl")
+                if not restart and not os.path.isfile(ckpt_path) and os.path.isfile(legacy):
+                    self._log("[WARN] 检测到旧版断点，未自动混用。可在旧译文复用中选取对应文件。")
+                if restart and os.path.isfile(ckpt_path):
+                    os.replace(ckpt_path, ckpt_path + f".{time.time_ns()}.bak")
                 done_map = load_checkpoint(ckpt_path)
                 tm = load_translation_memory(parse_memory_paths(cfg.reuse_memory_path))
                 tm_hits = 0
@@ -1684,7 +2176,7 @@ class TranslatorApp:
 
                 def _prog(done_n, tot_n, epm, tps, rem_s, line):
                     pct = done_n * 100.0 / max(tot_n, 1)
-                    self._set_progress(pct, line)
+                    self._set_progress(10 + pct * .75 if oneclick_game_dir else pct, ("2/3 翻译 · " if oneclick_game_dir else "") + f"{done_n}/{tot_n} · {epm:.0f} 条/分 · 预计 {rem_s}s · {line}")
 
                 if todo_items:
                     if cfg.api_mode == "external":
@@ -1774,6 +2266,8 @@ class TranslatorApp:
                 tmp_out = out_path + ".tmp"
                 with open(tmp_out, "w", encoding="utf-8") as f:
                     json.dump(out_data, f, ensure_ascii=False, indent=2)
+                if os.path.isfile(out_path):
+                    shutil.copy2(out_path, out_path + ".last.bak")
                 os.replace(tmp_out, out_path)
 
                 pairs = [(k, out_data[k]) for i, k in enumerate(keys) if i in translate_set and out_data[k] != k]
@@ -1803,29 +2297,38 @@ class TranslatorApp:
                     "translated_this_run": run_stats["done"],
                     "micro_batch_aligned": f"{run_stats['batch_aligned']}/{run_stats['batch_total']}",
                     "failed_or_fallback": run_stats["failed"],
-                    "completed": not self.cancel_event.is_set(),
+                    "completed": not self.cancel_event.is_set() and not run_stats["failed"],
                     "elapsed_s": elapsed,
                 }
                 with open(report_path, "w", encoding="utf-8") as f:
                     json.dump(report, f, ensure_ascii=False, indent=2)
 
+                if not on_complete_cb:
+                    self.root.after(0, lambda: self._bind_output(out_path))
+                counts = f"成功 {run_stats['ok']} · 复用 {tm_hits} · 术语 {exact_hits} · 重试成功 {run_stats['retried_ok']} · 失败 {run_stats['failed']}"
+                self._log(counts)
                 if self.cancel_event.is_set():
                     self._log(f"[已暂停] 已保存断点与阶段性译文 ({changed:,} 条)，下次点击开始翻译自动续跑。")
-                    self._set_progress(0.0, f"已暂停并保存断点（累计已翻 {changed:,} 条）")
+                    self.root.after(0, lambda: self.btn_translate.configure(text="继续翻译"))
+                    self._set_progress(-1, f"已暂停并保存断点（累计已翻 {changed:,} 条）")
+                elif run_stats["failed"]:
+                    self.root.after(0, lambda: self.btn_translate.configure(text="继续翻译"))
+                    self._set_progress(100, "部分完成，未自动安装 · " + counts)
+                    self._log(f"[警告] 请先检查 {review_path}")
                 elif oneclick_game_dir:
                     self._log(f"[全自动 3/3] 正在向游戏安装无损中文补丁: {oneclick_game_dir}")
-                    dm_mode = DEMOSAIC_KEY_BY_LABEL.get(self.unity_demosaic_var.get(), "none")
-                    ins_mode = UNITY_INSPECTOR_KEY_BY_LABEL.get(self.unity_inspector_var.get(), "none")
+                    dm_mode = DEMOSAIC_KEY_BY_LABEL.get(dm, "none")
+                    ins_mode = UNITY_INSPECTOR_KEY_BY_LABEL.get(ins, "none")
                     eng, pmsg = install_patch_to_game(
                         out_path,
                         oneclick_game_dir,
                         forced_engine="auto",
-                        install_unity_runtime=self.unity_auto_rt_var.get(),
+                        install_unity_runtime=runtime,
                         log_cb=self._log,
                         unity_demosaic_mode=dm_mode,
                         unity_inspector_mode=ins_mode,
-                        include_cheat_box=self.include_cheat_box_var.get(),
-                        progress_cb=lambda frac, txt: self._set_progress(frac * 100.0, txt),
+                        include_cheat_box=cheat,
+                        progress_cb=lambda frac, txt: self._set_progress(85 + frac * 15.0, "3/3 安装 · " + txt),
                         cancel_event=self.cancel_event,
                     )
                     self._log(f"[全自动完成:{eng}] {pmsg}")
@@ -1836,35 +2339,24 @@ class TranslatorApp:
                         if ("IL2CPP" in pmsg and "已安装 BepInEx" in pmsg)
                         else ""
                     )
-                    self.root.after(
-                        0,
-                        lambda tip=il2cpp_tip: messagebox.showinfo(
-                            "全自动汉化完成",
-                            f"全自动本地汉化完成！\n\n"
-                            f"• 已翻译：{changed:,} 条（耗时 {elapsed:.1f} 秒）\n"
-                            f"• {pmsg}{tip}\n\n现在直接双击游戏主程序即可玩中文版！",
-                        ),
-                    )
+                    if il2cpp_tip:
+                        self._log(il2cpp_tip)
+                    self.root.after(0, self._on_game_dir_changed)
                 else:
                     if cfg.auto_build_patch and cfg.auto_build_patch != "none" and on_complete_cb is None:
                         pkgs = build_patches_for_output(out_path, engine=cfg.auto_build_patch)
                         for p in pkgs:
                             self._log(f"[补丁包] 已自动生成便携补丁包: {p}")
                     self._log(f"[完成] 译文已保存: {out_path}（累计 {changed:,} 条，耗时 {elapsed:.1f}s）")
-                    self._set_progress(100.0, f"翻译完成！累计 {changed:,} 条，耗时 {elapsed:.1f}s")
+                    self._set_progress(100, "完成 · " + counts)
                     if on_complete_cb is not None:
                         self.root.after(0, lambda p=out_path: on_complete_cb(p))
-                    else:
-                        self.root.after(
-                            0,
-                            lambda: messagebox.showinfo(
-                                "翻译完成",
-                                f"已翻译 {changed:,} 条，耗时 {elapsed:.1f} 秒。\n输出位置：{out_path}\n\n现在可在「游戏汉化」直接安装中文补丁，或将译文导入 MTool 使用！",
-                            ),
-                        )
+
             except Exception as e:
                 self._log(f"[翻译失败] {e}")
-                self._set_progress(0.0, f"出错: {e}")
+                self._set_progress(-1, "已取消，请检查当前阶段" if self.cancel_event.is_set() else f"出错: {e}")
+                if self.cancel_event.is_set():
+                    return
                 self.root.after(0, lambda err=str(e): messagebox.showerror("翻译出错", err))
             finally:
                 self._set_busy(False)
@@ -1880,52 +2372,16 @@ class TranslatorApp:
         if not game_dir or not os.path.isdir(game_dir):
             messagebox.showwarning("提示", "请先选择有效的游戏根目录。")
             return
-        try:
-            json_path = pick_latest_translated_json()
-        except Exception as e:
-            self._log(f"[安装补丁失败] {e}")
-            messagebox.showerror("补丁安装失败", str(e))
+        json_path = self._translation(game_dir)
+        if not json_path or not self._confirm_plugins(game_dir):
             return
-
-        chk = check_translation_match_and_completeness(json_path, game_dir)
-        if chk["name_mismatch"]:
-            ans = messagebox.askyesnocancel(
-                "译文与游戏名可能不匹配",
-                f"当前最新译文文件为：{chk['json_name']}\n"
-                f"目标游戏目录为：{chk['game_label']}\n\n"
-                "两者名称不一致，可能是上一款游戏的译文！\n"
-                "• 点击「是」：仍使用该译文继续安装\n"
-                "• 点击「否」：手动选择正确的 .zh.json 文件\n"
-                "• 点击「取消」：中止安装",
-            )
-            if ans is None:
-                return
-            if ans is False:
-                picked = filedialog.askopenfilename(
-                    title="选择该游戏对应的译文 .zh.json",
-                    initialdir=OUTPUT_DIR if os.path.isdir(OUTPUT_DIR) else ROOT,
-                    filetypes=[("JSON 译文文件", "*.json"), ("所有文件", "*.*")],
-                )
-                if not picked:
-                    return
-                json_path = picked
-                chk = check_translation_match_and_completeness(json_path, game_dir)
-
-        if chk["incomplete"]:
-            if not messagebox.askyesno(
-                "检测到半成品译文",
-                f"译文文件 {chk['json_name']} 上次是中途暂停的（已翻 {chk['translated_total']:,} / 总条目 {chk['total_entries']:,}）。\n\n"
-                "建议先点「开始翻译」续跑翻完；确定现在就安装这份半成品补丁吗？",
-            ):
-                return
-
         install_unity_rt = self.unity_auto_rt_var.get()
         dm_mode = DEMOSAIC_KEY_BY_LABEL.get(self.unity_demosaic_var.get(), "none")
         ins_mode = UNITY_INSPECTOR_KEY_BY_LABEL.get(self.unity_inspector_var.get(), "none")
         want_cb = self.include_cheat_box_var.get()
         self.cancel_event.clear()
         self._set_busy(True, "deploy")
-        self._set_progress(0.0, "正在安装中文补丁（如为 Unity 首次安装会自动通过 33Turbo 静默拉取并校验 BepInEx + XUnity）...")
+        self._set_progress(0.0, "正在安装中文补丁 · " + os.path.basename(game_dir))
 
         def _worker():
             try:
@@ -1950,15 +2406,11 @@ class TranslatorApp:
                     if ("IL2CPP" in msg and "已安装 BepInEx" in msg)
                     else ""
                 )
-                self.root.after(
-                    0,
-                    lambda m=msg, tip=il2cpp_tip: messagebox.showinfo(
-                        "补丁安装成功", f"{m}{tip}\n\n直接启动游戏即可体验中文版！"
-                    ),
-                )
+                if il2cpp_tip:
+                    self._log(il2cpp_tip)
             except Exception as e:
                 self._log(f"[安装补丁失败] {e}")
-                self._set_progress(0.0, f"补丁安装失败: {e}")
+                self._set_progress(-1, "安装已取消" if self.cancel_event.is_set() else f"补丁安装失败: {e}")
                 if not self.cancel_event.is_set():
                     self.root.after(0, lambda err=str(e): messagebox.showerror("补丁安装失败", err))
             finally:
@@ -1993,7 +2445,7 @@ class TranslatorApp:
                 self._log(f"[Unity去码] {msg}")
                 self._set_progress(100.0, "Unity 去码配置已更新")
                 self.root.after(0, lambda: self._on_game_dir_changed())
-                self.root.after(0, lambda m=msg: messagebox.showinfo("Unity 去码配置完成", m))
+
             except Exception as e:
                 self._log(f"[Unity去码失败] {e}")
                 self._set_progress(0.0, f"去码配置失败: {e}")
@@ -2031,7 +2483,7 @@ class TranslatorApp:
                 self._log(f"[Unity检查器] {msg}")
                 self._set_progress(100.0, "Unity 检查器配置已更新")
                 self.root.after(0, lambda: self._on_game_dir_changed())
-                self.root.after(0, lambda m=msg: messagebox.showinfo("Unity 检查器配置完成", m))
+
             except Exception as e:
                 self._log(f"[Unity检查器失败] {e}")
                 self._set_progress(0.0, f"检查器配置失败: {e}")
@@ -2042,17 +2494,38 @@ class TranslatorApp:
 
         threading.Thread(target=_worker, daemon=True).start()
 
+    def _android_form(self, mode):
+        for key, panel in self._android_forms.items():
+            panel.pack_forget()
+        for i, button in enumerate((self.btn_patch_apk, self.btn_win_to_apk)):
+            button.configure(style="Primary.TButton" if mode == i else "TButton")
+        if mode in self._android_forms:
+            self._android_forms[mode].pack(fill="x")
+            return
+        frame = self._android_forms[mode] = ttk.Frame(self._android)
+        frame.pack(fill="x")
+        return frame
+
+    def _apk_status(self, parent):
+        signer = Path(ROOT, "20_env", "apk_keystore", "local_apk_signer.json")
+        label = ("本地签名 " + sha256_file_short(str(signer), 10)) if signer.is_file() else "首次打包将生成本地签名"
+        ttk.Label(parent, text=label + "   ·   更换签名可能需要卸载原包，请先备份存档", style="Sub.TLabel").pack(anchor="w")
+
+    def _apk_done(self, path, msg):
+        self._log(f"打包完成 {path}  {msg}")
+        self._last_apk = path
+        self._set_progress(100, "已保存 " + path)
+
     def _open_apk_patch_dialog(self):
         if self.is_busy:
             return
-        win = tk.Toplevel(self.root)
-        win.title("注入译文到 APK（一期：Ren'Py / WebView）")
-        win.transient(self.root)
-        win.grab_set()
-        style_dark_toplevel(win)
+        win = self._android_form(0)
+        if win is None:
+            return
+        cancel = threading.Event()
 
         wrap_w = min(660, max(500, win.winfo_screenwidth() - 180))
-        frm = ttk.Frame(win, padding=14)
+        frm = ttk.Frame(win, padding=0)
         frm.pack(fill=tk.BOTH, expand=True)
 
         btns = ttk.Frame(frm)
@@ -2097,7 +2570,8 @@ class TranslatorApp:
                 dlg_state["apk_path"] = path
                 dlg_state["apk_title"] = res.game_title
                 prefix = "[支持] " if res.engine != "unsupported" else "[暂不支持] "
-                info_var.set(prefix + res.summary)
+                info_var.set(prefix + res.summary + f"   ·   {os.path.getsize(path)/2**20:.1f} MiB")
+                dlg_state["supported"] = res.engine != "unsupported"
                 if not out_var.get().strip():
                     stem, ext = os.path.splitext(os.path.abspath(path))
                     out_var.set(f"{stem}_zh_signed{ext or '.apk'}")
@@ -2115,15 +2589,22 @@ class TranslatorApp:
 
         def _browse_apk():
             p = filedialog.askopenfilename(
-                parent=win,
+                parent=self.root,
                 title="选择要注入中文补丁的游戏 APK",
                 filetypes=[("Android 安装包", "*.apk"), ("所有文件", "*.*")],
             )
             if p:
                 apk_var.set(p)
-                stem, ext = os.path.splitext(os.path.abspath(p))
-                out_var.set(f"{stem}_zh_signed{ext or '.apk'}")
-                _update_apk_info(p)
+
+
+        def source_changed(*_):
+            path = apk_var.get().strip()
+            dlg_state["supported"] = False
+            out_var.set("")
+            json_var.set("")
+            dlg_state["auto_json"] = ""
+            win.after(280, lambda: _update_apk_info(path) if path == apk_var.get().strip() and not dlg_state["busy"] else None)
+        apk_var.trace_add("write", source_changed)
 
         btn_b_apk = ttk.Button(row1, text="浏览...", command=_browse_apk)
         btn_b_apk.pack(side=tk.LEFT)
@@ -2138,7 +2619,7 @@ class TranslatorApp:
 
         def _browse_json():
             p = filedialog.askopenfilename(
-                parent=win,
+                parent=self.root,
                 title="选择已翻译的 .zh.json 文件",
                 initialdir=OUTPUT_DIR if os.path.isdir(OUTPUT_DIR) else ROOT,
                 filetypes=[("JSON 文件", "*.json"), ("所有文件", "*.*")],
@@ -2167,7 +2648,7 @@ class TranslatorApp:
         def _browse_out():
             cur = out_var.get().strip()
             p = filedialog.asksaveasfilename(
-                parent=win,
+                parent=self.root,
                 title="保存已签名的中文 APK",
                 initialdir=os.path.dirname(cur) if cur else OUTPUT_DIR,
                 initialfile=os.path.basename(cur) if cur else "game_zh_signed.apk",
@@ -2180,7 +2661,7 @@ class TranslatorApp:
         btn_b_out = ttk.Button(row3, text="另存为...", command=_browse_out)
         btn_b_out.pack(side=tk.LEFT)
 
-        cheat_var = tk.BooleanVar(value=self.include_cheat_box_var.get())
+        cheat_var = tk.BooleanVar(value=False)
         chk_apk_cb = ttk.Checkbutton(
             frm,
             text="附带 RPG 数据修改箱（Ren'Py / WebView 右上角「改」呼出，默认关闭）",
@@ -2188,14 +2669,7 @@ class TranslatorApp:
         )
         chk_apk_cb.pack(anchor=tk.W, pady=(0, 8))
 
-        note_txt = (
-            "说明：一期支持 Ren'Py 与 RPG Maker MV/MZ / Tyrano / Twine HTML5 WebView APK；"
-            "安卓端自动使用手机系统默认字体（零外挂字库、零 Java 依赖），采用纯 Python 4K 对齐与 v1+v2 双签名。"
-            "首次安装请先卸载原版 APK（注意提前备份存档）；同一台电脑后续热更新重打可直接覆盖安装。"
-        )
-        ttk.Label(frm, text=note_txt, style="Sub.TLabel", wraplength=wrap_w, justify=tk.LEFT).pack(
-            anchor=tk.W, pady=(0, 10)
-        )
+        self._apk_status(frm)
 
         prog_var = tk.DoubleVar(value=0.0)
         prog_bar = ttk.Progressbar(frm, variable=prog_var, maximum=100.0)
@@ -2216,15 +2690,29 @@ class TranslatorApp:
             if dlg_state["busy"]:
                 return
             ap = apk_var.get().strip()
+            _update_apk_info(ap)
+            if self.is_busy or not dlg_state.get("supported") or ap != dlg_state.get("apk_path"):
+                st_var.set("请先选择受支持的 APK")
+                return
             jp = json_var.get().strip()
             op = out_var.get().strip()
             if not ap or not os.path.isfile(ap):
-                messagebox.showwarning("提示", "请先选择有效的源 APK 文件。", parent=win)
+                messagebox.showwarning("提示", "请先选择有效的源 APK 文件。", parent=self.root)
                 return
             if not jp or not os.path.isfile(jp):
-                messagebox.showwarning("提示", "请先选择有效的已翻译 .zh.json 文件。", parent=win)
+                messagebox.showwarning("提示", "请先选择有效的已翻译 .zh.json 文件。", parent=self.root)
                 return
-            _update_apk_info(ap)
+            if not op.lower().endswith(".apk") or project_key(op) in (project_key(ap),project_key(jp)):
+                messagebox.showerror("输出文件无效", "请另选 APK 输出路径，不能覆盖源文件。", parent=self.root)
+                return
+            if os.path.isfile(op) and not messagebox.askyesno("确认替换", op + "\n覆盖已有文件？", default="no", parent=self.root):
+                return
+            try:
+                data = read_dictionary(jp)
+                self._log(f"APK 注入预检 · 共 {len(data)} 条 · 变化 {sum(k != v for k,v in data.items())} 条")
+            except Exception as exc:
+                messagebox.showerror("译文无效", str(exc), parent=self.root)
+                return
             cached_title = dlg_state["apk_title"] if ap == dlg_state["apk_path"] else None
             match_ok, match_warn = check_apk_json_match(ap, jp, apk_title=cached_title)
             if not match_ok:
@@ -2233,13 +2721,16 @@ class TranslatorApp:
                     match_warn + "\n\n确定仍要强行注入这份译文吗？",
                     icon="warning",
                     default="no",
-                    parent=win,
+                    parent=self.root,
                 ):
                     return
             dlg_state["busy"] = True
-            self.cancel_event.clear()
-            for b in (btn_run, btn_b_apk, btn_b_json, btn_b_out):
-                b.configure(state=tk.DISABLED)
+            cancel.clear()
+            self._apk_cancel = cancel
+            self._set_busy(True, "apk")
+            self.status_var.set("正在打包 APK…")
+            freeze(frm, True)
+            enable(stop, True)
             prog_var.set(0.0)
             st_var.set("正在准备注入并签名...")
 
@@ -2253,35 +2744,35 @@ class TranslatorApp:
                         out_apk_path=op or None,
                         log_cb=self._log,
                         progress_cb=lambda frac, txt: _safe_ui(
-                            lambda f=frac, t=txt: (prog_var.set(f * 100.0), st_var.set(t))
+                            lambda f=frac, t=txt: (prog_var.set(f * 100.0), st_var.set(t), self._set_progress(f * 100, t))
                         ),
-                        cancel_event=self.cancel_event,
+                        cancel_event=cancel,
                         include_cheat_box=want_cb,
                     )
 
                     def _done_ok():
                         dlg_state["busy"] = False
-                        for b in (btn_run, btn_b_apk, btn_b_json, btn_b_out):
-                            b.configure(state=tk.NORMAL)
+                        freeze(frm, False)
+                        self._set_busy(False)
                         prog_var.set(100.0)
                         st_var.set(f"完成：{os.path.basename(saved_apk)}")
-                        messagebox.showinfo(
-                            "APK 注入与签名完成",
-                            msg + "\n\n【安装提示】\n• 首次安装需先卸载原版 APK（请提前备份存档）；\n• 后续在同一台电脑更新译文重打可直接覆盖安装不丢存档。",
-                            parent=win,
-                        )
+                        self._apk_done(saved_apk, msg)
 
                     _safe_ui(_done_ok)
                 except Exception as exc:
-                    err_s = str(exc)
+                    err_s = str(exc) or type(exc).__name__
                     self._log(f"[APK注入失败] {err_s}")
 
                     def _done_err():
                         dlg_state["busy"] = False
-                        for b in (btn_run, btn_b_apk, btn_b_json, btn_b_out):
-                            b.configure(state=tk.NORMAL)
+                        freeze(frm, False)
+                        self._set_busy(False)
                         st_var.set(f"失败：{err_s.splitlines()[0]}")
-                        messagebox.showerror("APK 注入失败", err_s, parent=win)
+                        if cancel.is_set():
+                            st_var.set("已取消")
+                            self.status_var.set("打包已取消")
+                            return
+                        messagebox.showerror("APK 注入失败", err_s, parent=self.root)
 
                     _safe_ui(_done_err)
 
@@ -2289,45 +2780,23 @@ class TranslatorApp:
 
         def _close():
             if dlg_state["busy"]:
-                self.cancel_event.set()
-            win.destroy()
-
-        win.protocol("WM_DELETE_WINDOW", _close)
-
-        def _refit_apk(*_args):
-            try:
-                if win.winfo_exists():
-                    self._fit_dialog_window(win, min_w=680, min_h=380, grow_only=True)
-            except Exception:
-                pass
-
-        info_var.trace_add("write", _refit_apk)
-        match_warn_var.trace_add("write", _refit_apk)
-        st_var.trace_add("write", _refit_apk)
-
+                cancel.set()
+                st_var.set("正在取消，等待临时文件清理完成…")
         btn_run = ttk.Button(btns, text="开始注入并签名", style="Primary.TButton", command=_start_patch)
         btn_run.pack(side=tk.LEFT)
-        ttk.Button(btns, text="关闭", command=_close).pack(side=tk.RIGHT)
-        self._fit_dialog_window(win, min_w=680, min_h=380)
+        stop = ttk.Button(btns, text="取消任务", command=_close, state="disabled")
+        stop.pack(side=tk.RIGHT)
+        ttk.Button(btns, text="定位输出", command=lambda: _open_path(os.path.dirname(out_var.get()) or OUTPUT_DIR)).pack(side=tk.RIGHT, padx=6)
 
     def _open_win_to_apk_dialog(self):
         if self.is_busy:
             return
-        if not messagebox.askokcancel(
-            "实验性功能提示 — Win 版转 APK",
-            WIN_TO_APK_EXPERIMENTAL_NOTICE,
-            parent=self.root,
-        ):
+        win = self._android_form(1)
+        if win is None:
             return
 
-        win = tk.Toplevel(self.root)
-        win.title("Win 版转 APK（实验性 · 仅第一梯队 HTML5 系）")
-        win.transient(self.root)
-        win.grab_set()
-        style_dark_toplevel(win)
-
         wrap_w = min(680, max(520, win.winfo_screenwidth() - 180))
-        frm = ttk.Frame(win, padding=14)
+        frm = ttk.Frame(win, padding=0)
         frm.pack(fill=tk.BOTH, expand=True)
 
         btns = ttk.Frame(frm)
@@ -2344,6 +2813,7 @@ class TranslatorApp:
             justify=tk.LEFT,
         ).pack(anchor=tk.W, pady=(0, 10))
 
+        self._apk_status(frm)
         game_var = tk.StringVar(value=self.game_dir_var.get().strip())
         info_var = tk.StringVar(value="请选择第一梯队 Windows 游戏根目录")
         json_var = tk.StringVar(value="")
@@ -2355,6 +2825,7 @@ class TranslatorApp:
         dlg_state = {"busy": False, "job": None, "generation": 0, "auto": ""}
         cancel = threading.Event()
 
+        self._win_game_var = game_var
         def _mode_changed(*_):
             manual = mode.get() == "指定文件"
             patch_box.configure(state="normal" if manual else "readonly")
@@ -2420,7 +2891,7 @@ class TranslatorApp:
         ttk.Entry(row1, textvariable=game_var).pack(side=tk.LEFT, fill=tk.X, expand=True, padx=6)
 
         def _browse_game():
-            d = filedialog.askdirectory(parent=win, title="选择第一梯队 Windows 游戏根目录")
+            d = filedialog.askdirectory(parent=self.root, title="选择第一梯队 Windows 游戏根目录")
             if d:
                 game_var.set(d)
 
@@ -2448,7 +2919,7 @@ class TranslatorApp:
 
         def _browse_json():
             p = filedialog.askopenfilename(
-                parent=win,
+                parent=self.root,
                 title="选择可选的已翻译 .zh.json 或 zh_patch_data.js",
                 initialdir=OUTPUT_DIR if os.path.isdir(OUTPUT_DIR) else ROOT,
                 filetypes=[("译文 JSON / JS", "*.json;*.js"), ("所有文件", "*.*")],
@@ -2473,7 +2944,7 @@ class TranslatorApp:
 
         def _browse_icon():
             p = filedialog.askopenfilename(
-                parent=win,
+                parent=self.root,
                 title="选择自定义图标 (PNG，可选)",
                 filetypes=[("PNG 图片", "*.png")],
             )
@@ -2491,7 +2962,7 @@ class TranslatorApp:
         def _browse_out():
             cur = out_var.get().strip()
             p = filedialog.asksaveasfilename(
-                parent=win,
+                parent=self.root,
                 title="另存为独立 APK",
                 initialdir=os.path.dirname(cur) if cur and os.path.isdir(os.path.dirname(cur)) else OUTPUT_DIR,
                 initialfile=os.path.basename(cur) if cur else "webgame_android_exp.apk",
@@ -2511,7 +2982,7 @@ class TranslatorApp:
 
         def _browse_tpl():
             p = filedialog.askopenfilename(
-                parent=win,
+                parent=self.root,
                 title="选择本地 lgt_webview_shell.apk 模板（留空自动下载缓存）",
                 filetypes=[("壳模板 APK", "*.apk")],
             )
@@ -2521,9 +2992,19 @@ class TranslatorApp:
         btn_b_tpl = ttk.Button(row5, text="浏览...", command=_browse_tpl)
         btn_b_tpl.pack(side=tk.LEFT)
 
+        row3.pack_forget()
+        row5.pack_forget()
+        def advanced():
+            if row3.winfo_manager():
+                row3.pack_forget()
+                row5.pack_forget()
+            else:
+                row3.pack(fill="x", before=row4, pady=4)
+                row5.pack(fill="x", after=row4, pady=4)
+        ttk.Button(frm, text="高级设置 · 名称、图标、壳模板", command=advanced).pack(anchor="w", pady=4)
         row6 = ttk.Frame(frm)
         row6.pack(fill=tk.X, pady=(0, 6))
-        cheat_var = tk.BooleanVar(value=self.include_cheat_box_var.get())
+        cheat_var = tk.BooleanVar(value=False)
         ttk.Checkbutton(
             row6,
             text="附带 RPG 数据修改箱（MV/MZ/Twine 游戏内右上角「改」呼出，默认关闭）",
@@ -2560,10 +3041,10 @@ class TranslatorApp:
                 return
             gd = game_var.get().strip()
             if not gd or not os.path.isdir(gd):
-                messagebox.showwarning("提示", "请先选择有效的 Windows 游戏根目录。", parent=win)
+                messagebox.showwarning("提示", "请先选择有效的 Windows 游戏根目录。", parent=self.root)
                 return
             if mode.get() == "指定文件" and not os.path.isfile(json_var.get().strip()):
-                messagebox.showwarning("译文不可用", "请选择有效的译文文件，或切换到自动继承 / 不含译文。", parent=win)
+                messagebox.showwarning("译文不可用", "请选择有效的译文文件，或切换到自动继承 / 不含译文。", parent=self.root)
                 return
             if mode.get() == "指定文件":
                 match_ok, match_warn = check_target_json_match(gd, json_var.get().strip())
@@ -2573,20 +3054,28 @@ class TranslatorApp:
                         match_warn + "\n\n确定仍要使用这份译文打包吗？",
                         icon="warning",
                         default="no",
-                        parent=win,
+                        parent=self.root,
                     ):
                         return
             if mode.get() == "自动继承" and not dlg_state["auto"]:
-                if not messagebox.askokcancel("自动继承", "尚未找到有效补丁。转换时将重新检查，若没有补丁则输出原文 APK。继续吗？", parent=win):
+                if not messagebox.askokcancel("自动继承", "尚未找到有效补丁。转换时将重新检查，若没有补丁则输出原文 APK。继续吗？", parent=self.root):
                     return
             if not out_var.get().strip():
                 _browse_out()
                 if not out_var.get().strip():
                     return
+            op = out_var.get().strip()
+            if self.is_busy or not op.lower().endswith(".apk") or project_key(op) in {project_key(x.get().strip()) for x in (tpl_var, json_var, icon_var)}:
+                st_var.set("请另选 APK 输出路径，不能覆盖输入文件。")
+                return
             if os.path.isfile(out_var.get().strip()):
-                if not messagebox.askyesno("确认替换", "验签成功后将替换已有 APK，继续吗？", parent=win):
+                if not messagebox.askyesno("确认替换", "验签成功后将替换已有 APK，继续吗？", parent=self.root):
                     return
             dlg_state["busy"] = True
+            self._apk_cancel = cancel
+            self._set_busy(True, "apk")
+            self.status_var.set("正在打包 APK…")
+            enable(stop, True)
             dlg_state["generation"] += 1
             if dlg_state["job"] is not None:
                 win.after_cancel(dlg_state["job"])
@@ -2598,6 +3087,8 @@ class TranslatorApp:
             saved_states = [(c, c.cget("state")) for c in fields]
             def _unlock():
                 dlg_state["busy"] = False
+                self._set_busy(False)
+                enable(stop, False)
                 for widget, state in saved_states:
                     widget.configure(state=state)
             for widget in fields:
@@ -2624,7 +3115,7 @@ class TranslatorApp:
                         template_apk_path=tp,
                         log_cb=self._log,
                         progress_cb=lambda frac, txt: _safe_ui(
-                            lambda f=frac, t=txt: (prog_var.set(f * 100.0), st_var.set(t))
+                            lambda f=frac, t=txt: (prog_var.set(f * 100.0), st_var.set(t), self._set_progress(f * 100, t))
                         ),
                         cancel_event=cancel,
                         auto_detect_patch=auto_detect,
@@ -2635,7 +3126,7 @@ class TranslatorApp:
                         _unlock()
                         prog_var.set(100.0)
                         st_var.set(f"完成：{os.path.basename(saved_apk)}")
-                        messagebox.showinfo("转换完成（实验性）", msg, parent=win)
+                        self._apk_done(saved_apk, msg)
 
                     _safe_ui(_ok)
                 except Exception as exc:
@@ -2645,10 +3136,11 @@ class TranslatorApp:
                     def _err():
                         _unlock()
                         if cancel.is_set():
-                            win.destroy()
+                            st_var.set("已取消")
+                            self.status_var.set("打包已取消")
                             return
                         st_var.set(f"失败：{err_s.splitlines()[0]}")
-                        messagebox.showerror("转换失败", err_s, parent=win)
+                        messagebox.showerror("转换失败", err_s, parent=self.root)
 
                     _safe_ui(_err)
 
@@ -2659,26 +3151,15 @@ class TranslatorApp:
                 cancel.set()
                 st_var.set("正在取消，等待临时文件清理完成…")
                 return
-            win.destroy()
-
-        win.protocol("WM_DELETE_WINDOW", _close)
-
-        def _refit_win(*_args):
-            try:
-                if win.winfo_exists():
-                    self._fit_dialog_window(win, min_w=700, min_h=470, grow_only=True)
-            except Exception:
-                pass
-
-        info_var.trace_add("write", _refit_win)
-        st_var.trace_add("write", _refit_win)
 
         btn_run = ttk.Button(btns, text="开始转换并签名 APK", style="Primary.TButton", command=_start_convert)
         btn_run.pack(side=tk.LEFT)
-        ttk.Button(btns, text="关闭", command=_close).pack(side=tk.RIGHT)
+        stop = ttk.Button(btns, text="取消任务", command=_close, state="disabled")
+        stop.pack(side=tk.RIGHT)
+        ttk.Button(btns, text="定位输出", command=lambda: _open_path(os.path.dirname(out_var.get()) or OUTPUT_DIR)).pack(side=tk.RIGHT, padx=6)
         if game_var.get().strip():
             _game_changed()
-        self._fit_dialog_window(win, min_w=700, min_h=470)
+
 
     def _open_rpgm_save_editor_dialog(self):
         win = tk.Toplevel(self.root)
@@ -2700,7 +3181,7 @@ class TranslatorApp:
         top = ttk.Frame(frm)
         top.pack(fill=tk.X, pady=(0, 6))
         ttk.Label(top, text="存档文件:", width=9).pack(side=tk.LEFT)
-        save_cb = ttk.Combobox(top, textvariable=save_var)
+        save_cb = ttk.Combobox(top, textvariable=save_var, state="readonly")
         save_cb.pack(side=tk.LEFT, fill=tk.X, expand=True, padx=6)
 
         gd = self.game_dir_var.get().strip()
@@ -2750,8 +3231,36 @@ class TranslatorApp:
             ttk.Label(grid, text=pl).grid(row=r, column=c, sticky=tk.W, padx=(4, 2), pady=3)
             ttk.Entry(grid, textvariable=pplus_vars[idx], width=10).grid(row=r, column=c + 1, sticky=tk.W, padx=(0, 8), pady=3)
 
+        def remember_actor():
+            active = state.get("actor")
+            if active and state.get("actor_dirty"):
+                numbers = [int(v.get()) for v in stat_vars.values()]
+                if min(numbers) < 0 or numbers[0] < 1:
+                    raise ValueError("等级至少为 1，经验和生命、魔力不能为负数")
+                set_save_actor_stats(state["data"], int(active.split()[0][1:]), level=numbers[0],
+                    exp=numbers[1], hp=numbers[2], mp=numbers[3], param_plus=[int(v.get()) for v in pplus_vars])
+                state["actor_dirty"] = False
+
+        def dirty(kind):
+            if state.get("loading") or not state["data"]:
+                return
+            state["dirty"] = True
+            if kind == "角色":
+                state["actor_dirty"] = True
+            state.setdefault("changed",set()).add(kind)
+            st_var.set("未保存 · " + "、".join(sorted(state["changed"])))
+
+        def discard():
+            return not state.get("dirty") or messagebox.askyesno("未保存的修改","放弃本次存档修改？",parent=win,default="no")
+
         def _sync_actor_to_ui(*_args):
             if not state["data"]:
+                return
+            try:
+                remember_actor()
+            except Exception as exc:
+                actor_var.set(state["actor"])
+                messagebox.showerror("角色数值无效",str(exc),parent=win)
                 return
             sel = actor_var.get()
             if not sel.startswith("#"):
@@ -2759,10 +3268,12 @@ class TranslatorApp:
             try:
                 aid = int(sel.split(" ", 1)[0][1:])
             except ValueError:
+
                 return
             snap = extract_save_summary(state["data"])
             for ac in snap["actors"]:
                 if ac["id"] == aid:
+                    state.update(actor=sel, loading=True)
                     stat_vars["level"].set(str(ac["level"]))
                     stat_vars["hp"].set(str(ac["hp"]))
                     stat_vars["mp"].set(str(ac["mp"]))
@@ -2770,6 +3281,7 @@ class TranslatorApp:
                     stat_vars["exp"].set(str(ac["exp_map"].get(cid, 0)))
                     for i in range(8):
                         pplus_vars[i].set(str(ac["param_plus"][i]))
+                    state["loading"] = False
                     break
 
         actor_cb.bind("<<ComboboxSelected>>", _sync_actor_to_ui)
@@ -2782,7 +3294,22 @@ class TranslatorApp:
         item_cnt_var = tk.StringVar(value="1")
         it_top = ttk.Frame(tab_item)
         it_top.pack(fill=tk.X, pady=(0, 6))
-        ttk.Combobox(it_top, textvariable=item_cat_var, values=("items", "weapons", "armors"), state="readonly", width=10).pack(side=tk.LEFT)
+        item_category = ttk.Combobox(it_top, textvariable=item_cat_var, values=("items", "weapons", "armors"), state="readonly", width=10)
+        item_category.pack(side=tk.LEFT)
+        def change_category(*_):
+            old = state.get("category","items")
+            if "物品" in state.get("pending",set()):
+                if not messagebox.askyesno("切换分类","放弃当前未应用的物品输入？",default="no",parent=win):
+                    item_cat_var.set(old)
+                    return
+                state["pending"].discard("物品")
+            state["category"] = item_cat_var.get()
+            state["loading"] = True
+            item_id_var.set("")
+            item_cnt_var.set("")
+            state["loading"] = False
+            _refresh_items()
+        item_category.bind("<<ComboboxSelected>>",change_category)
         ttk.Entry(it_top, textvariable=item_q_var, width=22).pack(side=tk.LEFT, padx=6)
         item_lb = tk.Listbox(tab_item, height=10)
         item_lb.pack(fill=tk.BOTH, expand=True, pady=(0, 6))
@@ -2806,11 +3333,13 @@ class TranslatorApp:
             all_ids = sorted(set(bag.keys()) | set(ntbl.keys()))
             for iid in all_ids:
                 nm = ntbl.get(iid, "")
-                if q and str(iid) not in q and q not in nm.lower():
+                if q and q not in str(iid) and q not in nm.lower():
                     continue
                 cnt = bag.get(iid, 0)
                 if cnt or nm or q:
                     item_lb.insert(tk.END, f"#{iid} {nm or '(未命名)'} = {cnt}")
+                    if (cat, iid) in state.get("edited",set()):
+                        item_lb.itemconfigure(tk.END, foreground="#E9C47D")
 
         def _pick_item(_ev=None):
             sel = item_lb.curselection()
@@ -2819,14 +3348,22 @@ class TranslatorApp:
             line = item_lb.get(sel[0])
             iid = line.split(" ", 1)[0].lstrip("#")
             cnt = line.rsplit("=", 1)[-1].strip()
+            if "物品" in state["pending"] and not messagebox.askyesno("未应用修改","放弃当前物品输入？",default="no",parent=win):
+                return
+            state["pending"].discard("物品")
+            state["loading"] = True
             item_id_var.set(iid)
             item_cnt_var.set(cnt)
+            state["loading"] = False
 
         def _apply_item():
             if not state["data"]:
                 return
             try:
                 set_save_item_count(state["data"], item_cat_var.get(), int(item_id_var.get()), int(item_cnt_var.get()))
+                state["edited"].add((item_cat_var.get(), int(item_id_var.get())))
+                dirty("物品")
+                state["pending"].discard("物品")
                 _refresh_items()
                 st_var.set("已暂存物品数量修改（点击「保存修改」写入存档）")
             except Exception as exc:
@@ -2861,25 +3398,35 @@ class TranslatorApp:
             snap = extract_save_summary(state["data"])
             ntbl = state["names"].get("switches", {})
             all_ids = sorted(set(snap["switches"].keys()) | set(ntbl.keys()))
-            for sid in all_ids[:400]:
+            for sid in all_ids:
                 nm = ntbl.get(sid, "")
-                if q and str(sid) not in q and q not in nm.lower():
+                if q and q not in str(sid) and q not in nm.lower():
                     continue
                 sw_lb.insert(tk.END, f"#{sid} {nm or '(未命名开关)'} = {'ON' if snap['switches'].get(sid) else 'OFF'}")
+                if ("switches", sid) in state.get("edited",set()):
+                    sw_lb.itemconfigure(tk.END, foreground="#E9C47D")
 
         def _pick_sw(_ev=None):
             sel = sw_lb.curselection()
             if not sel:
                 return
             line = sw_lb.get(sel[0])
+            if "开关" in state["pending"] and not messagebox.askyesno("未应用修改","放弃当前开关输入？",default="no",parent=win):
+                return
+            state["pending"].discard("开关")
+            state["loading"] = True
             sw_id_var.set(line.split(" ", 1)[0].lstrip("#"))
             sw_val_var.set(line.endswith("= ON"))
+            state["loading"] = False
 
         def _apply_sw():
             if not state["data"]:
                 return
             try:
                 set_save_switch(state["data"], int(sw_id_var.get()), sw_val_var.get())
+                state["edited"].add(("switches", int(sw_id_var.get())))
+                dirty("开关")
+                state["pending"].discard("开关")
                 _refresh_sw()
                 st_var.set("已暂存开关修改（点击「保存修改」写入存档）")
             except Exception as exc:
@@ -2915,19 +3462,26 @@ class TranslatorApp:
             snap = extract_save_summary(state["data"])
             ntbl = state["names"].get("variables", {})
             all_ids = sorted(set(snap["variables"].keys()) | set(ntbl.keys()))
-            for vid in all_ids[:400]:
+            for vid in all_ids:
                 nm = ntbl.get(vid, "")
-                if q and str(vid) not in q and q not in nm.lower():
+                if q and q not in str(vid) and q not in nm.lower():
                     continue
                 vr_lb.insert(tk.END, f"#{vid} {nm or '(未命名变量)'} = {snap['variables'].get(vid, 0)}")
+                if ("variables", vid) in state.get("edited",set()):
+                    vr_lb.itemconfigure(tk.END, foreground="#E9C47D")
 
         def _pick_vr(_ev=None):
             sel = vr_lb.curselection()
             if not sel:
                 return
             line = vr_lb.get(sel[0])
+            if "变量" in state["pending"] and not messagebox.askyesno("未应用修改","放弃当前变量输入？",default="no",parent=win):
+                return
+            state["pending"].discard("变量")
+            state["loading"] = True
             vr_id_var.set(line.split(" ", 1)[0].lstrip("#"))
-            vr_val_var.set(line.rsplit("=", 1)[-1].strip())
+            vr_val_var.set(str(extract_save_summary(state["data"])["variables"].get(int(vr_id_var.get()),0)))
+            state["loading"] = False
 
         def _apply_vr():
             if not state["data"]:
@@ -2941,7 +3495,13 @@ class TranslatorApp:
                 except ValueError:
                     val = raw_s
             try:
+                import math
+                if isinstance(val,float) and not math.isfinite(val):
+                    raise ValueError("请输入有限数字")
                 set_save_variable(state["data"], int(vr_id_var.get()), val)
+                state["edited"].add(("variables", int(vr_id_var.get())))
+                dirty("变量")
+                state["pending"].discard("变量")
                 _refresh_vr()
                 st_var.set("已暂存变量修改（点击「保存修改」写入存档）")
             except Exception as exc:
@@ -2951,8 +3511,21 @@ class TranslatorApp:
         ttk.Button(vr_top, text="筛选", command=_refresh_vr).pack(side=tk.LEFT)
         ttk.Button(vr_ed, text="应用", style="Secondary.TButton", command=_apply_vr).pack(side=tk.LEFT, padx=6)
 
+        def pending(kind):
+            if not state.get("loading") and state["data"]:
+                state["pending"].add(kind)
+                dirty(kind)
+        for kind, var in (("物品",item_cnt_var),("开关",sw_val_var),("变量",vr_val_var)):
+            var.trace_add("write", lambda *_, k=kind: pending(k))
+        for var in (*stat_vars.values(), *pplus_vars):
+            var.trace_add("write", lambda *_: dirty("角色"))
+        gold_var.trace_add("write", lambda *_: dirty("金币"))
+
         def _load_selected():
             p = save_var.get().strip()
+            if not discard():
+                save_var.set(state["path"])
+                return
             if not p or not os.path.isfile(p):
                 messagebox.showwarning("提示", "请选择有效的存档文件。", parent=win)
                 return
@@ -2960,6 +3533,12 @@ class TranslatorApp:
                 fmt, data = load_rpgm_save(p)
                 names = load_rpgm_name_tables(p)
                 state.update(path=p, fmt=fmt, data=data, names=names)
+                state.update(actor="", actor_dirty=False, dirty=False, loading=True, pending=set(), changed=set(),edited=set(),
+                             stamp=sha256_file_short(p, 16))
+                actor_var.set("")
+                for var in (item_id_var,item_cnt_var,sw_id_var,vr_id_var,vr_val_var):
+                    var.set("")
+                sw_val_var.set(False)
                 snap = extract_save_summary(data)
                 gold_var.set(str(snap["gold"]))
                 ac_labels = [
@@ -2973,8 +3552,11 @@ class TranslatorApp:
                 _refresh_items()
                 _refresh_sw()
                 _refresh_vr()
+                state["loading"] = False
                 st_var.set(f"已读取存档 [{fmt}]：{os.path.basename(p)}（角色 {len(ac_labels)} 名）")
             except Exception as exc:
+                save_var.set(state["path"])
+                state["loading"] = False
                 messagebox.showerror("读取失败", str(exc), parent=win)
 
         def _browse_save():
@@ -2993,30 +3575,41 @@ class TranslatorApp:
                 messagebox.showwarning("提示", "请先读取一个存档文件。", parent=win)
                 return
             try:
+                p = state["path"]
+                if p != save_var.get() or state["stamp"] != sha256_file_short(p,16):
+                    raise ValueError("存档已变化，请重新读取")
+                if int(gold_var.get()) < 0:
+                    raise ValueError("金币不能为负数")
+                for kind, apply in (("物品",_apply_item),("开关",_apply_sw),("变量",_apply_vr)):
+                    if kind in state["pending"]:
+                        apply()
+                        if kind in state["pending"]:
+                            return
+                remember_actor()
                 set_save_gold(state["data"], int(gold_var.get()))
-                if actor_var.get().startswith("#"):
-                    aid = int(actor_var.get().split(" ", 1)[0][1:])
-                    set_save_actor_stats(
-                        state["data"],
-                        aid,
-                        level=int(stat_vars["level"].get()),
-                        exp=int(stat_vars["exp"].get()),
-                        hp=int(stat_vars["hp"].get()),
-                        mp=int(stat_vars["mp"].get()),
-                        param_plus=[int(v.get()) for v in pplus_vars],
-                    )
+                if not messagebox.askyesno("确认保存",p + "\n修改项目：" + "、".join(sorted(state["changed"])),parent=win):
+                    return
                 orig_bak, _last_bak = save_rpgm_save(state["path"], state["fmt"], state["data"])
                 st_var.set(f"已保存！原始备份：{os.path.basename(orig_bak)}")
-                messagebox.showinfo("保存成功", f"存档已原子写回：\n{state['path']}\n\n首次原始备份已保留：\n{orig_bak}", parent=win)
+                state.update(dirty=False,changed=set(),edited=set(),stamp=sha256_file_short(p,16))
+                _refresh_items()
+                _refresh_sw()
+                _refresh_vr()
             except Exception as exc:
                 messagebox.showerror("保存失败", str(exc), parent=win)
 
-        def _restore_orig():
-            p = save_var.get().strip() or state["path"]
-            if not p:
+        def _restore_orig(which="orig"):
+            p = state["path"]
+            if not p or p != save_var.get():
                 return
             try:
-                used = restore_rpgm_save_backup(p)
+                used = p + "." + which + ".bak"
+                if not messagebox.askyesno("还原存档",f"将覆盖当前存档并放弃未保存修改。\n{used} → {p}",parent=win,default="no"):
+                    return
+                load_rpgm_save(used)
+                shutil.copy2(used,p+".restore.tmp")
+                os.replace(p+".restore.tmp",p)
+                state["dirty"] = False
                 st_var.set(f"已从备份还原：{os.path.basename(used)}")
                 _load_selected()
             except Exception as exc:
@@ -3027,7 +3620,19 @@ class TranslatorApp:
 
         ttk.Button(btns, text="保存修改（自动备份 .bak）", style="Primary.TButton", command=_save_back).pack(side=tk.LEFT, padx=(0, 6))
         ttk.Button(btns, text="还原原始存档", style="Danger.TButton", command=_restore_orig).pack(side=tk.LEFT)
-        ttk.Button(btns, text="关闭", command=win.destroy).pack(side=tk.RIGHT)
+        def close_editor():
+            if not win.winfo_exists():
+                return True
+            if not discard():
+                return False
+            self._guards.remove(close_editor)
+            win.destroy()
+            return True
+        self._guards.append(close_editor)
+        win.protocol("WM_DELETE_WINDOW", close_editor)
+        save_cb.bind("<<ComboboxSelected>>",lambda e:_load_selected())
+        ttk.Button(btns, text="还原上次保存前",command=lambda:_restore_orig("last")).pack(side=tk.LEFT)
+        ttk.Button(btns, text="关闭", command=close_editor).pack(side=tk.RIGHT)
 
         if save_var.get().strip():
             _load_selected()
@@ -3067,9 +3672,13 @@ class TranslatorApp:
 
         saved = self._generic_loc_state
         init_dir = self.game_dir_var.get().strip() or saved.get("dir", "")
+        if project_key(init_dir) != project_key(saved.get("dir")):
+            saved.clear()
+        saved["dir"] = init_dir
+        epoch = [0]
         dir_var = tk.StringVar(value=init_dir)
         info_var = tk.StringVar(value="请选择游戏根目录或明文语言包目录")
-        excl_var = tk.StringVar(value=", ".join(DEFAULT_EXCLUDE_NAMES))
+        excl_var = tk.StringVar(value=saved.get("exclude", ", ".join(DEFAULT_EXCLUDE_NAMES)))
         zh_var = tk.StringVar(value=saved.get("zh_json", ""))
         map_var = tk.StringVar(value=saved.get("loc_map", ""))
         mode_var = tk.StringVar(value="zip")
@@ -3082,11 +3691,11 @@ class TranslatorApp:
                 info_var.set("请选择有效的游戏根目录或明文语言包目录")
                 return
             ex = [x.strip() for x in excl_var.get().split(",") if x.strip()]
-            res = inspect_generic_loc_dir(d, exclude_names=ex)
-            msg = res.summary
-            if res.warnings:
-                msg += "\n" + "；".join(res.warnings)
-            info_var.set(msg)
+            token = epoch[0]
+            def show(res):
+                info_var.set(res.summary + ("\n" + "；".join(res.warnings) if res.warnings else ""))
+            self._async(lambda: inspect_generic_loc_dir(d, exclude_names=ex), None, show,
+                        lambda: win.winfo_exists() and epoch[0] == token)
 
         r1 = ttk.Frame(frm)
         r1.pack(fill=tk.X, pady=(0, 4))
@@ -3177,8 +3786,8 @@ class TranslatorApp:
                 messagebox.showwarning("提示", "请先选择有效的游戏目录或语言包目录。", parent=win)
                 return None
             ex = [x.strip() for x in excl_var.get().split(",") if x.strip()]
-            try:
-                res = extract_generic_loc(d, exclude_names=ex, log_cb=self._log)
+            invalidate()
+            def extracted(res):
                 saved.update(
                     dir=d,
                     extracted_json=res.out_json_path,
@@ -3190,32 +3799,25 @@ class TranslatorApp:
                     f"提取完成：共 {res.extracted_count:,} 条去重文本（{res.record_count:,} 处位置）。"
                     "窗口已留在原处，可直接点击「2. 立即翻译」等待译文自动回传，或手动选入 .zh.json 后回填。"
                 )
-                if not silent_ok:
-                    messagebox.showinfo(
-                        "提取完成",
-                        f"已从 {res.files_scanned} 个文件提取 {res.extracted_count:,} 条原文。\n"
-                        f"原文 JSON：{res.out_json_path}\n位置映射表：{res.loc_map_path}\n\n"
-                        "本窗口将保持打开等待译文回传，您可直接点击「2. 立即翻译」。",
-                        parent=win,
-                    )
-                return res.out_json_path
-            except Exception as exc:
-                messagebox.showerror("提取失败", str(exc), parent=win)
-                return None
+                sync()
+            run(lambda: extract_generic_loc(d, exclude_names=ex, log_cb=self._log), extracted, "正在提取")
 
         def _do_translate_inplace():
             if self.is_busy:
                 messagebox.showinfo("提示", "当前已有任务在运行，请等待结束后再发起翻译。", parent=win)
                 return
             src_json = saved.get("extracted_json", "")
-            if not src_json or not os.path.isfile(src_json):
-                src_json = _do_extract(silent_ok=True) or ""
+
             if not src_json or not os.path.isfile(src_json):
                 return
             if not self._check_backend_ready():
+                win.lower()
                 return
 
+            token = epoch[0]
             def _on_translated(zh_path: str):
+                if token != epoch[0] or not win.winfo_exists():
+                    return
                 saved["zh_json"] = zh_path
                 try:
                     if win.winfo_exists():
@@ -3226,11 +3828,7 @@ class TranslatorApp:
                         )
                         win.deiconify()
                         win.lift()
-                        messagebox.showinfo(
-                            "译文已回传",
-                            f"翻译完成并已自动填入：\n{zh_path}\n\n现在点击「3. 生成语言包 / 回填」即可生成中文语言包。",
-                            parent=win,
-                        )
+
                 except Exception:
                     pass
 
@@ -3263,38 +3861,31 @@ class TranslatorApp:
                 out_p = filedialog.askdirectory(parent=win, title="选择中文语言包输出目录")
                 if not out_p:
                     return
-            try:
-                res = rebuild_generic_loc(
-                    zp,
-                    mp,
-                    mode=mode,
-                    out_path=out_p,
-                    update_manifest_zh=update_mf_var.get(),
-                    log_cb=self._log,
-                )
-                st_var.set(f"完成：{res.output_path}（修改 {res.files_modified} 个文件 / {res.strings_applied:,} 处）")
-                messagebox.showinfo(
-                    "回填完成",
-                    f"模式：{res.mode}\n输出：{res.output_path}\n"
-                    f"共处理 {res.files_copied or res.files_modified} 个文件，汉化写入 {res.files_modified} 个（{res.strings_applied:,} 处）。",
-                    parent=win,
-                )
-            except Exception as exc:
-                messagebox.showerror("回填失败", str(exc), parent=win)
+            directory = dir_var.get().strip()
+            exclusions = [x.strip() for x in excl_var.get().split(",") if x.strip()]
+            update = update_mf_var.get()
+            if mode == "inplace" and not messagebox.askyesno("确认原地回写", f"将备份并修改以下目录中的文件。\n{directory}\n译文 {zp}",parent=win,default="no"):
+                return
+            def rebuild():
+                inspection = inspect_generic_loc_dir(directory, exclude_names=exclusions)
+                if not inspection.supported:
+                    raise ValueError("当前目录未识别到语言包")
+                return rebuild_generic_loc(zp, mp, mode=mode, out_path=out_p, update_manifest_zh=update,
+                                           log_cb=self._log, expected_root=inspection.source_root)
+            run(rebuild, lambda res: st_var.set(f"完成 · {res.output_path} · {res.files_modified} 个文件 · {res.strings_applied} 处"), "正在生成语言包")
 
         def _do_restore():
             d = dir_var.get().strip()
             if not d or not os.path.isdir(d):
                 messagebox.showwarning("提示", "请先选择原游戏或语言包目录。", parent=win)
                 return
-            try:
-                msg = restore_generic_loc_inplace(d)
-                st_var.set(msg)
-                messagebox.showinfo("还原完成", msg, parent=win)
-            except Exception as exc:
-                messagebox.showwarning("还原失败", str(exc), parent=win)
+            if messagebox.askyesno("还原备份", f"将用备份覆盖当前语言包。\n{d}", parent=win, default="no"):
+                run(lambda: restore_generic_loc_inplace(d), st_var.set, "正在还原")
 
         def _close_win():
+            if self.is_busy:
+                st_var.set("请等待当前任务结束")
+                return
             self._generic_loc_win = None
             win.destroy()
 
@@ -3320,7 +3911,64 @@ class TranslatorApp:
         btn_rs.pack(side=tk.LEFT)
         ttk.Button(btns, text="关闭", command=_close_win).pack(side=tk.RIGHT)
 
+        def sync(*_):
+            if not win.winfo_exists():
+                return
+            saved.update(zh_json=zh_var.get(), loc_map=map_var.get())
+            ready = not self.is_busy and os.path.isdir(dir_var.get().strip())
+            enable(btn_ext, ready)
+            enable(btn_tr, ready and os.path.isfile(saved.get("extracted_json","")))
+            enable(btn_rb, ready and os.path.isfile(map_var.get()) and os.path.isfile(zh_var.get()))
+            enable(btn_rs, ready)
+            if not self.is_busy and st_var.get().startswith("正在主窗口"):
+                st_var.set("任务未回传完整译文，请查看主窗口状态与日志。")
+
+        def invalidate(*_):
+            epoch[0] += 1
+            saved.clear()
+            saved.update(dir=dir_var.get().strip(),exclude=excl_var.get())
+            map_var.set("")
+            zh_var.set("")
+            st_var.set("请重新提取，或手动选择译文和映射表。")
+            token = epoch[0]
+            self.root.after(320, lambda: _refresh_info() if win.winfo_exists() and epoch[0] == token else None)
+            sync()
+
+        def run(job, done, status):
+            if self.is_busy:
+                return
+            token = epoch[0]
+            self._set_busy(True, "language")
+            self.status_var.set(status)
+            freeze(frm, True)
+            st_var.set(status)
+            def execute():
+                try:
+                    return True, job()
+                except Exception as exc:
+                    return False, str(exc)
+            def finish(result):
+                if win.winfo_exists():
+                    freeze(frm, False)
+                self._set_busy(False)
+                if not win.winfo_exists() or epoch[0] != token:
+                    return
+                if result[0]:
+                    done(result[1])
+                    self._set_progress(100, st_var.get())
+                    self._log(st_var.get())
+                else:
+                    self._set_progress(-1, "语言包处理失败")
+                    st_var.set("失败 · " + result[1])
+                    self._log("[语言包失败] " + result[1])
+            self._async(execute, None, finish, lambda: True)
+        for v in (dir_var, excl_var):
+            v.trace_add("write", invalidate)
+        for v in (zh_var,map_var):
+            v.trace_add("write", sync)
+        sync()
         self._generic_loc_widgets = {
+            "sync": sync, "exclude": excl_var,
             "dir_var": dir_var,
             "zh_var": zh_var,
             "map_var": map_var,
@@ -3337,11 +3985,13 @@ class TranslatorApp:
 
     def _export_patch_pkg(self):
         try:
-            json_path = pick_latest_translated_json()
-            pkgs = build_patches_for_output(json_path, engine="all")
+            json_path = self._translation(self._project)
+            if not json_path:
+                return
+            pkgs = build_patches_for_output(json_path, engine=self._engine or "auto")
             for p in pkgs:
                 self._log(f"[导出补丁包] {p}")
-            messagebox.showinfo("导出成功", "已导出便携补丁包到 50_output\\：\n" + "\n".join(pkgs))
+            self.status_var.set(f"已导出 {len(pkgs)} 个补丁包" if pkgs else "未生成补丁，请检查译文与引擎")
         except Exception as e:
             self._log(f"[导出失败] {e}")
             messagebox.showerror("导出失败", str(e))
@@ -3351,27 +4001,50 @@ class TranslatorApp:
         if not game_dir or not os.path.isdir(game_dir):
             messagebox.showwarning("提示", "请先选择要卸载补丁的游戏根目录。")
             return
+        if not messagebox.askyesno("卸载中文补丁", f"将移除以下目录的中文补丁并尝试还原备份。\n{game_dir}\n确认卸载？", default="no"):
+            return
         try:
             eng, msg = uninstall_patch_from_game(game_dir)
             self._log(f"[卸载:{eng}] {msg}")
-            messagebox.showinfo("卸载完成", msg)
+            self.status_var.set(msg)
+            self._on_game_dir_changed()
         except Exception as e:
             self._log(f"[卸载失败] {e}")
             messagebox.showerror("卸载失败", str(e))
 
     def _request_cancel(self):
-        self.cancel_event.set()
+        if getattr(self, "_mode", "") == "apk":
+            self._apk_cancel.set()
+        else:
+            self.cancel_event.set()
         self.btn_stop.configure(state="disabled")
         self.btn_cancel_deploy.configure(state="disabled")
         self.status_var.set("已请求停止，正在等待任务结束…")
         self._log("已请求安全停止当前任务。")
 
     def _on_close(self):
+        grab = self.root.grab_current()
+        if grab and not self._guards:
+            grab.winfo_toplevel().lift()
+            return
         if self.is_busy:
-            if not messagebox.askyesno("确认退出", "当前有任务正在运行，确定要停止并退出吗？（已翻进度会自动保存断点）"):
+            if not self._closing and not messagebox.askyesno("确认退出", "等待任务安全结束后退出？翻译任务将保存断点。"):
                 return
-            self.cancel_event.set()
+            self._closing = True
+            self._request_cancel()
+            self.root.after(200, self._wait_close)
+            return
+        for guard in list(self._guards):
+            if not guard():
+                self._closing = False
+                return
         self.root.destroy()
+
+    def _wait_close(self):
+        if self.is_busy:
+            self.root.after(200, self._wait_close)
+        else:
+            self._on_close()
 
 
 def main():

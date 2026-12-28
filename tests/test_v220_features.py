@@ -301,6 +301,66 @@ class TestV220Features(unittest.TestCase):
         self.assertIn("预设：视觉小说（快进/隐藏/存取档）", src)
         self.assertIn("预设：动作类（WASD + J/K/L/U/I/O）", src)
 
+    def test_nwjs_and_cheat_box_es5_old_chromium_compat(self):
+        for label, src in (("NWJS_PATCH_JS", patcher.NWJS_PATCH_JS), ("LGT_CHEAT_BOX_JS", cheat_box.LGT_CHEAT_BOX_JS)):
+            for forbidden in (".trimStart(", ".trimEnd(", ".replaceAll(", ".padStart(", ".padEnd(", "?.", "??", "=>"):
+                self.assertNotIn(forbidden, src, f"{label} contains non-ES5 syntax: {forbidden}")
+            self.assertNotIn("once: true", src, f"{label} must not pass addEventListener options object")
+            self.assertNotIn("once:true", src, f"{label} must not pass addEventListener options object")
+
+        cb_src = cheat_box.LGT_CHEAT_BOX_JS
+        self.assertNotIn("inset:", cb_src, "LGT_CHEAT_BOX_JS must not use CSS inset shorthand (Chrome < 87)")
+        self.assertNotIn("gap:", cb_src, "LGT_CHEAT_BOX_JS must not use Flexbox gap (Chrome < 84)")
+        self.assertIn("top:0;left:0;right:0;bottom:0", cb_src)
+        self.assertIn("z-index:2147483000 !important", cb_src)
+        self.assertIn("z-index:2147483001 !important", cb_src)
+        self.assertIn("translateZ(0)", cb_src)
+
+        if shutil.which("node"):
+            cb_p = os.path.join(self.tmp, "cb_es5.js")
+            with open(cb_p, "w", encoding="utf-8") as f:
+                f.write(cb_src)
+            cb_res = subprocess.run(["node", "--check", cb_p], capture_output=True, text=True, timeout=10)
+            self.assertEqual(cb_res.returncode, 0, cb_res.stderr)
+
+            js_p = os.path.join(self.tmp, "nw_es5.js")
+            with open(js_p, "w", encoding="utf-8") as f:
+                f.write(patcher.NWJS_PATCH_JS)
+            harness = r'''
+const assert = require("assert");
+delete String.prototype.trimStart;
+delete String.prototype.trimEnd;
+const g = {
+  __ZH_PATCH_INLINE_DICT__: { "Start Game": "开始游戏", "Line One\nLine Two": "第一行\n第二行" },
+  __ZH_PATCH_LOADED__: false,
+  WeakMap: undefined,
+};
+g.window = g;
+g.document = {
+  readyState: "complete",
+  head: { appendChild() {} },
+  body: null,
+  getElementById() { return null; },
+  createElement() { return { textContent: "" }; },
+  addEventListener() {},
+};
+g.location = { href: "file:///C:/demo/www/index.html", pathname: "/C:/demo/www/index.html" };
+g.addEventListener = () => {};
+g.setInterval = () => 0;
+g.clearInterval = () => {};
+const fn = new Function("window", "document", "location", "WeakMap", "setInterval", "clearInterval", require("fs").readFileSync(process.argv[2], "utf8"));
+fn(g, g.document, g.location, undefined, g.setInterval, g.clearInterval);
+assert.strictEqual(g.__ZH_PATCH_TR__("  Start Game  "), "  开始游戏  ");
+assert.strictEqual(g.__ZH_PATCH_TR__("  Start   Game  "), "  开始游戏  ");
+assert.strictEqual(g.__ZH_PATCH_TR__("  Line One\nLine Two  "), "  第一行\n第二行  ");
+process.exit(0);
+'''
+            hp = os.path.join(self.tmp, "es5_test.js")
+            with open(hp, "w", encoding="utf-8") as f:
+                f.write(harness)
+            res = subprocess.run(["node", hp, js_p], capture_output=True, text=True, timeout=10)
+            self.assertEqual(res.returncode, 0, f"Old Chromium ES5 compat failed:\n{res.stdout}\n{res.stderr}")
+
 
 if __name__ == "__main__":
     unittest.main()

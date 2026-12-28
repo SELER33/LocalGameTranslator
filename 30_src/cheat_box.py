@@ -158,12 +158,52 @@ LGT_CHEAT_BOX_JS = r"""/* LocalGameTranslator - Optional In-Game RPG Data Cheat 
 
   var togglePill, overlay, bodyBox, statusBar;
 
+  function ensureStyle() {
+    var existing = document.getElementById("lgt-cb-style");
+    if (existing) return existing;
+    var parent = document.head || document.documentElement;
+    if (!parent) return null;
+    var st = document.createElement("style");
+    st.id = "lgt-cb-style";
+    st.type = "text/css";
+    st.textContent =
+      "#lgt-cb-pill{position:fixed !important;top:10px !important;right:10px !important;" +
+      "z-index:2147483000 !important;-webkit-transform:translateZ(0);transform:translateZ(0);" +
+      "pointer-events:auto !important;}" +
+      "#lgt-cb-overlay{position:fixed !important;top:0 !important;left:0 !important;" +
+      "right:0 !important;bottom:0 !important;width:100% !important;height:100% !important;" +
+      "z-index:2147483001 !important;-webkit-transform:translateZ(0);transform:translateZ(0);" +
+      "pointer-events:auto !important;}" +
+      "#lgt-cb-overlay,#lgt-cb-overlay *{box-sizing:border-box;}" +
+      "#lgt-cb-overlay button{margin:2px 3px;}" +
+      "#lgt-cb-overlay input,#lgt-cb-overlay select{margin:2px 3px;-webkit-user-select:text;user-select:text;}" +
+      "#lgt-cb-overlay span{margin-right:4px;}";
+    parent.appendChild(st);
+    return st;
+  }
+
+  function enforceLayer() {
+    ensureStyle();
+    try {
+      if (togglePill && togglePill.style && typeof togglePill.style.setProperty === "function") {
+        togglePill.style.setProperty("z-index", "2147483000", "important");
+      }
+      if (overlay && overlay.style && typeof overlay.style.setProperty === "function") {
+        overlay.style.setProperty("z-index", "2147483001", "important");
+      }
+    } catch (_e) {}
+  }
+
   function setStatus(msg) {
     if (statusBar) statusBar.textContent = msg;
   }
 
   function ensureUi() {
-    if (togglePill) return;
+    ensureStyle();
+    if (togglePill) {
+      enforceLayer();
+      return;
+    }
     togglePill = el("div", {
       id: "lgt-cb-pill",
       text: "改",
@@ -174,7 +214,7 @@ LGT_CHEAT_BOX_JS = r"""/* LocalGameTranslator - Optional In-Game RPG Data Cheat 
         "border-radius:16px;background:rgba(32,34,38,0.82);color:#E8ECF2;" +
         "border:1px solid rgba(122,98,46,0.9);font-size:13px;font-weight:bold;" +
         "font-family:sans-serif;cursor:pointer;user-select:none;-webkit-user-select:none;" +
-        "box-shadow:0 2px 8px rgba(0,0,0,0.45);"
+        "box-shadow:0 2px 8px rgba(0,0,0,0.45);-webkit-transform:translateZ(0);transform:translateZ(0);"
     }, document.body);
     stopEvents(togglePill);
     togglePill.addEventListener("click", function () {
@@ -184,10 +224,12 @@ LGT_CHEAT_BOX_JS = r"""/* LocalGameTranslator - Optional In-Game RPG Data Cheat 
     overlay = el("div", {
       id: "lgt-cb-overlay",
       style:
-        "display:none;position:fixed;inset:0;z-index:2147483001;" +
+        "display:none;position:fixed;top:0;left:0;right:0;bottom:0;width:100%;height:100%;z-index:2147483001;" +
         "background:rgba(10,12,16,0.62);font-family:sans-serif;color:#E6EAF0;" +
-        "align-items:center;justify-content:center;padding:12px;box-sizing:border-box;"
+        "align-items:center;justify-content:center;padding:12px;box-sizing:border-box;" +
+        "-webkit-transform:translateZ(0);transform:translateZ(0);"
     }, document.body);
+    enforceLayer();
     stopEvents(overlay);
     overlay.addEventListener("click", function (ev) {
       if (ev.target === overlay) togglePanel(false);
@@ -206,7 +248,7 @@ LGT_CHEAT_BOX_JS = r"""/* LocalGameTranslator - Optional In-Game RPG Data Cheat 
         "background:#181A1E;border-bottom:1px solid #31363E;"
     }, card);
     el("div", { text: "RPG 数据修改箱 · 轻量版 (F9)", style: "font-size:14px;font-weight:bold;color:#E8ECF2;" }, header);
-    var hBtns = el("div", { style: "display:flex;gap:6px;" }, header);
+    var hBtns = el("div", { style: "display:flex;" }, header);
     btn("刷新", "#385573", render, hBtns);
     btn("关闭", "#8A3333", function () { togglePanel(false); }, hBtns);
 
@@ -224,13 +266,14 @@ LGT_CHEAT_BOX_JS = r"""/* LocalGameTranslator - Optional In-Game RPG Data Cheat 
 
   function togglePanel(force) {
     ensureUi();
+    enforceLayer();
     state.open = (typeof force === "boolean") ? force : !state.open;
     overlay.style.display = state.open ? "flex" : "none";
     if (state.open) render();
   }
 
   function renderRpgmTabs(container) {
-    var nav = el("div", { style: "display:flex;flex-wrap:wrap;gap:6px;margin-bottom:10px;" }, container);
+    var nav = el("div", { style: "display:flex;flex-wrap:wrap;margin-bottom:10px;" }, container);
     var defs = [
       ["res", "资源 / 辅助"],
       ["actor", "角色属性"],
@@ -250,7 +293,7 @@ LGT_CHEAT_BOX_JS = r"""/* LocalGameTranslator - Optional In-Game RPG Data Cheat 
 
   function renderRpgmRes(container) {
     installRpgmHooks();
-    var gRow = el("div", { style: "display:flex;flex-wrap:wrap;align-items:center;gap:6px;margin-bottom:10px;" }, container);
+    var gRow = el("div", { style: "display:flex;flex-wrap:wrap;align-items:center;margin-bottom:10px;" }, container);
     el("span", { text: "金币：" }, gRow);
     var gInp = el("input", {
       type: "number",
@@ -275,7 +318,7 @@ LGT_CHEAT_BOX_JS = r"""/* LocalGameTranslator - Optional In-Game RPG Data Cheat 
       render();
     }, gRow);
 
-    var aRow = el("div", { style: "display:flex;flex-wrap:wrap;gap:6px;margin-bottom:10px;" }, container);
+    var aRow = el("div", { style: "display:flex;flex-wrap:wrap;margin-bottom:10px;" }, container);
     btn("全员满 HP/MP/TP & 清异常", "#385573", function () {
       var mem = $gameParty.members();
       for (var i = 0; i < mem.length; i++) {
@@ -291,7 +334,7 @@ LGT_CHEAT_BOX_JS = r"""/* LocalGameTranslator - Optional In-Game RPG Data Cheat 
       }
     }, aRow);
 
-    var tRow = el("div", { style: "display:flex;flex-wrap:wrap;gap:6px;margin-bottom:10px;" }, container);
+    var tRow = el("div", { style: "display:flex;flex-wrap:wrap;margin-bottom:10px;" }, container);
     btn("战斗无敌：" + (state.godMode ? "开" : "关"), state.godMode ? "#7A622E" : "#32353B", function () {
       state.godMode = !state.godMode;
       setStatus("战斗无敌已" + (state.godMode ? "开启" : "关闭"));
@@ -319,7 +362,7 @@ LGT_CHEAT_BOX_JS = r"""/* LocalGameTranslator - Optional In-Game RPG Data Cheat 
     }, tRow);
 
     if (window.$gamePlayer && typeof $gamePlayer.setMoveSpeed === "function") {
-      var sRow = el("div", { style: "display:flex;flex-wrap:wrap;align-items:center;gap:6px;margin-bottom:8px;" }, container);
+      var sRow = el("div", { style: "display:flex;flex-wrap:wrap;align-items:center;margin-bottom:8px;" }, container);
       el("span", { text: "移动速度：" }, sRow);
       var spds = [3, 4, 5, 6];
       for (var s = 0; s < spds.length; s++) {
@@ -334,7 +377,7 @@ LGT_CHEAT_BOX_JS = r"""/* LocalGameTranslator - Optional In-Game RPG Data Cheat 
       }
     }
 
-    var gsRow = el("div", { style: "display:flex;flex-wrap:wrap;align-items:center;gap:6px;" }, container);
+    var gsRow = el("div", { style: "display:flex;flex-wrap:wrap;align-items:center;" }, container);
     el("span", { text: "游戏倍速：" }, gsRow);
     var gSpds = [1, 2, 3, 4];
     for (var g = 0; g < gSpds.length; g++) {
@@ -374,7 +417,7 @@ LGT_CHEAT_BOX_JS = r"""/* LocalGameTranslator - Optional In-Game RPG Data Cheat 
     });
 
     function addStatRow(label, val, onSet) {
-      var row = el("div", { style: "display:flex;align-items:center;gap:6px;margin-bottom:6px;flex-wrap:wrap;" }, container);
+      var row = el("div", { style: "display:flex;align-items:center;margin-bottom:6px;flex-wrap:wrap;" }, container);
       el("span", { text: label + "：", style: "min-width:90px;display:inline-block;" }, row);
       var inp = el("input", {
         type: "number",
@@ -422,7 +465,7 @@ LGT_CHEAT_BOX_JS = r"""/* LocalGameTranslator - Optional In-Game RPG Data Cheat 
   }
 
   function renderRpgmItems(container) {
-    var top = el("div", { style: "display:flex;flex-wrap:wrap;gap:6px;margin-bottom:8px;align-items:center;" }, container);
+    var top = el("div", { style: "display:flex;flex-wrap:wrap;margin-bottom:8px;align-items:center;" }, container);
     var cats = [["items", "道具"], ["weapons", "武器"], ["armors", "防具"]];
     for (var c = 0; c < cats.length; c++) {
       (function (k, lbl) {
@@ -491,10 +534,10 @@ LGT_CHEAT_BOX_JS = r"""/* LocalGameTranslator - Optional In-Game RPG Data Cheat 
       (function (itemObj, nm) {
         var cnt = $gameParty.numItems(itemObj);
         var row = el("div", {
-          style: "display:flex;align-items:center;justify-content:space-between;gap:6px;padding:4px 0;border-bottom:1px solid #2A2E35;"
+          style: "display:flex;align-items:center;justify-content:space-between;padding:4px 0;border-bottom:1px solid #2A2E35;"
         }, container);
         el("span", { text: "#" + itemObj.id + " " + nm + "  [持有: " + cnt + "]" }, row);
-        var bBox = el("div", { style: "display:flex;gap:4px;" }, row);
+        var bBox = el("div", { style: "display:flex;" }, row);
         btn("+1", "#385573", function () { $gameParty.gainItem(itemObj, 1); setStatus(nm + " +1"); render(); }, bBox);
         btn("+10", "#7A622E", function () { $gameParty.gainItem(itemObj, 10); setStatus(nm + " +10"); render(); }, bBox);
         btn("+99", "#7A622E", function () { $gameParty.gainItem(itemObj, 99); setStatus(nm + " +99"); render(); }, bBox);
@@ -512,7 +555,7 @@ LGT_CHEAT_BOX_JS = r"""/* LocalGameTranslator - Optional In-Game RPG Data Cheat 
       style: "background:#3A2F1C;color:#F0D394;border:1px solid #7A622E;border-radius:5px;padding:6px 8px;margin-bottom:8px;font-size:12px;"
     }, container);
 
-    var top = el("div", { style: "display:flex;flex-wrap:wrap;gap:6px;margin-bottom:8px;align-items:center;" }, container);
+    var top = el("div", { style: "display:flex;flex-wrap:wrap;margin-bottom:8px;align-items:center;" }, container);
     btn("开关 (Switches)", state.svCat === "switches" ? "#385573" : "#2B2F36", function () { state.svCat = "switches"; state.svPage = 0; render(); }, top);
     btn("变量 (Variables)", state.svCat === "variables" ? "#385573" : "#2B2F36", function () { state.svCat = "variables"; state.svPage = 0; render(); }, top);
     var qInp = el("input", {
@@ -522,7 +565,7 @@ LGT_CHEAT_BOX_JS = r"""/* LocalGameTranslator - Optional In-Game RPG Data Cheat 
       style: "flex:1;min-width:130px;background:#15171A;color:#FFF;border:1px solid #4A4F58;border-radius:4px;padding:4px 6px;"
     }, top);
     btn("筛选", "#7A622E", function () { state.svQuery = qInp.value.trim(); state.svPage = 0; render(); }, top);
-    var quickRow = el("div", { style: "display:flex;flex-wrap:wrap;gap:5px;margin-bottom:8px;align-items:center;" }, container);
+    var quickRow = el("div", { style: "display:flex;flex-wrap:wrap;margin-bottom:8px;align-items:center;" }, container);
     el("span", { text: "快捷筛选：", style: "color:#AEB6C2;font-size:12px;" }, quickRow);
     var qTags = [["全部", ""], ["CG", "cg"], ["回想", "回想"], ["Scene", "scene"], ["Unlock", "unlock"]];
     for (var qt = 0; qt < qTags.length; qt++) {
@@ -554,7 +597,7 @@ LGT_CHEAT_BOX_JS = r"""/* LocalGameTranslator - Optional In-Game RPG Data Cheat 
     var start = state.svPage * pageSize;
     var end = Math.min(matches.length, start + pageSize);
 
-    var pager = el("div", { style: "display:flex;align-items:center;gap:8px;margin-bottom:6px;font-size:12px;color:#AEB6C2;" }, container);
+    var pager = el("div", { style: "display:flex;align-items:center;margin-bottom:6px;font-size:12px;color:#AEB6C2;" }, container);
     btn("上一页", "#2B2F36", function () { if (state.svPage > 0) { state.svPage--; render(); } }, pager);
     el("span", { text: "第 " + (state.svPage + 1) + "/" + (maxPage + 1) + " 页（共 " + matches.length + " 项）" }, pager);
     btn("下一页", "#2B2F36", function () { if (state.svPage < maxPage) { state.svPage++; render(); } }, pager);
@@ -562,7 +605,7 @@ LGT_CHEAT_BOX_JS = r"""/* LocalGameTranslator - Optional In-Game RPG Data Cheat 
     for (var m = start; m < end; m++) {
       (function (id, nm) {
         var row = el("div", {
-          style: "display:flex;align-items:center;justify-content:space-between;gap:6px;padding:4px 0;border-bottom:1px solid #2A2E35;"
+          style: "display:flex;align-items:center;justify-content:space-between;padding:4px 0;border-bottom:1px solid #2A2E35;"
         }, container);
         el("span", { text: "#" + id + " " + nm, style: "overflow:hidden;text-overflow:ellipsis;white-space:nowrap;max-width:58%;" }, row);
         if (isSw) {
@@ -574,7 +617,7 @@ LGT_CHEAT_BOX_JS = r"""/* LocalGameTranslator - Optional In-Game RPG Data Cheat 
           }, row);
         } else {
           var curV = $gameVariables.value(id);
-          var box = el("div", { style: "display:flex;gap:4px;align-items:center;" }, row);
+          var box = el("div", { style: "display:flex;align-items:center;" }, row);
           var vinp = el("input", {
             type: "text",
             value: curV === undefined || curV === null ? "0" : String(curV),
@@ -598,7 +641,7 @@ LGT_CHEAT_BOX_JS = r"""/* LocalGameTranslator - Optional In-Game RPG Data Cheat 
       text: "Twine / SugarCube 变量修改器（修改前请先另存新档）",
       style: "background:#3A2F1C;color:#F0D394;border:1px solid #7A622E;border-radius:5px;padding:6px 8px;margin-bottom:8px;font-size:12px;"
     }, container);
-    var top = el("div", { style: "display:flex;gap:6px;margin-bottom:8px;flex-wrap:wrap;" }, container);
+    var top = el("div", { style: "display:flex;margin-bottom:8px;flex-wrap:wrap;" }, container);
     var qInp = el("input", {
       type: "text",
       value: state.twQuery,
@@ -630,7 +673,7 @@ LGT_CHEAT_BOX_JS = r"""/* LocalGameTranslator - Optional In-Game RPG Data Cheat 
       }
       (function (name, cur, kind) {
         var row = el("div", {
-          style: "display:flex;align-items:center;justify-content:space-between;gap:6px;padding:4px 0;border-bottom:1px solid #2A2E35;"
+          style: "display:flex;align-items:center;justify-content:space-between;padding:4px 0;border-bottom:1px solid #2A2E35;"
         }, container);
         el("span", { text: "$" + name + " (" + kind + ")" }, row);
         if (kind === "boolean") {
@@ -640,7 +683,7 @@ LGT_CHEAT_BOX_JS = r"""/* LocalGameTranslator - Optional In-Game RPG Data Cheat 
             render();
           }, row);
         } else {
-          var box = el("div", { style: "display:flex;gap:4px;" }, row);
+          var box = el("div", { style: "display:flex;" }, row);
           var inp = el("input", {
             type: "text",
             value: String(cur),
@@ -685,9 +728,15 @@ LGT_CHEAT_BOX_JS = r"""/* LocalGameTranslator - Optional In-Game RPG Data Cheat 
     }
   }
 
+  var booted = false;
+
   function boot() {
-    if (!document.body) return;
+    if (booted || !document.body) return;
+    booted = true;
     ensureUi();
+    if (window && typeof window.addEventListener === "function") {
+      window.addEventListener("load", enforceLayer, false);
+    }
     document.addEventListener("keydown", function (ev) {
       if (ev.key === "F9" || ev.keyCode === 120) {
         ev.preventDefault();
@@ -697,7 +746,7 @@ LGT_CHEAT_BOX_JS = r"""/* LocalGameTranslator - Optional In-Game RPG Data Cheat 
   }
 
   if (document.readyState === "loading") {
-    document.addEventListener("DOMContentLoaded", boot, { once: true });
+    document.addEventListener("DOMContentLoaded", boot, false);
   } else {
     boot();
   }

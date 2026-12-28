@@ -507,19 +507,27 @@ NWJS_PATCH_JS = r'''/* 自动生成：NW.js 通用中文补丁（支持 RPG Make
   // 句中不可见停顿/速度/字号/颜色控制符（MTool 导出长句时常把它们剥离掉，如 .\..\.. 里的 \.）
   var INLINE_STYLE_ESC_RE = /(?:\\|\x1b)(?:[.|!^><{}]|(?:w|s|c|fs|oc|ow|px|py|fb|fi|fr)(?:\[[^\]]*\])?|[A-Za-z]{2,}\b)|<\/?(?:WordWrap|br|i|b|u)[^>]*>/gi;
 
+  function trimStartStr(s) {
+    return s.replace(/^\s+/, "");
+  }
+
+  function trimEndStr(s) {
+    return s.replace(/\s+$/, "");
+  }
+
   function lookupRaw(s) {
     if (typeof s !== "string" || !s) return null;
     if (zhMap[s] !== undefined) return zhMap[s];
     var nk = normKey(s);
     if (nk && zhNormMap[nk] !== undefined) {
-      var lead = s.slice(0, s.length - s.trimStart().length);
-      var trail = s.slice(s.trimEnd().length);
+      var lead = s.slice(0, s.length - trimStartStr(s).length);
+      var trail = s.slice(trimEndStr(s).length);
       return lead + zhNormMap[nk] + trail;
     }
     var fk = flatKey(s);
     if (fk && zhFlatMap[fk] !== undefined) {
-      var lead2 = s.slice(0, s.length - s.trimStart().length);
-      var trail2 = s.slice(s.trimEnd().length);
+      var lead2 = s.slice(0, s.length - trimStartStr(s).length);
+      var trail2 = s.slice(trimEndStr(s).length);
       return lead2 + zhFlatMap[fk] + trail2;
     }
     return null;
@@ -529,8 +537,8 @@ NWJS_PATCH_JS = r'''/* 自动生成：NW.js 通用中文补丁（支持 RPG Make
     var direct = lookupRaw(s);
     if (direct !== null) return direct;
     if (typeof s !== "string" || s.length < 3) return null;
-    var lead = s.slice(0, s.length - s.trimStart().length);
-    var trail = s.slice(s.trimEnd().length);
+    var lead = s.slice(0, s.length - trimStartStr(s).length);
+    var trail = s.slice(trimEndStr(s).length);
     var trimmed = s.trim();
     // 兼容部分词典去掉外层引号、括号或末尾 <3 颜文字的情况，命中后保留原包裹符号
     var pairs = [['"', '"'], ['\u201c', '\u201d'], ['(', ')']];
@@ -1067,17 +1075,18 @@ NWJS_PATCH_JS = r'''/* 自动生成：NW.js 通用中文补丁（支持 RPG Make
 
   // 模块 B：通用 HTML5 / DOM / Canvas / PixiJS 挂钩
   var SKIP_TAGS = { SCRIPT: 1, STYLE: 1, NOSCRIPT: 1, TEXTAREA: 1, CODE: 1, PRE: 1 };
-  var translatedNodes = new WeakMap();
+  var translatedNodes = typeof WeakMap === "function" ? new WeakMap() : null;
 
   function translateTextNode(node) {
     if (!node || node.nodeType !== 3) return;
     var parent = node.parentElement;
     if (parent && SKIP_TAGS[parent.tagName]) return;
     var cur = node.nodeValue;
-    if (!cur || translatedNodes.get(node) === cur) return;
+    if (!cur || (translatedNodes && translatedNodes.get(node) === cur) || node.__zhPatchVal === cur) return;
     var next = tr(cur);
     if (next !== cur) {
-      translatedNodes.set(node, next);
+      if (translatedNodes) translatedNodes.set(node, next);
+      else node.__zhPatchVal = next;
       node.nodeValue = next;
     }
   }
@@ -1252,7 +1261,11 @@ NWJS_PATCH_JS = r'''/* 自动生成：NW.js 通用中文补丁（支持 RPG Make
     } catch (e) {}
   }
 
+  var booted = false;
+
   function boot() {
+    if (booted) return;
+    booted = true;
     ensureRPGMakerHooks();
     ensureTyranoHooks();
     ensureTwineHooks();
@@ -1279,7 +1292,11 @@ NWJS_PATCH_JS = r'''/* 自动生成：NW.js 通用中文补丁（支持 RPG Make
   // MV may start immediately. MZ loads managers dynamically before the window load event.
   if (window.__ZH_PATCH_ANDROID_DEFAULT_FONT__) {
     ensureRPGMakerHooks();
-    window.addEventListener("load", ensureRPGMakerHooks, {capture:true, once:true});
+    var _onLoadHook = function () {
+      window.removeEventListener("load", _onLoadHook, true);
+      ensureRPGMakerHooks();
+    };
+    window.addEventListener("load", _onLoadHook, true);
     document.addEventListener("load", function (ev) {
       if (ev.target && /(?:rmmz|rpg)_managers\.js(?:[?#]|$)/i.test(ev.target.src || "")) {
         ensureRPGMakerHooks();
@@ -1287,7 +1304,7 @@ NWJS_PATCH_JS = r'''/* 自动生成：NW.js 通用中文补丁（支持 RPG Make
     }, true);
   }
   if (document.readyState === "loading") {
-    document.addEventListener("DOMContentLoaded", boot, { once: true });
+    document.addEventListener("DOMContentLoaded", boot, false);
   } else {
     boot();
   }

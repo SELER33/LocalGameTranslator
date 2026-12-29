@@ -3062,14 +3062,18 @@ def collect_runtime_missing_strings(
     ]
     sources: List[str] = []
     collected: Dict[str, str] = {}
+    _KANA_RE = re.compile(r"[\u3040-\u30ff\u31f0-\u31ff\uff66-\uff9f]")
+    _HANGUL_RE = re.compile(r"[\uac00-\ud7af]")
+    _HAN_RE = re.compile(r"[\u4e00-\u9fff]")
 
-    def _accept(text: str) -> None:
+    def _accept(text: str, *, dst_has_kana: bool = False) -> None:
         if not text:
             return
         st = text.strip()
         if not st or st in collected or len(st) > 500:
             return
-        if re.search(r"[\u4e00-\u9fff]", st):
+        # XUnity 译文残留假名时，原文也可能是纯汉字的日语词条（如「攻撃力」）。
+        if not dst_has_kana and _HAN_RE.search(st) and not _KANA_RE.search(st) and not _HANGUL_RE.search(st):
             return
         if is_code_or_non_text(st):
             return
@@ -3110,8 +3114,9 @@ def collect_runtime_missing_strings(
                             continue
                         src = _unescape_xunity_line(parts[0])
                         dst = _unescape_xunity_line(parts[1])
-                        if not dst.strip() or dst == src or not re.search(r"[\u4e00-\u9fff]", dst):
-                            _accept(src)
+                        dst_has_kana = bool(_KANA_RE.search(dst))
+                        if not dst.strip() or dst == src or dst_has_kana or not _HAN_RE.search(dst):
+                            _accept(src, dst_has_kana=dst_has_kana)
                 sources.append(auto_txt)
             except Exception:
                 continue

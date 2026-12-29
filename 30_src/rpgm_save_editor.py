@@ -342,6 +342,26 @@ def discover_save_files(game_dir: str) -> List[str]:
     return found
 
 
+def _save_slot_key(save_path: str) -> str:
+    return os.path.normcase(os.path.realpath(os.path.abspath(save_path)))
+
+
+def _sha256_file(path: str) -> str:
+    h = hashlib.sha256()
+    with open(path, "rb") as f:
+        for chunk in iter(lambda: f.read(65536), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def _snapshot_matches_save(rec: Dict[str, Any], save_path: str) -> bool:
+    slot_key = rec.get("slot_key")
+    if slot_key:
+        return slot_key == _save_slot_key(save_path)
+    source = rec.get("source_path")
+    return bool(source) and _save_slot_key(source) == _save_slot_key(save_path)
+
+
 def _save_backup_bucket(save_path: str, backup_root: Optional[str] = None) -> str:
     if backup_root is None:
         from .config import WORK_DIR
@@ -395,21 +415,16 @@ def create_save_snapshot(
     if os.path.commonpath([bucket, snap_abs]) != bucket:
         raise ValueError("快照文件名非法")
     shutil.copy2(abs_save, snap_abs)
-    h = hashlib.sha256()
-    with open(snap_abs, "rb") as rf:
-        while True:
-            buf = rf.read(65536)
-            if not buf:
-                break
-            h.update(buf)
     rec = {
         "id": snap_id,
         "filename": snap_fn,
         "source_path": abs_save,
+        "slot_name": os.path.basename(abs_save),
+        "slot_key": _save_slot_key(abs_save),
         "created_at": time.strftime("%Y-%m-%d %H:%M:%S"),
         "size": os.path.getsize(snap_abs),
         "note": (note or "").strip(),
-        "sha256": h.hexdigest()[:16],
+        "sha256": _sha256_file(snap_abs),
     }
     items = _load_snapshot_index(bucket)
     items.append(rec)
@@ -426,7 +441,11 @@ def list_save_snapshots(
     bucket = _save_backup_bucket(save_path, backup_root=backup_root)
     items = _load_snapshot_index(bucket)
     items.sort(key=lambda r: str(r.get("id", "")), reverse=True)
-    return [it for it in items if os.path.isfile(os.path.join(bucket, str(it.get("filename", ""))))]
+    return [
+        it for it in items
+        if _snapshot_matches_save(it, save_path)
+        and os.path.isfile(os.path.join(bucket, str(it.get("filename", ""))))
+    ]
 
 
 def restore_save_snapshot(
@@ -441,9 +460,18 @@ def restore_save_snapshot(
     rec = next((it for it in items if it.get("id") == snapshot_id), None)
     if not rec:
         raise FileNotFoundError(f"未找到指定快照: {snapshot_id}")
+    if not _snapshot_matches_save(rec, save_path):
+        slot = rec.get("slot_name") or os.path.basename(str(rec.get("source_path") or ""))
+        raise ValueError(f"快照不属于当前存档槽位，已拒绝还原（快照槽位：{slot}）")
+    expected = str(rec.get("sha256") or "").strip().lower()
+    if len(expected) not in (16, 64) or not re.fullmatch(r"[0-9a-f]+", expected):
+        raise ValueError("快照缺少有效的 SHA-256 校验值，已拒绝还原")
     snap_abs = os.path.realpath(os.path.join(bucket, str(rec.get("filename", ""))))
     if os.path.commonpath([bucket, snap_abs]) != bucket or not os.path.isfile(snap_abs):
         raise FileNotFoundError("快照文件已丢失或路径非法")
+    actual = _sha256_file(snap_abs)
+    if actual[:len(expected)] != expected:
+        raise ValueError("快照文件 SHA-256 校验失败，文件可能已损坏或被篡改，已拒绝还原")
     shutil.copy2(save_path, save_path + ".last.bak")
     tmp = save_path + ".restore.tmp"
     shutil.copy2(snap_abs, tmp)
@@ -463,7 +491,7 @@ def delete_save_snapshot(
     kept: List[Dict[str, Any]] = []
     removed = False
     for it in items:
-        if it.get("id") == snapshot_id:
+        if it.get("id") == snapshot_id and _snapshot_matches_save(it, save_path):
             snap_abs = os.path.realpath(os.path.join(bucket, str(it.get("filename", ""))))
             if os.path.commonpath([bucket, snap_abs]) == bucket and os.path.isfile(snap_abs):
                 try:

@@ -2,6 +2,7 @@
 """第一梯队 Windows HTML5 游戏转 APK（实验性）单元测试。"""
 from __future__ import annotations
 
+import hashlib
 import importlib
 import json
 import os
@@ -10,18 +11,30 @@ import shutil
 import struct
 import sys
 import tempfile
+import threading
 import unittest
 from unittest.mock import patch
 from pathlib import Path
 import xml.etree.ElementTree as ET
 import zipfile
 
+import httpx
+
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 if ROOT not in sys.path:
     sys.path.insert(0, ROOT)
 
 apk_patcher = importlib.import_module("30_src.apk_patcher")
+build_exe = importlib.import_module("build_exe")
+turbo_mod = importlib.import_module("30_src.turbo_dl")
 win_to_apk = importlib.import_module("30_src.win_to_apk")
+
+
+def _mock_shell_http(handler):
+    client = httpx.Client
+    return patch.object(httpx, "Client", side_effect=lambda **kwargs: client(
+        transport=httpx.MockTransport(handler), **kwargs
+    ))
 
 
 def _build_synthetic_axml(strings: list[str], utf8: bool = True, tail: bytes = b"\x02\x01\x10\x00\x24\x00\x00\x00") -> bytes:
@@ -59,8 +72,9 @@ def _build_synthetic_axml(strings: list[str], utf8: bool = True, tail: bytes = b
     return bytes(out)
 
 
-def _make_fake_shell_apk(path: str, utf8: bool = True, version: str = "1.2.0") -> None:
-    code = {"1.0.0": 1, "1.1.0": 2, "1.2.0": 3}[version]
+def _make_fake_shell_apk(path: str, utf8: bool = True, version: str = "1.3.0", code: int | None = None) -> None:
+    if code is None:
+        code = {"1.0.0": 1, "1.1.0": 2, "1.2.0": 3, "1.3.0": 4}[version]
     root = struct.pack("<HHIIIIIHHHHHH", 0x102, 16, 96, 1, 0xffffffff, 0xffffffff, 0, 20, 20, 3, 0, 0, 0)
     root += struct.pack("<IIIHBBI", 0xffffffff, 1, 2, 8, 0, 3, 2)
     root += struct.pack("<IIIHBBI", 8, 6, 5, 8, 0, 3, 5)
@@ -99,6 +113,8 @@ class TestWinToApk(unittest.TestCase):
             self.assertFalse(win_to_apk.is_valid_shell_template(shell, (1, 2, 0)))
         with self.assertRaises(ValueError):
             win_to_apk._shell_identity(_build_synthetic_axml(["9.9.9"]))
+        _make_fake_shell_apk(shell, version="1.3.0", code=3)
+        self.assertFalse(win_to_apk.is_valid_shell_template(shell))
 
     def test_candidate_fallback_and_js_suffix(self):
         base = Path(self.tmp)
@@ -389,8 +405,9 @@ class TestWinToApk(unittest.TestCase):
         root = tree.getroot()
         self.assertEqual(root.attrib.get("package"), win_to_apk.TEMPLATE_PACKAGE_NAME)
         ns = "{http://schemas.android.com/apk/res/android}"
-        self.assertEqual(root.attrib.get(f"{ns}versionCode"), "3")
-        self.assertEqual(root.attrib.get(f"{ns}versionName"), "1.2.0")
+        self.assertEqual(root.attrib.get(f"{ns}versionCode"), "4")
+        self.assertEqual(root.attrib.get(f"{ns}versionName"), "1.3.0")
+        self.assertEqual(int(root.attrib[f"{ns}versionCode"]), win_to_apk.MIN_SHELL_VERSION_CODE)
         act = root.find("./application/activity")
         self.assertIsNotNone(act)
         self.assertEqual(act.attrib.get(f"{ns}name"), "com.lgt.shell.template.MainActivity")
@@ -435,70 +452,104 @@ class TestWinToApk(unittest.TestCase):
         self.assertIn("注入到 APK", win_to_apk.WIN_TO_APK_EXPERIMENTAL_NOTICE)
 
     def test_ensure_webview_shell_uses_33turbo_first_and_validates_template(self):
-        from unittest import mock
-
         cache_dir = os.path.join(self.tmp, "shell_cache")
-        turbo_mod = importlib.import_module("30_src.turbo_dl")
+        shell = Path(self.tmp, "shell.apk")
+        _make_fake_shell_apk(str(shell))
+        digest = hashlib.sha256(shell.read_bytes()).hexdigest()
 
         def _fake_turbo_ok(urls, dest, **_kwargs):
-            self.assertEqual(tuple(urls), win_to_apk.SHELL_APK_URLS)
-            os.makedirs(os.path.dirname(dest), exist_ok=True)
-            _make_fake_shell_apk(dest, utf8=True)
+            shutil.copyfile(shell, dest)
             return True
 
-        with mock.patch.object(turbo_mod, "download_with_33turbo", side_effect=_fake_turbo_ok) as m_turbo, \
-             mock.patch.object(win_to_apk.httpx, "Client", side_effect=AssertionError("Should not fall back to httpx")):
-            got = win_to_apk.ensure_webview_shell_apk(cache_dir=cache_dir)
+        with patch.object(turbo_mod, "download_with_33turbo", side_effect=_fake_turbo_ok) as m_turbo, \
+             patch.object(httpx, "Client") as client:
+            got = win_to_apk.ensure_webview_shell_apk(cache_dir=cache_dir, expected_sha256=digest.upper())
             self.assertEqual(m_turbo.call_count, 1)
-            self.assertTrue(os.path.isfile(got))
-            self.assertTrue(win_to_apk.is_valid_shell_template(got))
+            self.assertEqual(m_turbo.call_args.args[0], win_to_apk.SHELL_APK_URLS)
+            self.assertEqual(m_turbo.call_args.kwargs["expected_sha256"], digest)
+            self.assertTrue(win_to_apk.is_valid_shell_template(got, expected_sha256=digest))
+            self.assertFalse(win_to_apk.is_valid_shell_template(got, expected_sha256="z" * 64))
+            self.assertEqual(win_to_apk.ensure_webview_shell_apk(cache_dir=cache_dir, expected_sha256=digest), got)
+            self.assertEqual(m_turbo.call_count, 1)
+            client.assert_not_called()
 
-        # 33Turbo 下载到损坏文件时必须删除 .part 并回退内置通道，且最终报错包含各源详情
+        # 33Turbo 下载到损坏文件时必须删除 .part 并回退内置通道，且最终报错包含各源详情。
         cache_dir2 = os.path.join(self.tmp, "shell_cache_bad")
 
         def _fake_turbo_bad(urls, dest, **_kwargs):
-            os.makedirs(os.path.dirname(dest), exist_ok=True)
-            with open(dest, "wb") as f:
-                f.write(b"NOT_AN_APK")
+            Path(dest).write_bytes(b"NOT_AN_APK")
             return True
 
-        class _FakeResp:
-            def __init__(self, status_code):
-                self.status_code = status_code
-                self.headers = {}
+        def _failed_source(request):
+            if request.url.host == "ghfast.top":
+                raise RuntimeError("EOF occurred in violation of protocol")
+            return httpx.Response(404)
 
-            def __enter__(self):
-                return self
-
-            def __exit__(self, *args):
-                return False
-
-            def iter_bytes(self, _n):
-                return iter(())
-
-        class _FakeClient:
-            def __init__(self, **_kwargs):
-                pass
-
-            def __enter__(self):
-                return self
-
-            def __exit__(self, *args):
-                return False
-
-            def stream(self, _method, url, **_kwargs):
-                if "ghfast.top" in url:
-                    raise RuntimeError("EOF occurred in violation of protocol")
-                return _FakeResp(404)
-
-        with mock.patch.object(turbo_mod, "download_with_33turbo", side_effect=_fake_turbo_bad), \
-             mock.patch.object(win_to_apk.httpx, "Client", _FakeClient):
+        with patch.object(turbo_mod, "download_with_33turbo", side_effect=_fake_turbo_bad), \
+             _mock_shell_http(_failed_source):
             with self.assertRaises(RuntimeError) as ctx:
-                win_to_apk.ensure_webview_shell_apk(cache_dir=cache_dir2)
+                win_to_apk.ensure_webview_shell_apk(cache_dir=cache_dir2, expected_sha256=digest)
         err_msg = str(ctx.exception)
         self.assertIn("github.com: HTTP 404", err_msg)
         self.assertIn("ghfast.top: EOF occurred", err_msg)
-        self.assertFalse(os.path.exists(os.path.join(cache_dir2, win_to_apk.SHELL_APK_FILENAME + ".part")))
+        self.assertEqual(list(Path(cache_dir2).glob("*.part")), [])
+
+    def test_pinned_shell_rejects_tampered_cache_and_both_downloads(self):
+        cached = Path(self.tmp, win_to_apk.SHELL_APK_FILENAME)
+        _make_fake_shell_apk(str(cached))
+        digest = hashlib.sha256(cached.read_bytes()).hexdigest()
+        with zipfile.ZipFile(cached, "a") as zf:
+            zf.writestr("assets/extra.bin", b"tampered")
+        bad = cached.read_bytes()
+        self.assertTrue(win_to_apk.is_valid_shell_template(str(cached)))
+        self.assertFalse(win_to_apk.is_valid_shell_template(str(cached), expected_sha256=digest))
+        requests = []
+        leftovers = []
+
+        def _tampered_turbo(urls, dest, **kwargs):
+            Path(dest).write_bytes(bad)
+            return True
+
+        def _tampered_http(request):
+            requests.append(str(request.url))
+            leftovers.extend(cached.parent.glob("*.part"))
+            return httpx.Response(200, content=bad)
+
+        with patch.object(win_to_apk, "PINNED_SHELL_APK_SHA256", digest), \
+             patch.object(win_to_apk, "PINNED_SHELL_RELEASE_TAG", "v2.2.1"), \
+             patch.object(turbo_mod, "download_with_33turbo", side_effect=_tampered_turbo) as turbo, \
+             _mock_shell_http(_tampered_http):
+            with self.assertRaisesRegex(RuntimeError, "SHA-256"):
+                win_to_apk.ensure_webview_shell_apk(cache_dir=self.tmp)
+        urls = tuple(turbo.call_args.args[0])
+        self.assertEqual(turbo.call_args.kwargs["expected_sha256"], digest)
+        self.assertEqual(len(set(urls)), 6)
+        self.assertTrue(all("/releases/download/v2.2.1/" in url for url in urls[:3]))
+        self.assertEqual(urls[3:], win_to_apk.SHELL_APK_URLS)
+        self.assertEqual(tuple(requests), urls)
+        self.assertEqual(leftovers, [])
+        self.assertEqual(list(cached.parent.glob("*.part")), [])
+        self.assertEqual(cached.read_bytes(), bad)
+
+    def test_http_download_must_match_explicit_hash_before_replacing_legacy_cache(self):
+        cached = Path(self.tmp, win_to_apk.SHELL_APK_FILENAME)
+        _make_fake_shell_apk(str(cached), version="1.2.0")
+        old = cached.read_bytes()
+        shell = Path(self.tmp, "current.apk")
+        _make_fake_shell_apk(str(shell))
+        good = shell.read_bytes()
+        digest = hashlib.sha256(good).hexdigest()
+        with patch.object(turbo_mod, "download_with_33turbo", return_value=False), \
+             _mock_shell_http(lambda req: httpx.Response(503)):
+            with self.assertRaisesRegex(RuntimeError, "下载 WebView 壳模板失败"):
+                win_to_apk.ensure_webview_shell_apk(cache_dir=self.tmp, expected_sha256=digest)
+        self.assertEqual(cached.read_bytes(), old)
+
+        with patch.object(turbo_mod, "download_with_33turbo", return_value=False), \
+             _mock_shell_http(lambda req: httpx.Response(200, content=good)):
+            got = win_to_apk.ensure_webview_shell_apk(cache_dir=self.tmp, expected_sha256=digest)
+        self.assertEqual(Path(got), cached)
+        self.assertEqual(cached.read_bytes(), good)
 
     def test_auto_inherit_existing_pc_zh_patch_json_and_js(self):
         # 1) RPG Maker MV 已打补丁目录（www/zh_patch.json + www/zh_patch_nwjs.js + <!-- ZH_PATCH_START -->）
@@ -584,50 +635,95 @@ class TestWinToApk(unittest.TestCase):
         with zipfile.ZipFile(out_tw, "r") as zf:
             self.assertIn("你好", zf.read("assets/www/zh_patch_data.js").decode("utf-8"))
 
-    def test_shell_cache_auto_upgrades_from_legacy_1_0_0(self):
-        from unittest import mock
+    def test_shell_cache_auto_upgrades_from_legacy_1_2_0(self):
+        cached = Path(self.tmp, win_to_apk.SHELL_APK_FILENAME)
+        _make_fake_shell_apk(str(cached), version="1.2.0")
+        self.assertTrue(win_to_apk.is_valid_shell_template(str(cached)))
+        self.assertFalse(win_to_apk.is_valid_shell_template(str(cached), win_to_apk.MIN_SHELL_VERSION))
+        new = Path(self.tmp, "current.apk")
+        _make_fake_shell_apk(str(new), version="1.3.0")
+        digest = hashlib.sha256(new.read_bytes()).hexdigest()
+        requests = []
 
-        cache_dir = os.path.join(self.tmp, "shell_upgrade_cache")
-        os.makedirs(cache_dir, exist_ok=True)
-        cached = os.path.join(cache_dir, win_to_apk.SHELL_APK_FILENAME)
-        _make_fake_shell_apk(cached, utf8=True, version="1.0.0")
-        self.assertTrue(win_to_apk.is_valid_shell_template(cached, min_version=None))
-        self.assertFalse(win_to_apk.is_valid_shell_template(cached, min_version=win_to_apk.MIN_SHELL_VERSION))
+        def _checksums(request):
+            requests.append(str(request.url))
+            if len(requests) == 1:
+                return httpx.Response(200, text=f"{'a' * 64}  other.bin\n")
+            return httpx.Response(200, text=f"{digest}  {cached.name}\r\n")
 
-        turbo_mod = importlib.import_module("30_src.turbo_dl")
-
-        def _fake_turbo_upgrade(_urls, dest, **_kwargs):
-            _make_fake_shell_apk(dest, utf8=True, version="1.2.0")
+        def _fake_turbo_upgrade(urls, dest, **kwargs):
+            shutil.copyfile(new, dest)
             return True
 
-        with mock.patch.object(turbo_mod, "download_with_33turbo", side_effect=_fake_turbo_upgrade) as m_turbo:
-            got = win_to_apk.ensure_webview_shell_apk(cache_dir=cache_dir)
-            self.assertEqual(m_turbo.call_count, 1)
-            self.assertTrue(win_to_apk.is_valid_shell_template(got, min_version=win_to_apk.MIN_SHELL_VERSION))
+        with patch.object(turbo_mod, "download_with_33turbo", side_effect=_fake_turbo_upgrade) as turbo, \
+             _mock_shell_http(_checksums):
+            got = win_to_apk.ensure_webview_shell_apk(cache_dir=self.tmp)
+            self.assertEqual(turbo.call_count, 1)
+            self.assertEqual(turbo.call_args.kwargs["expected_sha256"], digest)
+            self.assertEqual(Path(got), cached)
+            self.assertEqual(cached.read_bytes(), new.read_bytes())
+            self.assertTrue(win_to_apk.is_valid_shell_template(got, win_to_apk.MIN_SHELL_VERSION))
+            self.assertEqual(win_to_apk.ensure_webview_shell_apk(cache_dir=self.tmp), got)
+            self.assertEqual(turbo.call_count, 1)
+        self.assertEqual(tuple(requests), win_to_apk._shell_download_urls("SHA256SUMS.txt")[:2])
 
-        # 若远端暂不可用但本地已有合法旧版缓存，则应优雅回退而不报错
-        cache_dir_fb = os.path.join(self.tmp, "shell_upgrade_fallback")
-        os.makedirs(cache_dir_fb, exist_ok=True)
-        cached_fb = os.path.join(cache_dir_fb, win_to_apk.SHELL_APK_FILENAME)
-        _make_fake_shell_apk(cached_fb, utf8=True, version="1.0.0")
+    def test_missing_checksums_block_download_but_allow_unpinned_legacy_cache(self):
+        cached = Path(self.tmp, win_to_apk.SHELL_APK_FILENAME)
+        requests = []
 
-        class _FakeFailClient:
-            def __init__(self, **_kwargs):
-                pass
+        def _offline(request):
+            requests.append(str(request.url))
+            raise httpx.ConnectError("offline")
 
-            def __enter__(self):
-                return self
+        with patch.object(turbo_mod, "download_with_33turbo") as turbo, _mock_shell_http(_offline):
+            with self.assertRaisesRegex(RuntimeError, "SHA256SUMS.txt.*拒绝.*SHA-256"):
+                win_to_apk.ensure_webview_shell_apk(cache_dir=self.tmp)
+            self.assertFalse(cached.exists())
+            _make_fake_shell_apk(str(cached), version="1.2.0")
+            old = cached.read_bytes()
+            logs = []
+            got = win_to_apk.ensure_webview_shell_apk(cache_dir=self.tmp, log_cb=logs.append)
+            self.assertEqual(Path(got), cached)
+            self.assertEqual(cached.read_bytes(), old)
+            self.assertIn("SHA256SUMS.txt", logs[-1])
+            turbo.assert_not_called()
+        self.assertEqual(tuple(requests), 2 * win_to_apk._shell_download_urls("SHA256SUMS.txt"))
 
-            def __exit__(self, *args):
-                return False
+    def test_shell_checksum_parsing_and_cancellation(self):
+        digest = "ab12" * 16
+        name = win_to_apk.SHELL_APK_FILENAME
+        self.assertEqual(win_to_apk._parse_sha256sums(f"{digest}  {name}"), digest)
+        sums = f"{'f' * 64}  other.bin\r\n{digest.upper()} *out/{name.upper()}\r\n"
+        self.assertEqual(win_to_apk._parse_sha256sums(sums), digest)
+        self.assertEqual(win_to_apk._parse_sha256sums(sums, "OTHER.BIN"), "f" * 64)
+        self.assertIsNone(win_to_apk._parse_sha256sums(f"{digest[:-1]}  {name}\n{digest}  {name}.bak"))
+        self.assertEqual(win_to_apk._normalize_sha256(f" {digest.upper()}\n"), digest)
+        self.assertIsNone(win_to_apk._normalize_sha256(None))
+        self.assertIsNone(win_to_apk._normalize_sha256("  "))
+        with self.assertRaises(ValueError):
+            win_to_apk._normalize_sha256("x" * 64)
+        cancelled = threading.Event()
+        cancelled.set()
+        with patch.object(httpx, "Client") as client, self.assertRaisesRegex(RuntimeError, "取消"):
+            win_to_apk._fetch_release_shell_sha256(cancel_event=cancelled)
+        client.assert_not_called()
 
-            def stream(self, *_args, **_kwargs):
-                raise RuntimeError("offline")
-
-        with mock.patch.object(turbo_mod, "download_with_33turbo", return_value=False), \
-             mock.patch.object(win_to_apk.httpx, "Client", _FakeFailClient):
-            got_fb = win_to_apk.ensure_webview_shell_apk(cache_dir=cache_dir_fb)
-            self.assertEqual(os.path.abspath(got_fb), os.path.abspath(cached_fb))
+    def test_write_release_pins(self):
+        pins = Path(self.tmp, "_release_pins.py")
+        digest = "a1bc" * 16
+        build_exe.write_release_pins(str(pins), " V2.2.1 ", digest.upper())
+        self.assertEqual(pins.read_text(encoding="utf-8").splitlines(), [
+            f'PINNED_SHELL_APK_SHA256 = "{digest}"',
+            'PINNED_SHELL_RELEASE_TAG = "v2.2.1"',
+        ])
+        build_exe.write_release_pins(str(pins), "2.2.1", "")
+        self.assertEqual(pins.read_text(encoding="utf-8").splitlines(), [
+            'PINNED_SHELL_APK_SHA256 = ""',
+            'PINNED_SHELL_RELEASE_TAG = ""',
+        ])
+        for invalid in ("a" * 63, "0" * 65, "z" * 64):
+            with self.subTest(invalid=invalid), self.assertRaises(ValueError):
+                build_exe.write_release_pins(str(pins), "2.2.1", invalid)
 
 
 if __name__ == "__main__":

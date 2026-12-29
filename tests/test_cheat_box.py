@@ -28,7 +28,7 @@ win_to_apk = importlib.import_module("30_src.win_to_apk")
 unity_rt = importlib.import_module("30_src.unity_runtime")
 
 
-def _make_manifest_v3(package: str = "com.lgt.shell.template", version: str = "1.2.0", code: int = 3) -> bytes:
+def _make_manifest_v3(package: str = "com.lgt.shell.template", version: str = "1.3.0", code: int = 4) -> bytes:
     ns = "http://schemas.android.com/apk/res/android"
     strings = [package, "manifest", "package", "versionName", version, ns, "versionCode", "LGT WebView Game"]
     offsets = []

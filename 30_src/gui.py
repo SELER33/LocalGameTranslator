@@ -366,7 +366,7 @@ def freeze(widget, busy):
 class TranslatorApp:
     def __init__(self, root: tk.Tk):
         self.root = root
-        self.root.title("LocalGameTranslator  2.2.1    |    本地游戏翻译")
+        self.root.title("LocalGameTranslator  2.2.2    |    本地游戏翻译")
         _apply_app_icon(self.root)
         self.root.geometry("1020x640")
         self.root.minsize(820, 520)
@@ -597,7 +597,7 @@ class TranslatorApp:
         sidebar.pack(side="left", fill="y")
         ttk.Label(sidebar, text="游戏翻译", style="Brand.TLabel", font=(face, 14, "bold")).pack(anchor="w", padx=12)
         ttk.Label(sidebar, text="LocalGameTranslator", style="Rail.TLabel").pack(anchor="w", padx=12)
-        ttk.Label(sidebar, text="v2.2.1", style="Rail.TLabel").pack(anchor="w", padx=12, pady=(2, 20))
+        ttk.Label(sidebar, text="v2.2.2", style="Rail.TLabel").pack(anchor="w", padx=12, pady=(2, 20))
         self._main = main = ttk.Frame(self.root, padding=(20, 12, 20, 10))
         main.pack(side="left", fill="both", expand=True)
         self._header = header = row(main)
@@ -3700,8 +3700,9 @@ class TranslatorApp:
                 return
             for rec in list_save_snapshots(cur_p):
                 snap_cache.append(rec)
+                slot = rec.get("slot_name") or os.path.basename(rec.get("source_path", ""))
                 note = f"  [{rec['note']}]" if rec.get("note") else ""
-                snap_lb.insert(tk.END, f"{rec.get('created_at', '')}  ({rec.get('size', 0)} B){note}")
+                snap_lb.insert(tk.END, f"{rec.get('created_at', '')}  {slot}  ({rec.get('size', 0)} B){note}")
 
         def _create_snap():
             cur_p = state["path"] or save_var.get().strip()
@@ -3718,11 +3719,22 @@ class TranslatorApp:
 
         def _restore_snap():
             sel = snap_lb.curselection()
-            cur_p = state["path"] or save_var.get().strip()
-            if not sel or not cur_p:
+            if not sel:
+                return
+            cur_p = state["path"]
+            if not cur_p or not os.path.isfile(cur_p):
+                messagebox.showwarning("提示", "请先读取一个有效的存档文件。", parent=win)
+                return
+            if save_var.get().strip() != cur_p:
+                messagebox.showwarning("提示", "存档路径已变化，请重新读取存档后再还原。", parent=win)
                 return
             rec = snap_cache[sel[0]]
-            if not messagebox.askyesno("还原快照", f"将用 {rec.get('created_at')} 的快照覆盖当前存档（自动保留 .last.bak），继续吗？", parent=win):
+            slot = rec.get("slot_name") or os.path.basename(rec.get("source_path", ""))
+            prompt = (
+                f"目标槽位：{os.path.basename(cur_p)}\n快照所属槽位：{slot}\n"
+                f"将用 {rec.get('created_at')} 的快照覆盖当前存档（自动保留 .last.bak），继续吗？"
+            )
+            if not messagebox.askyesno("还原快照", prompt, parent=win):
                 return
             try:
                 restore_save_snapshot(cur_p, rec["id"])

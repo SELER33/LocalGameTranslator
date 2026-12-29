@@ -36,17 +36,30 @@ from .patcher import (
     resolve_game_engine,
 )
 
+try:
+    from ._release_pins import PINNED_SHELL_APK_SHA256, PINNED_SHELL_RELEASE_TAG
+except ImportError:
+    PINNED_SHELL_APK_SHA256 = ""
+    PINNED_SHELL_RELEASE_TAG = ""
+
 TEMPLATE_PACKAGE_NAME = "com.lgt.shell.template"
 TEMPLATE_APP_LABEL = "LGT WebView Game"
-MIN_SHELL_VERSION = (1, 2, 0)
+MIN_SHELL_VERSION = (1, 3, 0)
+MIN_SHELL_VERSION_CODE = 4
 SHELL_APK_FILENAME = "lgt_webview_shell.apk"
+SHELL_SHA256SUMS_FILENAME = "SHA256SUMS.txt"
 SHELL_CACHE_DIR = os.path.join(ROOT, "20_env", "android_shell")
 
-SHELL_APK_URLS = (
-    f"https://github.com/SELER33/LocalGameTranslator/releases/latest/download/{SHELL_APK_FILENAME}",
-    f"https://gh-proxy.org/https://github.com/SELER33/LocalGameTranslator/releases/latest/download/{SHELL_APK_FILENAME}",
-    f"https://ghfast.top/https://github.com/SELER33/LocalGameTranslator/releases/latest/download/{SHELL_APK_FILENAME}",
-)
+
+def _shell_download_urls(filename: str, release_tag: str = "") -> Tuple[str, ...]:
+    base = "https://github.com/SELER33/LocalGameTranslator/releases"
+    mirrors = ("", "https://gh-proxy.org/", "https://ghfast.top/")
+    paths = [f"download/{release_tag}"] if release_tag else []
+    paths.append("latest/download")
+    return tuple(dict.fromkeys(f"{mirror}{base}/{path}/{filename}" for path in paths for mirror in mirrors))
+
+
+SHELL_APK_URLS = _shell_download_urls(SHELL_APK_FILENAME)
 
 SHIM_TAG_START = "<!-- LGT_ANDROID_SHIM_START -->"
 SHIM_TAG_END = "<!-- LGT_ANDROID_SHIM_END -->"
@@ -593,6 +606,62 @@ def inspect_win_game_for_apk(game_dir: str) -> WinToApkInspectResult:
 
 
 # 3. WebView 壳模板校验与按需缓存下载
+def _sha256_file(path: str) -> str:
+    h = hashlib.sha256()
+    with open(path, "rb") as f:
+        for chunk in iter(lambda: f.read(65536), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def _normalize_sha256(value: Optional[str]) -> Optional[str]:
+    digest = (value or "").strip().lower()
+    if not digest:
+        return None
+    if not re.fullmatch(r"[0-9a-f]{64}", digest):
+        raise ValueError("壳模板 SHA-256 必须是 64 位十六进制字符串")
+    return digest
+
+
+def _parse_sha256sums(text: str, filename: str = SHELL_APK_FILENAME) -> Optional[str]:
+    target = os.path.basename(filename.replace("\\", "/")).lower()
+    for line in text.lstrip("\ufeff").splitlines():
+        match = re.fullmatch(r"([0-9a-fA-F]{64})[ \t]+[ *](.+)", line.strip())
+        if match and os.path.basename(match[2].replace("\\", "/")).lower() == target:
+            return match[1].lower()
+    return None
+
+
+def _fetch_release_shell_sha256(
+    urls: Optional[Tuple[str, ...]] = None,
+    log_cb: Optional[Callable[[str], None]] = None,
+    cancel_event: Optional[Any] = None,
+) -> Optional[str]:
+    if urls is None:
+        urls = _shell_download_urls(SHELL_SHA256SUMS_FILENAME, PINNED_SHELL_RELEASE_TAG)
+    for url in urls:
+        if cancel_event and cancel_event.is_set():
+            raise RuntimeError("用户已取消下载 WebView 壳模板。")
+        try:
+            with httpx.Client(follow_redirects=True, timeout=10.0) as client:
+                resp = client.get(url, headers={"User-Agent": "LocalGameTranslator/1.11"})
+            if resp.status_code != 200:
+                raise RuntimeError(f"HTTP {resp.status_code}")
+            digest = _parse_sha256sums(resp.text)
+            if not digest:
+                raise ValueError(f"未找到 {SHELL_APK_FILENAME} 的 SHA-256")
+        except Exception as exc:
+            if cancel_event and cancel_event.is_set():
+                raise RuntimeError("用户已取消下载 WebView 壳模板。") from exc
+            if log_cb:
+                log_cb(f"[Win转APK] 获取 {url} 失败 ({exc})")
+            continue
+        if cancel_event and cancel_event.is_set():
+            raise RuntimeError("用户已取消下载 WebView 壳模板。")
+        return digest
+    return None
+
+
 def _shell_identity(axml: bytes):
     pool = _parse_axml_string_pool(axml)
     data, strings = pool["tail"], pool["strings"]
@@ -630,10 +699,14 @@ def _shell_identity(axml: bytes):
 def is_valid_shell_template(
     apk_path: str,
     min_version: Optional[Tuple[int, int, int]] = None,
+    expected_sha256: Optional[str] = None,
 ) -> bool:
     if not apk_path or not os.path.isfile(apk_path) or not zipfile.is_zipfile(apk_path):
         return False
     try:
+        digest = _normalize_sha256(expected_sha256)
+        if digest and _sha256_file(apk_path) != digest:
+            return False
         with zipfile.ZipFile(apk_path, "r") as zf:
             names = set(zf.namelist())
             if "AndroidManifest.xml" not in names or "classes.dex" not in names:
@@ -642,7 +715,7 @@ def is_valid_shell_template(
             if (package != TEMPLATE_PACKAGE_NAME or TEMPLATE_APP_LABEL not in read_axml_strings(zf.read("AndroidManifest.xml"))
                     or not zf.read("classes.dex").startswith(b"dex\n") or zf.testzip() is not None):
                 return False
-            if version >= MIN_SHELL_VERSION and code < 3:
+            if version >= MIN_SHELL_VERSION and code < MIN_SHELL_VERSION_CODE:
                 return False
             if min_version is not None and version < min_version:
                 return False
@@ -657,31 +730,39 @@ def ensure_webview_shell_apk(
     log_cb: Optional[Callable[[str], None]] = None,
     progress_cb: Optional[Callable[[float, str], None]] = None,
     cancel_event: Optional[Any] = None,
+    expected_sha256: Optional[str] = None,
 ) -> str:
+    pinned_sha = _normalize_sha256(expected_sha256) or _normalize_sha256(PINNED_SHELL_APK_SHA256)
     if template_apk_path:
         cand = os.path.abspath(template_apk_path)
-        if not is_valid_shell_template(cand, min_version=None):
-            raise ValueError(f"指定的 WebView 壳模板 APK 无效或缺少 {TEMPLATE_PACKAGE_NAME}: {cand}")
+        if not is_valid_shell_template(cand, min_version=None, expected_sha256=pinned_sha):
+            raise ValueError(f"指定的 WebView 壳模板 APK 无效、SHA-256 不匹配或缺少 {TEMPLATE_PACKAGE_NAME}: {cand}")
         return cand
 
     cdir = os.path.abspath(cache_dir or SHELL_CACHE_DIR)
     cached = os.path.join(cdir, SHELL_APK_FILENAME)
-    if is_valid_shell_template(cached, min_version=MIN_SHELL_VERSION):
+    if is_valid_shell_template(cached, min_version=MIN_SHELL_VERSION, expected_sha256=pinned_sha):
         return cached
 
-    has_legacy_cache = is_valid_shell_template(cached, min_version=None)
+    has_legacy_cache = pinned_sha is None and is_valid_shell_template(cached, min_version=None)
     if has_legacy_cache and log_cb:
         log_cb("[Win转APK] 检测到旧版 WebView 壳模板，正在自动拉取新版（增强虚拟手柄）...")
 
+    resolved_sha = pinned_sha or _fetch_release_shell_sha256(log_cb=log_cb, cancel_event=cancel_event)
+    if not resolved_sha:
+        if has_legacy_cache:
+            if log_cb:
+                log_cb("[Win转APK] 无法获取官方 SHA256SUMS.txt，继续使用本地旧版壳模板")
+            return cached
+        raise RuntimeError("无法获取官方 SHA256SUMS.txt，已拒绝在无 SHA-256 校验的情况下下载壳模板。")
+
+    shell_urls = (_shell_download_urls(SHELL_APK_FILENAME, PINNED_SHELL_RELEASE_TAG)
+                  if PINNED_SHELL_RELEASE_TAG else SHELL_APK_URLS)
     os.makedirs(cdir, exist_ok=True)
     tmp_part = cached + "." + uuid.uuid4().hex + ".part"
 
-    def _accept_downloaded(path: str) -> bool:
-        if is_valid_shell_template(path, min_version=MIN_SHELL_VERSION):
-            return True
-        if not has_legacy_cache and is_valid_shell_template(path, min_version=None):
-            return True
-        return False
+    def _accept_downloaded(path: str, expected_sha256: str) -> bool:
+        return is_valid_shell_template(path, min_version=MIN_SHELL_VERSION, expected_sha256=expected_sha256)
 
     try:
         from .turbo_dl import download_with_33turbo
@@ -691,9 +772,9 @@ def ensure_webview_shell_apk(
                 progress_cb(0.03 + 0.14 * max(0.0, min(1.0, frac)), txt)
 
         if download_with_33turbo(
-            SHELL_APK_URLS,
+            shell_urls,
             tmp_part,
-            expected_sha256=None,
+            expected_sha256=resolved_sha,
             threads=8,
             log_cb=log_cb,
             progress_cb=_turbo_prog if progress_cb else None,
@@ -701,7 +782,7 @@ def ensure_webview_shell_apk(
         ):
             if cancel_event and cancel_event.is_set():
                 raise RuntimeError("用户已取消下载 WebView 壳模板。")
-            if _accept_downloaded(tmp_part):
+            if _accept_downloaded(tmp_part, expected_sha256=resolved_sha):
                 os.replace(tmp_part, cached)
                 if log_cb:
                     log_cb(f"[Win转APK] 33Turbo 下载并校验壳模板通过: {cached}")
@@ -711,12 +792,7 @@ def ensure_webview_shell_apk(
             except OSError:
                 pass
             if log_cb:
-                msg = (
-                    "[Win转APK] 远端壳模板尚未更新至新版，暂回退内置通道重试"
-                    if has_legacy_cache
-                    else "[安全拦截] 33Turbo 下载的壳模板校验失败，已删除并回退内置通道"
-                )
-                log_cb(msg)
+                log_cb("[安全拦截] 33Turbo 下载的壳模板 SHA-256、格式或版本校验失败，已删除并回退内置通道")
     except Exception as exc:
         if os.path.isfile(tmp_part):
             try:
@@ -730,7 +806,7 @@ def ensure_webview_shell_apk(
 
     headers = {"User-Agent": "LocalGameTranslator/1.11"}
     errors: List[str] = []
-    for url in SHELL_APK_URLS:
+    for url in shell_urls:
         if cancel_event and cancel_event.is_set():
             raise RuntimeError("用户已取消下载 WebView 壳模板。")
         host = url.split("://", 1)[-1].split("/", 1)[0]
@@ -753,8 +829,8 @@ def ensure_webview_shell_apk(
                                 progress_cb(0.05 + 0.1 * min(1.0, done / total), f"正在下载 WebView 壳模板 ({done // 1024} KB)...")
             if cancel_event and cancel_event.is_set():
                 raise RuntimeError("用户已取消下载 WebView 壳模板。")
-            if not _accept_downloaded(tmp_part):
-                raise RuntimeError("下载的壳模板校验失败或版本过旧")
+            if not _accept_downloaded(tmp_part, expected_sha256=resolved_sha):
+                raise RuntimeError("下载的壳模板 SHA-256、格式或版本校验失败")
             os.replace(tmp_part, cached)
             if log_cb:
                 log_cb(f"[Win转APK] 壳模板已缓存至: {cached}")

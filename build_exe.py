@@ -4,7 +4,9 @@ from __future__ import annotations
 
 import argparse
 import hashlib
+import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -24,6 +26,16 @@ def sha256_file(path: str) -> str:
     return h.hexdigest()
 
 
+def write_release_pins(dst_py: str, version: str, shell_sha256: str) -> None:
+    digest = (shell_sha256 or "").strip().lower()
+    if digest and not re.fullmatch(r"[0-9a-f]{64}", digest):
+        raise ValueError("壳模板 SHA-256 必须是 64 位十六进制字符串")
+    tag = f"v{version.strip().lstrip('vV')}" if digest else ""
+    with open(dst_py, "w", encoding="utf-8") as f:
+        f.write(f'PINNED_SHELL_APK_SHA256 = "{digest}"\n')
+        f.write(f"PINNED_SHELL_RELEASE_TAG = {json.dumps(tag)}\n")
+
+
 def _to_pe_4part_version(version: str) -> str:
     v = version.strip().lstrip("vV")
     parts = [p for p in v.split(".") if p.isdigit()]
@@ -32,7 +44,19 @@ def _to_pe_4part_version(version: str) -> str:
     return ".".join(parts[:4])
 
 
-def build(version: str = "2.1.5", jobs: int = 0, compiler: str = "mingw64", keep_tmp: bool = False) -> str:
+def build(
+    version: str = "2.1.5",
+    jobs: int = 0,
+    compiler: str = "mingw64",
+    keep_tmp: bool = False,
+    shell_apk: str = "",
+    shell_sha256: str = "",
+) -> str:
+    if shell_apk:
+        actual = sha256_file(shell_apk)
+        if shell_sha256 and shell_sha256.strip().lower() != actual:
+            raise ValueError("--shell-sha256 与 --shell-apk 的 SHA-256 不一致")
+        shell_sha256 = actual
     pe_version = _to_pe_4part_version(version)
     tmp_root = os.path.join(ROOT, "20_env", "tmp")
     stage = os.path.join(tmp_root, "build_stage")
@@ -48,6 +72,7 @@ def build(version: str = "2.1.5", jobs: int = 0, compiler: str = "mingw64", keep
     for fn in os.listdir(SRC_DIR):
         if fn.endswith(".py"):
             shutil.copy2(os.path.join(SRC_DIR, fn), os.path.join(stage, "gt_core", fn))
+    write_release_pins(os.path.join(stage, "gt_core", "_release_pins.py"), version, shell_sha256)
     assets_src = os.path.join(SRC_DIR, "assets")
     if os.path.isdir(assets_src):
         shutil.copytree(assets_src, os.path.join(stage, "gt_core", "assets"), dirs_exist_ok=True)
@@ -131,8 +156,11 @@ def main():
     ap.add_argument("--jobs", type=int, default=0, help="Parallel C compile jobs (0=auto)")
     ap.add_argument("--compiler", choices=("mingw64", "msvc"), default="mingw64")
     ap.add_argument("--keep-tmp", action="store_true", help="Keep intermediate Nuitka build dirs")
+    ap.add_argument("--shell-apk", default="", help="WebView shell APK to pin in the release")
+    ap.add_argument("--shell-sha256", default="", help="Expected SHA-256 of the WebView shell APK")
     args = ap.parse_args()
-    build(version=args.version, jobs=args.jobs, compiler=args.compiler, keep_tmp=args.keep_tmp)
+    build(version=args.version, jobs=args.jobs, compiler=args.compiler, keep_tmp=args.keep_tmp,
+          shell_apk=args.shell_apk, shell_sha256=args.shell_sha256)
 
 
 if __name__ == "__main__":

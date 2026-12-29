@@ -1,4 +1,4 @@
-- 修复旧版 RPG Maker MV（NW.js ≤ 0.29 / Chromium ≤ 65）运行 `zh_patch_nwjs.js` 时因缺少 `String.prototype.trimStart` / `trimEnd` 报错崩溃（`TypeError: s.trimStart is not a function`）的问题，全部替换为 ES5 正则实现。
-- 修复 RPG 数据修改箱在旧版 RPG Maker MV / Chromium 下被 `#GameCanvas` 遮挡及按钮挤压的问题：注入 `!important` 样式表与 `translateZ(0)` 独立合成层（并在启动/加载/开关面板时兜底重申 `z-index`）防止引擎清零内联 `zIndex`；将 `inset:0` 替换为 `top/left/right/bottom:0;width/height:100%`；移除旧版不支持的 Flexbox `gap` 并改用统一元素外边距间距。
-- 加固 NW.js 补丁脚本与 RPG 数据修改箱的旧版 Chromium 兼容性：移除 `addEventListener` 的 `{ once: true }` 选项对象并增加 `booted` 防重入标志，同时为 `WeakMap` 补充降级兜底。
-- 新增旧版 Chromium ES5/CSS 兼容性回归测试（显式移除 `trimStart`/`trimEnd` 与 `WeakMap` 后验证补丁查找与翻译正常，并校验修改箱脚本无 `inset:`/`gap:` 且包含 `!important` 层级与 `translateZ(0)` 合成层）。
+- 修复 RPG 存档快照串槽与校验缺失问题：按槽位隔离快照列表、还原与删除操作，还原前强制核对原始槽位及文件 SHA-256（兼容历史 16 位短哈希），并在 GUI 中显示槽位名称与路径变更拦截。
+- 修复运行期日语漏翻补采过度过滤问题：保留含汉字的日文/韩文条目（如「攻撃力が上昇した」），并识别 XUnity 译文残留假名的未完全翻译条目，同时继续跳过纯中文。
+- 升级 Android WebView 壳模板至 `1.3.0`（`versionCode=4`），并同步提高最低壳版本要求，确保已缓存 `1.2.0` 壳的用户自动升级获取新手柄预设。
+- 强化 APK 壳模板下载与缓存完整性校验：官方发行构建在 `build_exe.py` / CI 流程中固定 `lgt_webview_shell.apk` 的 SHA-256 与对应版本标签；33Turbo 与内置通道均强制校验 SHA-256，源码模式优先拉取官方 `SHA256SUMS.txt`，无法校验时默认拒绝下载（未固定哈希且本地已有合法旧缓存时保留离线回退）。

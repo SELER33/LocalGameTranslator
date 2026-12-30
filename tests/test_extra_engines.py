@@ -543,8 +543,17 @@ class TestPGMMVEngine(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.mkdtemp(prefix="lgt_pgmmv_")
         self.codec = importlib.import_module("30_src.pgmmv_codec")
+        self.font_manager = importlib.import_module("30_src.font_manager")
+        self._old_no_dl = os.environ.get("LGT_NO_FONT_DOWNLOAD")
+        os.environ["LGT_NO_FONT_DOWNLOAD"] = "1"
+        self.font_manager._FONT_META_CACHE.clear()
 
     def tearDown(self):
+        if self._old_no_dl is None:
+            os.environ.pop("LGT_NO_FONT_DOWNLOAD", None)
+        else:
+            os.environ["LGT_NO_FONT_DOWNLOAD"] = self._old_no_dl
+        self.font_manager._FONT_META_CACHE.clear()
         shutil.rmtree(self.tmp, ignore_errors=True)
 
     def _write_zh(self, mapping: dict[str, str]) -> str:
@@ -684,13 +693,27 @@ class TestPGMMVEngine(unittest.TestCase):
         }
 
     def test_pgmmv_encrypted_full_lifecycle(self):
+        from unittest import mock
+        from tests.test_font_manager import build_minimal_ttf
+
         g = os.path.join(self.tmp, "pgmmv_enc")
         data_dir = os.path.join(g, "Resources", "data")
         fonts_dir = os.path.join(g, "Resources", "fonts")
+        cache_fonts_dir = os.path.join(self.tmp, "cache_fonts")
         os.makedirs(data_dir)
         os.makedirs(fonts_dir)
+        os.makedirs(cache_fonts_dir)
+
+        # 游戏自带裁剪子集字体：缺失 … 与 ！
+        subset_chars = "你好，勇者大人。准备好了吗？出发示例物语冒险开始了♥"
         with open(os.path.join(fonts_dir, "SourceHanSansCN-Regular.ttf"), "wb") as f:
-            f.write(b"TTF_STUB")
+            f.write(build_minimal_ttf(subset_chars))
+
+        # 缓存中的完整字体：包含 CORE_GLYPH_PROBE 与全部译文字符
+        complete_chars = self.font_manager.CORE_GLYPH_PROBE + subset_chars + "…！～"
+        complete_fp = os.path.join(cache_fonts_dir, self.font_manager.COMPLETE_FONT_FILENAME)
+        with open(complete_fp, "wb") as f:
+            f.write(build_minimal_ttf(complete_chars))
 
         raw_key = b"unit_test_21byte_key!"
         info_obj = {
@@ -718,7 +741,8 @@ class TestPGMMVEngine(unittest.TestCase):
 
         res = extractor.extract_from_game_dir(g, out_json_path=os.path.join(self.tmp, "pg_ext.json"))
         self.assertEqual(res.engine, "pgmmv")
-        items = json.load(open(res.out_json_path, encoding="utf-8"))
+        with open(res.out_json_path, encoding="utf-8") as rf:
+            items = json.load(rf)
         self.assertIn("こんにちは、勇者様。\n準備はいいですか？", items)
         self.assertIn("出発する", items)
         self.assertIn("サンプルの物語", items)
@@ -728,35 +752,84 @@ class TestPGMMVEngine(unittest.TestCase):
         self.assertNotIn("内部ノード名", items)
 
         zh_p = self._write_zh({
-            "こんにちは、勇者様。\n準備はいいですか？": "你好，勇者大人。\n准备好了吗？",
+            "こんにちは、勇者様。\n準備はいいですか？": "你好……勇者大人！\n准备好了吗？♥",
             "出発する": "出发",
             "サンプルの物語": "示例物语",
             "冒険が始まる。": "冒险开始了。",
         })
-        eng, _ = patcher.install_patch_to_game(zh_p, g)
+        with mock.patch.object(self.font_manager, "CUSTOM_FONT_DIR", cache_fonts_dir):
+            eng, _ = patcher.install_patch_to_game(zh_p, g)
         self.assertEqual(eng, "pgmmv")
 
-        patched_raw = open(proj_fp, "rb").read()
+        # 应拒收子集自带字体，部署完整 zh_font.ttf 并保留原样 …/！/♥
+        zh_font_installed = os.path.join(fonts_dir, "zh_font.ttf")
+        self.assertTrue(os.path.isfile(zh_font_installed))
+
+        with open(proj_fp, "rb") as rf:
+            patched_raw = rf.read()
         self.assertTrue(patched_raw.startswith(b"enc"))
         dec_proj = json.loads(self.codec.decrypt_pgmmv_resource(patched_raw, raw_key).decode("utf-8"))
         leaf0 = dec_proj["textList"][0]["children"][0]["text"]["ja_JP"]
-        self.assertEqual(leaf0, "你好，勇者大人。\n准备好了吗？")
+        self.assertEqual(leaf0, "你好……勇者大人！\n准备好了吗？♥")
         self.assertEqual(dec_proj["gameInformation"]["title"], "示例物语")
-        # 位图字体保持不变，TTF 字体升级为内置 SourceHanSansCN-Regular
+        # 位图字体保持不变，TTF 字体升级为 zh_font
         self.assertEqual(dec_proj["fontList"][0]["fontName"], "")
-        self.assertEqual(dec_proj["fontList"][1]["fontName"], "SourceHanSansCN-Regular")
-        self.assertEqual(dec_proj["fontList"][1]["localeSettings"]["ja_JP"]["fontName"], "SourceHanSansCN-Regular")
+        self.assertEqual(dec_proj["fontList"][1]["fontName"], "zh_font")
+        self.assertEqual(dec_proj["fontList"][1]["localeSettings"]["ja_JP"]["fontName"], "zh_font")
 
-        patched_info = json.load(open(info_fp, encoding="utf-8"))
+        with open(info_fp, encoding="utf-8") as rf:
+            patched_info = json.load(rf)
         self.assertEqual(patched_info["key"], info_obj["key"])
         self.assertEqual(patched_info["title"], "示例物语")
 
         u_eng, _ = patcher.uninstall_patch_from_game(g)
         self.assertEqual(u_eng, "pgmmv")
-        self.assertEqual(open(proj_fp, "rb").read(), proj_enc)
-        self.assertEqual(open(info_fp, "rb").read(), info_bytes)
+        self.assertFalse(os.path.exists(zh_font_installed))
+        with open(proj_fp, "rb") as rf:
+            self.assertEqual(rf.read(), proj_enc)
+        with open(info_fp, "rb") as rf:
+            self.assertEqual(rf.read(), info_bytes)
         self.assertFalse(os.path.exists(os.path.join(g, "zh_patch_manifest.json")))
         self.assertFalse(os.path.exists(os.path.join(g, "uninstall_zh_patch.bat")))
+
+    def test_pgmmv_offline_subset_fallback(self):
+        from unittest import mock
+        from tests.test_font_manager import build_minimal_ttf
+
+        g = os.path.join(self.tmp, "pgmmv_offline")
+        data_dir = os.path.join(g, "Resources", "data")
+        fonts_dir = os.path.join(g, "Resources", "fonts")
+        empty_cache = os.path.join(self.tmp, "empty_cache_off")
+        os.makedirs(data_dir)
+        os.makedirs(fonts_dir)
+        os.makedirs(empty_cache)
+
+        # 仅有子集字体（无 …/！/～，但含 ⋯/!/~/♥）
+        subset_fp = os.path.join(fonts_dir, "SourceHanSansCN-Regular.ttf")
+        with open(subset_fp, "wb") as f:
+            f.write(build_minimal_ttf("你好勇者大人准备好了吗？出发示例物语冒险开始了⋯!~♥\n"))
+
+        info_obj = {"title": "サンプルの物語", "author": "", "genre": "", "description": "", "projectFolderSave": False}
+        with open(os.path.join(data_dir, "info.json"), "wb") as f:
+            f.write(json.dumps(info_obj, ensure_ascii=False).encode("utf-8"))
+        proj_fp = os.path.join(data_dir, "project.json")
+        with open(proj_fp, "wb") as f:
+            f.write(json.dumps(self._make_sample_project(), ensure_ascii=False).encode("utf-8"))
+
+        zh_p = self._write_zh({
+            "こんにちは、勇者様。\n準備はいいですか？": "你好……勇者大人！～♥",
+            "出発する": "出发",
+        })
+        with (
+            mock.patch.object(self.font_manager, "CUSTOM_FONT_DIR", empty_cache),
+            mock.patch.object(self.font_manager, "SYSTEM_TTF_CANDIDATES", ()),
+        ):
+            eng, msg = patcher.install_patch_to_game(zh_p, g)
+        self.assertEqual(eng, "pgmmv")
+        self.assertIn("已替换缺字标点", msg)
+        with open(proj_fp, "rb") as rf:
+            patched_proj = json.loads(rf.read().decode("utf-8"))
+        self.assertEqual(patched_proj["textList"][0]["children"][0]["text"]["ja_JP"], "你好⋯⋯勇者大人!~♥")
 
     def test_pgmmv_plaintext_full_lifecycle(self):
         g = os.path.join(self.tmp, "pgmmv_plain")

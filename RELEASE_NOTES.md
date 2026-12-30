@@ -1,4 +1,6 @@
-- 新增 **Pixel Game Maker MV（PGMMV）** 原生全流程支持：内置纯 Python / MITNC-1.0 净室实现的 Twofish-128/192/256 与 Weakfish 编解码器（`30_src/pgmmv_codec.py`），自动识别加密（`enc` 文件头）与明文 `Resources/data/project.json` 及 `info.json`。
-- 高速解密与精准提取：支持自动剥离密钥尾零对齐引擎原生密钥长度，解密路径自动启用 `numpy` 向量化批处理（大型加密 `project.json` 数秒内完成解密）；仅提取 `textList` 叶子文本、`gameInformation` 与 `info.json` 展示字段，避免误提内部对象/变量名。
-- 无损补丁、字体自动升级与一键卸载：补丁回写时保留原加密格式自动重加密并保持 `info.json` 密钥不变；自动检测并切换非位图 TTF 字体至内置 `SourceHanSansCN-Regular.ttf`（或系统 `.ttf` 中文字体回退）以消除中文缺字方块，同时保留原版位图数字字体；全程 `.zh_bak` 备份并生成清单与 `uninstall_zh_patch.bat` 支持一键无损还原。
-- 完善引擎接线与单元测试：在提取器、补丁器、CLI（`--engine pgmmv`）与主界面完整接入 PGMMV，并新增 Twofish 官方测试向量、Weakfish/资源往返及加密/明文全生命周期合成单元测试（全部 160 项测试通过）。
+- 新增统一中文字体与字形完整度校验模块（`30_src/font_manager.py`）：内置纯 Python `cmap`（Format 4 / Format 12）解析器与静态独立 TTF 校验器，自动拒绝游戏自带的裁剪子集字体、`.ttc` 合集误改名与可变字体（`fvar`）。
+- 接入 **33Turbo 按需缓存完整开源中文字体**：默认按需下载并强校验 SHA-256 的静态全字库 `LXGWNeoXiHeiPlus.ttf`（`v1.309`，含 33,520 码位，覆盖完整 GB2312、`…`、`！`、`～`、`♥`、`♡` 等常用全角标点与符号），彻底解决部分游戏缺字显示方框问题。
+- 全引擎字体策略统一升级：
+  - **PGMMV / Godot / Ren'Py PC**：安装补丁时自动审计实际译文字符缺口，若游戏自带字体缺字则自动切换完整 `zh_font.ttf`；离线环境自动按缺字最少回退至系统静态 `.ttf`，并对缺失标点/符号执行等形替换兜底。
+  - **NW.js / RPG Maker MV & MZ**：优化 `standardFontFace` 与 `mainFontFace` 的字体回退链（`Microsoft YaHei`、`SimHei`、`Heiti SC`、`Segoe UI Symbol`），同时保留 Android 壳默认系统字体策略。
+- 补全合成字体测试与 CI 离线稳定性：新增 `tests/test_font_manager.py` 与 PGMMV 子集字体拒收/离线等形回退用例，CI 单元测试默认启用 `LGT_NO_FONT_DOWNLOAD=1` 保证离线可重现。

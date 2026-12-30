@@ -7,9 +7,9 @@ on:
   workflow_dispatch:
     inputs:
       version:
-        description: "Semver version (3-part, e.g. 2.3.1)"
+        description: "Semver version (3-part, e.g. 2.3.2)"
         required: true
-        default: "2.3.1"
+        default: "2.3.2"
 
 permissions:
   contents: write
@@ -64,6 +64,8 @@ jobs:
           print(f'[OK] Hygiene check passed across {len(files)} tracked files.')
           '@ | python -
       - name: Run unit tests before build
+        env:
+          LGT_NO_FONT_DOWNLOAD: "1"
         run: python -m unittest discover -s tests -v
       - name: Select Java for the Android shell
         uses: actions/setup-java@v4
@@ -79,7 +81,7 @@ jobs:
           $tag = "${{ github.ref_name }}"
           if ($tag -match "^v(\d+\.\d+\.\d+)$") { $ver = "$($Matches[1])" }
           elseif ("${{ inputs.version }}") { $ver = "${{ inputs.version }}" }
-          else { $ver = "2.3.1" }
+          else { $ver = "2.3.2" }
           python build_exe.py --version $ver --compiler mingw64 --shell-apk lgt_webview_shell.apk
       - name: Generate SHA256 checksum
         shell: pwsh

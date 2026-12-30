@@ -476,7 +476,12 @@ def install_godot_patch(
     changed: Dict[str, str],
     pick_font_fn: Callable[[], Optional[str]],
     write_uninstall_bat_fn: Callable[..., Any],
+    log_cb: Optional[Callable[[str], None]] = None,
+    progress_cb: Optional[Callable[[float, str], None]] = None,
+    cancel_event: Optional[Any] = None,
 ) -> Tuple[str, str]:
+    from .font_manager import is_standalone_ttf, resolve_best_chinese_font
+
     patch_dir = os.path.join(game_root, "lgt_zh")
     os.makedirs(patch_dir, exist_ok=True)
     po_path = os.path.join(patch_dir, "lgt_zh_patch.po")
@@ -499,8 +504,20 @@ def install_godot_patch(
     created.append(os.path.relpath(json_path, game_root))
 
     font_rel = ""
-    font_src = pick_font_fn()
-    if font_src and os.path.isfile(font_src):
+    resolved = resolve_best_chinese_font(
+        required_texts=changed.values(),
+        prefer_ttf_only=True,
+        allow_download=True,
+        log_cb=log_cb,
+        progress_cb=progress_cb,
+        cancel_event=cancel_event,
+    )
+    font_src: Optional[str] = resolved.path if resolved else None
+    if not font_src:
+        cand = pick_font_fn()
+        if cand and os.path.isfile(cand) and is_standalone_ttf(cand):
+            font_src = cand
+    if font_src and os.path.isfile(font_src) and is_standalone_ttf(font_src):
         dst_font = os.path.join(patch_dir, "zh_font.ttf")
         shutil.copy2(font_src, dst_font)
         font_rel = "res://lgt_zh/zh_font.ttf"
@@ -1821,36 +1838,6 @@ def extract_pgmmv(
     return 2, warnings
 
 
-def _pick_pgmmv_chinese_font(
-    game_root: str,
-    pick_chinese_font_fn: Callable[[], Optional[str]],
-    created_files: List[str],
-) -> Tuple[Optional[str], Optional[str]]:
-    fonts_dir = os.path.join(game_root, "Resources", "fonts")
-    builtin_shs = os.path.join(fonts_dir, "SourceHanSansCN-Regular.ttf")
-    if os.path.isfile(builtin_shs):
-        return "SourceHanSansCN-Regular", "Source Han Sans CN"
-
-    src_font: Optional[str] = None
-    cand = pick_chinese_font_fn()
-    if cand and os.path.isfile(cand) and cand.lower().endswith(".ttf"):
-        src_font = cand
-    if not src_font:
-        for sys_cand in (r"C:\Windows\Fonts\simhei.ttf", r"C:\Windows\Fonts\Deng.ttf"):
-            if os.path.isfile(sys_cand):
-                src_font = sys_cand
-                break
-    if not src_font:
-        return None, None
-
-    os.makedirs(fonts_dir, exist_ok=True)
-    dst_font = os.path.join(fonts_dir, "zh_font.ttf")
-    if not os.path.isfile(dst_font):
-        shutil.copy2(src_font, dst_font)
-        created_files.append(os.path.relpath(dst_font, game_root))
-    return "zh_font", "zh_font"
-
-
 def _atomic_write_bytes(path: str, data: bytes) -> None:
     tmp = path + ".tmp"
     with open(tmp, "wb") as wf:
@@ -1864,7 +1851,17 @@ def install_pgmmv_patch(
     pick_chinese_font_fn: Callable[[], Optional[str]],
     write_uninstall_bat_fn: Callable[..., Any],
     log_cb: Optional[Callable[[str], None]] = None,
+    progress_cb: Optional[Callable[[float, str], None]] = None,
+    cancel_event: Optional[Any] = None,
 ) -> Tuple[str, str]:
+    from .font_manager import (
+        ResolvedFont,
+        apply_cmap_fallback_replacements,
+        audit_missing_glyphs,
+        is_standalone_ttf,
+        read_font_codepoints,
+        resolve_best_chinese_font,
+    )
     from .pgmmv_codec import encrypt_pgmmv_resource
 
     info_obj, proj_obj, raw_key, was_encrypted, proj_fp, info_fp = _load_pgmmv_data(game_root, log_cb=log_cb)
@@ -1910,9 +1907,66 @@ def install_pgmmv_patch(
     backups: List[Tuple[str, str]] = []
     font_hits = 0
     zh_font_name: Optional[str] = None
+    zh_ttf_name: Optional[str] = None
+    fallback_replaced = 0
+    remaining_missing = 0
+
     if text_hits > 0:
-        zh_font_name, zh_ttf_name = _pick_pgmmv_chinese_font(game_root, pick_chinese_font_fn, created_files)
-        if zh_font_name and zh_ttf_name:
+        required_texts: List[str] = []
+        for nd in _iter_pgmmv_leaves(proj_obj.get("textList")):
+            tmap = nd.get("text")
+            if isinstance(tmap, dict):
+                for v in tmap.values():
+                    if isinstance(v, str) and v:
+                        required_texts.append(v)
+        if isinstance(game_info, dict):
+            for fld in ("title", "description", "genre"):
+                gv = game_info.get(fld)
+                if isinstance(gv, str) and gv:
+                    required_texts.append(gv)
+
+        fonts_dir = os.path.join(game_root, "Resources", "fonts")
+        builtin_shs = os.path.join(fonts_dir, "SourceHanSansCN-Regular.ttf")
+        bundled_cands: List[Tuple[str, str]] = []
+        if os.path.isfile(builtin_shs):
+            bundled_cands.append((builtin_shs, "Source Han Sans CN"))
+
+        resolved = resolve_best_chinese_font(
+            required_texts=required_texts,
+            bundled_candidates=bundled_cands,
+            prefer_ttf_only=True,
+            allow_download=True,
+            log_cb=log_cb,
+            progress_cb=progress_cb,
+            cancel_event=cancel_event,
+        )
+        if resolved is None:
+            cand = pick_chinese_font_fn()
+            if cand and os.path.isfile(cand) and is_standalone_ttf(cand):
+                cps = read_font_codepoints(cand)
+                miss = audit_missing_glyphs(required_texts, cand, include_probe=False)
+                resolved = ResolvedFont(
+                    path=cand,
+                    family_name=os.path.splitext(os.path.basename(cand))[0],
+                    is_bundled=False,
+                    missing_chars=miss,
+                    codepoints=cps,
+                )
+
+        if resolved is not None:
+            if resolved.is_bundled:
+                zh_font_name = os.path.splitext(os.path.basename(resolved.path))[0]
+                zh_ttf_name = resolved.family_name
+            else:
+                os.makedirs(fonts_dir, exist_ok=True)
+                dst_font = os.path.join(fonts_dir, "zh_font.ttf")
+                shutil.copy2(resolved.path, dst_font)
+                rel_font = os.path.relpath(dst_font, game_root)
+                if rel_font not in created_files:
+                    created_files.append(rel_font)
+                zh_font_name = "zh_font"
+                zh_ttf_name = resolved.family_name
+
             for nd in _iter_pgmmv_leaves(proj_obj.get("fontList")):
                 if nd.get("imageFontFlag"):
                     continue
@@ -1925,6 +1979,50 @@ def install_pgmmv_patch(
                             ls["fontName"] = zh_font_name
                             ls["ttfName"] = zh_ttf_name
                 font_hits += 1
+
+            # 离线兜底：若选中字体仍缺字，自动执行等形标点/符号替换避免出现方框
+            if resolved.missing_chars:
+                cps = resolved.codepoints
+                for nd in _iter_pgmmv_leaves(proj_obj.get("textList")):
+                    tmap = nd.get("text")
+                    if not isinstance(tmap, dict):
+                        continue
+                    for loc, val in list(tmap.items()):
+                        if isinstance(val, str) and val:
+                            new_val, n_rep = apply_cmap_fallback_replacements(val, cps)
+                            if n_rep > 0:
+                                tmap[loc] = new_val
+                                fallback_replaced += n_rep
+                if isinstance(game_info, dict):
+                    for fld in ("title", "description", "genre"):
+                        gv = game_info.get(fld)
+                        if isinstance(gv, str) and gv:
+                            new_gv, n_rep = apply_cmap_fallback_replacements(gv, cps)
+                            if n_rep > 0:
+                                game_info[fld] = new_gv
+                                fallback_replaced += n_rep
+                post_texts: List[str] = []
+                for nd in _iter_pgmmv_leaves(proj_obj.get("textList")):
+                    tmap = nd.get("text")
+                    if isinstance(tmap, dict):
+                        for v in tmap.values():
+                            if isinstance(v, str) and v:
+                                post_texts.append(v)
+                if isinstance(game_info, dict):
+                    for fld in ("title", "description", "genre"):
+                        gv = game_info.get(fld)
+                        if isinstance(gv, str) and gv:
+                            post_texts.append(gv)
+                post_miss = audit_missing_glyphs(post_texts, resolved.path, include_probe=False)
+                remaining_missing = sum(post_miss.values())
+                if log_cb:
+                    log_cb(
+                        f"[PGMMV] 离线字体兜底：使用 {resolved.family_name}，"
+                        f"已替换缺失标点/符号 {fallback_replaced:,} 处，剩余缺字 {remaining_missing:,} 处"
+                    )
+            else:
+                if log_cb:
+                    log_cb(f"[PGMMV] 字体字形质检通过：0 缺字（{resolved.family_name}）")
 
     proj_bytes = json.dumps(proj_obj, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
     if was_encrypted:
@@ -1966,9 +2064,10 @@ def install_pgmmv_patch(
         rel_restore_pairs=backups,
         done_msg="PGMMV Chinese patch removed and original files restored.",
     )
-    font_desc = f"升级 {font_hits} 个 TTF 字体为 {zh_font_name}" if zh_font_name and font_hits else "保持原字体"
+    font_desc = f"升级 {font_hits} 个 TTF 字体为 {zh_ttf_name or zh_font_name}" if zh_font_name and font_hits else "保持原字体"
+    fb_desc = f"，已替换缺字标点 {fallback_replaced:,} 处" if fallback_replaced else ""
     enc_desc = "已原格式重加密" if was_encrypted else "明文写回"
     return (
         "pgmmv",
-        f"已安装 PGMMV 中文补丁（回写 {text_hits:,} 条文本，{font_desc}，{enc_desc}，支持一键无损卸载）",
+        f"已安装 PGMMV 中文补丁（回写 {text_hits:,} 条文本，{font_desc}{fb_desc}，{enc_desc}，支持一键无损卸载）",
     )

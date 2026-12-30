@@ -195,7 +195,7 @@ ENGINE_GUIDE_TEXT = """【支持的游戏引擎类型与补丁工作原理】
 • 补丁原理：
   1) 向 game\\ 写入精简译文词典 zh_patch.json（只含实际译文，不含代码键）与轻量脚本 z_zh_patch.rpy；
   2) 通过 Ren'Py 官方钩子 config.replace_text 与 config.say_menu_text_filter 在文本显示前实时替换为中文，支持外层 {i}...{/i} 标签与多行自动匹配，且与游戏原有钩子链式兼容；
-  3) 自动从 Windows 系统复制清晰中文字体（黑体 simhei.ttf，全分辨率通用锚定）到 game\\fonts\\zh_font.ttf 并覆盖默认字体，彻底避免英文游戏显示中文出现「□□□」方块。
+  3) 自动采用完整开源中文字体（霞鹜新晰黑 Plus，33Turbo 自动缓存，离线回退系统黑体）并校验字形完整性，彻底避免英文/日文游戏显示中文出现「□□□」方块。
 • 如何还原：双击游戏根目录生成的 uninstall_zh_patch.bat，或直接删除上述 3 个文件即可 100% 恢复原版。
 
 ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
@@ -369,7 +369,7 @@ def freeze(widget, busy):
 class TranslatorApp:
     def __init__(self, root: tk.Tk):
         self.root = root
-        self.root.title("LocalGameTranslator  2.3.1    |    本地游戏翻译")
+        self.root.title("LocalGameTranslator  2.3.2    |    本地游戏翻译")
         _apply_app_icon(self.root)
         self.root.geometry("1020x640")
         self.root.minsize(820, 520)
@@ -600,7 +600,7 @@ class TranslatorApp:
         sidebar.pack(side="left", fill="y")
         ttk.Label(sidebar, text="游戏翻译", style="Brand.TLabel", font=(face, 14, "bold")).pack(anchor="w", padx=12)
         ttk.Label(sidebar, text="LocalGameTranslator", style="Rail.TLabel").pack(anchor="w", padx=12)
-        ttk.Label(sidebar, text="v2.3.1", style="Rail.TLabel").pack(anchor="w", padx=12, pady=(2, 20))
+        ttk.Label(sidebar, text="v2.3.2", style="Rail.TLabel").pack(anchor="w", padx=12, pady=(2, 20))
         self._main = main = ttk.Frame(self.root, padding=(20, 12, 20, 10))
         main.pack(side="left", fill="both", expand=True)
         self._header = header = row(main)

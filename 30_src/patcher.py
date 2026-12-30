@@ -26,6 +26,7 @@ from .quality import strip_outer_style_tags
 CUSTOM_FONT_DIR = os.path.join(ROOT, "20_env", "fonts")
 SYSTEM_FONT_CANDIDATES = [
     r"C:\Windows\Fonts\simhei.ttf",
+    r"C:\Windows\Fonts\STXIHEI.TTF",
     r"C:\Windows\Fonts\Deng.ttf",
     r"C:\Windows\Fonts\msyh.ttc",
     r"C:\Windows\Fonts\simsun.ttc",
@@ -949,8 +950,8 @@ NWJS_PATCH_JS = r'''/* 自动生成：NW.js 通用中文补丁（支持 RPG Make
             return "sans-serif";
           }
           var f = orig.call(this) || "GameFont";
-          if (f.indexOf("SimHei") < 0) {
-            return '"SimHei", "Heiti SC", "Microsoft YaHei", ' + f + ", sans-serif";
+          if (f.indexOf("Microsoft YaHei") < 0 && f.indexOf("SimHei") < 0) {
+            return '"Microsoft YaHei", "SimHei", "Heiti SC", "Segoe UI Symbol", ' + f + ", sans-serif";
           }
           return f;
         };
@@ -966,13 +967,18 @@ NWJS_PATCH_JS = r'''/* 自动生成：NW.js 通用中文补丁（支持 RPG Make
     }
 
     if (window.Game_System && Game_System.prototype) {
-      if (window.__ZH_PATCH_ANDROID_DEFAULT_FONT__) {
-        wrapProto(Game_System.prototype, "mainFontFace", function (_orig) {
-          return function () {
+      wrapProto(Game_System.prototype, "mainFontFace", function (orig) {
+        return function () {
+          if (window.__ZH_PATCH_ANDROID_DEFAULT_FONT__) {
             return "sans-serif";
-          };
-        });
-      }
+          }
+          var f = (orig && orig.call(this)) || "GameFont";
+          if (f.indexOf("Microsoft YaHei") < 0 && f.indexOf("SimHei") < 0) {
+            return f + ', "Microsoft YaHei", "SimHei", "Segoe UI Symbol", sans-serif';
+          }
+          return f;
+        };
+      });
       if (Math.abs(fontScale - 1.0) > 0.005) {
         wrapProto(Game_System.prototype, "mainFontSize", function (orig) {
           return function () {
@@ -1499,15 +1505,29 @@ def _write_uninstall_bat(
     ])
 
 
-def pick_chinese_font() -> str | None:
-    if os.path.isdir(CUSTOM_FONT_DIR):
-        for fn in sorted(os.listdir(CUSTOM_FONT_DIR)):
-            if fn.lower().endswith((".ttf", ".otf", ".ttc")):
-                p = os.path.join(CUSTOM_FONT_DIR, fn)
-                if os.path.isfile(p):
-                    return p
+def pick_chinese_font(
+    required_texts: Optional[Any] = None,
+    prefer_ttf_only: bool = True,
+    allow_download: bool = False,
+    log_cb: Optional[Callable[[str], None]] = None,
+    progress_cb: Optional[Callable[[float, str], None]] = None,
+    cancel_event: Optional[Any] = None,
+) -> str | None:
+    from .font_manager import is_standalone_ttf, resolve_best_chinese_font
+
+    resolved = resolve_best_chinese_font(
+        required_texts=required_texts,
+        prefer_ttf_only=prefer_ttf_only,
+        allow_download=allow_download,
+        fonts_dir=CUSTOM_FONT_DIR,
+        log_cb=log_cb,
+        progress_cb=progress_cb,
+        cancel_event=cancel_event,
+    )
+    if resolved and os.path.isfile(resolved.path):
+        return resolved.path
     for p in SYSTEM_FONT_CANDIDATES:
-        if os.path.isfile(p):
+        if os.path.isfile(p) and (not prefer_ttf_only or is_standalone_ttf(p)):
             return p
     return None
 
@@ -2383,7 +2403,14 @@ def install_patch_to_game(
             for stale in (cb_rpy, cb_rpyc):
                 if os.path.isfile(stale):
                     os.remove(stale)
-        font_src = pick_chinese_font()
+        font_src = pick_chinese_font(
+            required_texts=changed.values(),
+            prefer_ttf_only=True,
+            allow_download=True,
+            log_cb=log_cb,
+            progress_cb=progress_cb,
+            cancel_event=cancel_event,
+        )
         if font_src:
             fonts_dir = os.path.join(target, "fonts")
             os.makedirs(fonts_dir, exist_ok=True)
@@ -2593,7 +2620,10 @@ def install_patch_to_game(
 
     if engine == "godot":
         from .extra_engines import install_godot_patch
-        return install_godot_patch(game_root, changed, pick_chinese_font, _write_uninstall_bat)
+        return install_godot_patch(
+            game_root, changed, pick_chinese_font, _write_uninstall_bat,
+            log_cb=log_cb, progress_cb=progress_cb, cancel_event=cancel_event,
+        )
 
     if engine == "artemis":
         from .extra_engines import install_artemis_patch
@@ -2621,7 +2651,10 @@ def install_patch_to_game(
 
     if engine == "pgmmv":
         from .extra_engines import install_pgmmv_patch
-        return install_pgmmv_patch(game_root, changed, pick_chinese_font, _write_uninstall_bat, log_cb=log_cb)
+        return install_pgmmv_patch(
+            game_root, changed, pick_chinese_font, _write_uninstall_bat,
+            log_cb=log_cb, progress_cb=progress_cb, cancel_event=cancel_event,
+        )
 
     if engine == "kirikiri":
         ks_dir = target

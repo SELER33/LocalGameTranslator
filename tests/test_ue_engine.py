@@ -31,15 +31,16 @@ def _pack_custom_pak(
     is_v8a: bool = False,
     compression_method: str = "",
     compress_zlib: bool = False,
+    block_size: int = 0,
     encrypted_index: bool = False,
     mount_point: str = "../../../",
 ) -> str:
-    """构造合成 UE .pak（支持 V4 / V8A / V8B / V11、Zlib、压缩方法表与加密索引标记）。"""
+    """构造合成 UE .pak（支持 V4 / V8A / V8B / V11、单/多块 Zlib、压缩方法表与加密索引标记）。"""
     os.makedirs(os.path.dirname(os.path.abspath(out_path)), exist_ok=True)
     comp_methods = [compression_method] if compression_method else []
     comp_idx = 1 if compression_method else 0
 
-    def _pack_entry(offset: int, csz: int, usz: int, sha1: bytes, c_idx: int, blocks: list[tuple[int, int]]) -> bytes:
+    def _pack_entry(offset: int, csz: int, usz: int, sha1: bytes, c_idx: int, blocks: list[tuple[int, int]], blk_sz: int = 0) -> bytes:
         buf = bytearray(struct.pack("<qqq", offset, csz, usz))
         buf.extend(bytes([c_idx]) if is_v8a else struct.pack("<I", c_idx))
         buf.extend(sha1)
@@ -47,27 +48,34 @@ def _pack_custom_pak(
             buf.extend(struct.pack("<I", len(blocks)))
             for bs, be in blocks:
                 buf.extend(struct.pack("<qq", bs, be))
-        buf.extend(struct.pack("<BI", 0, usz if c_idx != 0 else 0))
+        buf.extend(struct.pack("<BI", 0, blk_sz if c_idx != 0 else 0))
         return bytes(buf)
 
     payload = bytearray()
-    records: list[tuple[str, int, int, int, bytes, int, list[tuple[int, int]]]] = []
+    records: list[tuple[str, int, int, int, bytes, int, list[tuple[int, int]], int]] = []
     for rel, raw in sorted(files.items()):
         entry_off = len(payload)
         if compress_zlib and comp_idx != 0:
-            comp_blob = zlib.compress(raw)
-            hdr_dummy = _pack_entry(0, len(comp_blob), len(raw), hashlib.sha1(comp_blob).digest(), comp_idx, [(0, 0)])
-            blk_start = len(hdr_dummy) if version >= 7 else (entry_off + len(hdr_dummy))
-            blk_end = blk_start + len(comp_blob)
+            eff_blk = block_size if block_size > 0 else max(len(raw), 1)
+            chunks = [raw[i : i + eff_blk] for i in range(0, len(raw), eff_blk)] if raw else [b""]
+            comp_chunks = [zlib.compress(ch) for ch in chunks]
+            comp_blob = b"".join(comp_chunks)
+            hdr_dummy = _pack_entry(0, len(comp_blob), len(raw), b"\x00" * 20, comp_idx, [(0, 0)] * len(comp_chunks), eff_blk)
+            cur = len(hdr_dummy) if version >= 7 else (entry_off + len(hdr_dummy))
+            blocks: list[tuple[int, int]] = []
+            for cc in comp_chunks:
+                blocks.append((cur, cur + len(cc)))
+                cur += len(cc)
             sha1 = hashlib.sha1(comp_blob).digest()
-            payload.extend(_pack_entry(0, len(comp_blob), len(raw), sha1, comp_idx, [(blk_start, blk_end)]))
+            payload.extend(_pack_entry(0, len(comp_blob), len(raw), sha1, comp_idx, blocks, eff_blk))
             payload.extend(comp_blob)
-            records.append((rel, entry_off, len(comp_blob), len(raw), sha1, comp_idx, [(blk_start, blk_end)]))
+            records.append((rel, entry_off, len(comp_blob), len(raw), sha1, comp_idx, blocks, eff_blk))
         else:
             sha1 = hashlib.sha1(raw).digest()
-            payload.extend(_pack_entry(0, len(raw), len(raw), sha1, comp_idx, [(0, len(raw))] if comp_idx else []))
+            blks = [(0, len(raw))] if comp_idx else []
+            payload.extend(_pack_entry(0, len(raw), len(raw), sha1, comp_idx, blks, len(raw) if comp_idx else 0))
             payload.extend(raw)
-            records.append((rel, entry_off, len(raw), len(raw), sha1, comp_idx, [(0, len(raw))] if comp_idx else []))
+            records.append((rel, entry_off, len(raw), len(raw), sha1, comp_idx, blks, len(raw) if comp_idx else 0))
 
     index_offset = len(payload)
     fdi_bytes = b""
@@ -75,13 +83,13 @@ def _pack_custom_pak(
     if version <= 9:
         idx = bytearray(ue_locres.pack_fstring(mount_point))
         idx.extend(struct.pack("<I", len(records)))
-        for rel, off, csz, usz, sha1, c_idx, blks in records:
+        for rel, off, csz, usz, sha1, c_idx, blks, bsz in records:
             idx.extend(ue_locres.pack_fstring(rel))
-            idx.extend(_pack_entry(off, csz, usz, sha1, c_idx, blks))
+            idx.extend(_pack_entry(off, csz, usz, sha1, c_idx, blks, bsz))
     else:
         enc_entries = bytearray()
         dir_map: dict[str, list[tuple[str, int]]] = {}
-        for rel, off, csz, usz, _sha1, c_idx, _blks in records:
+        for rel, off, csz, usz, _sha1, c_idx, _blks, _bsz in records:
             enc_off = len(enc_entries)
             flags = (1 << 31) | (1 << 30) | (1 << 29) | ((c_idx & 0x3F) << 23)
             enc_entries.extend(struct.pack("<I", flags))
@@ -445,6 +453,137 @@ class TestUEEngine(unittest.TestCase):
             self.assertGreater(res.extracted_count, 0)
         for ln in logs:
             self.assertNotIn(secret_key, ln)
+
+    def test_pak_multiblock_zlib_entry_over_128_bytes(self):
+        big_entries = [
+            ue_locres.LocresEntry(
+                key=f"K{i:05d}",
+                text=f"Sample dialog line {i:05d} with varied text payload for multi-block testing.",
+                source_hash=i,
+                key_hash=i + 1,
+            )
+            for i in range(9000)
+        ]
+        big_doc = ue_locres.LocresDocument(
+            version=2,
+            namespaces=[ue_locres.LocresNamespace(name="Story", name_hash=0x10203040, entries=big_entries)],
+        )
+        big_blob = ue_locres.build_locres(big_doc)
+        self.assertGreater(len(big_blob), 640 * 1024)
+
+        for label, ver in (("v4_mb", 4), ("v11_mb", 11)):
+            fp = os.path.join(self.tmp, f"{label}.pak")
+            _pack_custom_pak(
+                {"Demo/Content/Localization/Game/en/Game.locres": big_blob},
+                fp,
+                version=ver,
+                compression_method="Zlib",
+                compress_zlib=True,
+                block_size=65536,
+            )
+            arch = ue_pak.read_pak_index(fp)
+            self.assertEqual(len(arch.entries), 1, label)
+            got = ue_pak.read_pak_entry_bytes(fp, arch, arch.entries[0])
+            self.assertEqual(got, big_blob, label)
+            parsed = ue_locres.parse_locres(got)
+            self.assertEqual(parsed.entry_count, 9000, label)
+
+    def test_preflight_engine_only_locres_classified_as_t3_and_skipped(self):
+        eng_doc = ue_locres.LocresDocument(
+            version=2,
+            namespaces=[
+                ue_locres.LocresNamespace(
+                    name="EngineCore",
+                    entries=[ue_locres.LocresEntry(key="Err", text="Engine Internal Error", source_hash=1, key_hash=2)],
+                )
+            ],
+        )
+        eng_blob = ue_locres.build_locres(eng_doc)
+        game_blob = ue_locres.build_locres(self._make_sample_doc(2))
+
+        g_eng_only = os.path.join(self.tmp, "g_eng_only")
+        _pack_custom_pak(
+            {
+                "Engine/Content/Localization/Engine/en/Engine.locres": eng_blob,
+                "Engine/Plugins/Online/OnlineSubsystem/Content/Localization/OnlineSubsystem/en/OnlineSubsystem.locres": eng_blob,
+            },
+            os.path.join(g_eng_only, "MyGame", "Content", "Paks", "pakchunk0-Windows.pak"),
+            version=4,
+            compression_method="Zlib",
+            compress_zlib=True,
+        )
+        rep = ue_pak.inspect_unreal_project(g_eng_only)
+        self.assertEqual(rep.support_tier, "T3_NO_LOCRES")
+        self.assertEqual(len(rep.locres_files), 0)
+        self.assertEqual(len(rep.engine_locres_files), 2)
+        self.assertIn("引擎内置", rep.summary)
+        with self.assertRaises(RuntimeError):
+            extractor.resolve_extractable_game_dir(g_eng_only)
+
+        g_mixed = os.path.join(self.tmp, "g_mixed")
+        _pack_custom_pak(
+            {
+                "Engine/Content/Localization/Engine/en/Engine.locres": eng_blob,
+                "MyGame/Content/Localization/Game/en/Game.locres": game_blob,
+            },
+            os.path.join(g_mixed, "MyGame", "Content", "Paks", "pakchunk0-Windows.pak"),
+        )
+        rep_m = ue_pak.inspect_unreal_project(g_mixed)
+        self.assertEqual(rep_m.support_tier, "T1_PURE_PYTHON")
+        self.assertEqual(len(rep_m.locres_files), 1)
+        self.assertEqual(len(rep_m.engine_locres_files), 1)
+        res = extractor.extract_from_game_dir(g_mixed, out_json_path=os.path.join(self.tmp, "mixed.json"))
+        with open(res.out_json_path, encoding="utf-8") as rf:
+            items = json.load(rf)
+        self.assertIn("Start Game", items)
+        self.assertNotIn("Engine Internal Error", items)
+
+    def test_ue_v4_pak_writes_v4_patch_and_overrides_zlib_ufont(self):
+        from tests.test_font_manager import build_minimal_ttf
+
+        g = os.path.join(self.tmp, "ue_v4_full")
+        paks_dir = os.path.join(g, "OldGame", "Content", "Paks")
+        base_pak = os.path.join(paks_dir, "pakchunk0-WindowsNoEditor.pak")
+        cache_fonts = os.path.join(self.tmp, "cache_fonts_v4")
+        os.makedirs(cache_fonts)
+        zh_ttf = build_minimal_ttf(font_manager.CORE_GLYPH_PROBE + "开始游戏")
+        with open(os.path.join(cache_fonts, font_manager.COMPLETE_FONT_FILENAME), "wb") as f:
+            f.write(zh_ttf)
+
+        orig_ufont = build_minimal_ttf("AB") + b"\x00" * (330 * 1024)
+        loc_en = ue_locres.build_locres(self._make_sample_doc(1))
+        _pack_custom_pak(
+            {
+                "OldGame/Content/Localization/Game/en/Game.locres": loc_en,
+                "OldGame/Content/Fonts/MainUI.ufont": orig_ufont,
+            },
+            base_pak,
+            version=4,
+            compression_method="Zlib",
+            compress_zlib=True,
+            block_size=65536,
+        )
+
+        res = extractor.extract_from_game_dir(g, out_json_path=os.path.join(self.tmp, "ue_v4.json"))
+        self.assertEqual(res.engine, "unreal")
+        zh_p = self._write_zh({"Start Game": "开始游戏"})
+        with mock.patch.object(font_manager, "CUSTOM_FONT_DIR", cache_fonts):
+            eng, msg = patcher.install_patch_to_game(zh_p, g)
+        self.assertEqual(eng, "unreal")
+        self.assertIn("覆盖 1 个字体挂点", msg)
+
+        mod_pak = os.path.join(paks_dir, "~mods", ue_pak._PATCH_PAK_NAME)
+        mod_arch = ue_pak.read_pak_index(mod_pak)
+        self.assertEqual(mod_arch.footer.version, 4)
+        by_path = {e.path: e for e in mod_arch.entries}
+        self.assertIn("OldGame/Content/Fonts/MainUI.ufont", by_path)
+        self.assertEqual(
+            ue_pak.read_pak_entry_bytes(mod_pak, mod_arch, by_path["OldGame/Content/Fonts/MainUI.ufont"]),
+            zh_ttf,
+        )
+        u_eng, _ = patcher.uninstall_patch_from_game(g)
+        self.assertEqual(u_eng, "unreal")
+        self.assertFalse(os.path.exists(mod_pak))
 
 
 if __name__ == "__main__":

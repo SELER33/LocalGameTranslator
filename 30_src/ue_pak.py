@@ -80,6 +80,8 @@ class UnrealFontHook:
     internal_path: str
     pak_path: Optional[str] = None
     disk_path: Optional[str] = None
+    compression: str = "None"
+    encrypted: bool = False
 
 
 @dataclass
@@ -95,6 +97,7 @@ class UnrealPreflightReport:
     has_encrypted_index: bool = False
     compression_methods: List[str] = field(default_factory=list)
     locres_files: List[UnrealLocresRef] = field(default_factory=list)
+    engine_locres_files: List[UnrealLocresRef] = field(default_factory=list)
     font_hooks: List[UnrealFontHook] = field(default_factory=list)
     warnings: List[str] = field(default_factory=list)
     summary: str = ""
@@ -314,6 +317,16 @@ def _normalize_internal_path(p: str) -> str:
     return p.replace("\\", "/").lstrip("/")
 
 
+def is_engine_locres(internal_path: str) -> bool:
+    """判断 .locres 是否属于 UE 引擎内置/插件目录（非游戏本体词条）。"""
+    low = _normalize_internal_path(internal_path).lower()
+    return (
+        low.startswith("engine/")
+        or "/engine/content/localization/" in low
+        or "/engine/plugins/" in low
+    )
+
+
 def read_pak_index(pak_path: str) -> PakArchive:
     """读取 UE .pak（v4–v11）索引；加密索引安全返回 index_encrypted=True。"""
     with open(pak_path, "rb") as f:
@@ -394,6 +407,63 @@ def read_pak_index(pak_path: str) -> PakArchive:
     return PakArchive(pak_path=pak_path, footer=footer, mount_point=mount_point, entries=entries, index_encrypted=False)
 
 
+def _read_pak_entry_from_fp(f: BinaryIO, offset: int, footer: PakFooter, path: str = "") -> Tuple[PakEntry, int]:
+    """按精确字节数动态读取 FPakEntry 内联头（支持任意数量压缩块）。"""
+    f.seek(offset)
+    prefix_len = 24 + (1 if footer.is_v8a else 4) + 20
+    prefix = f.read(prefix_len)
+    if len(prefix) != prefix_len:
+        raise EOFError("FPakEntry 基础字段越界")
+    offset_val, comp_sz, uncomp_sz = struct.unpack_from("<qqq", prefix, 0)
+    if footer.is_v8a:
+        comp_idx = prefix[24]
+        sha1 = prefix[25:45]
+    else:
+        comp_idx = struct.unpack_from("<I", prefix, 24)[0]
+        sha1 = prefix[28:48]
+    hdr_len = prefix_len
+
+    blocks: List[Tuple[int, int]] = []
+    if comp_idx != 0 and footer.version >= 3:
+        nb_raw = f.read(4)
+        if len(nb_raw) != 4:
+            raise EOFError("FPakEntry 压缩块数量越界")
+        n_blocks = struct.unpack_from("<I", nb_raw, 0)[0]
+        if n_blocks > 1_000_000:
+            raise EOFError("FPakEntry 压缩块表越界")
+        tbl_len = n_blocks * 16
+        tbl_raw = f.read(tbl_len) if tbl_len > 0 else b""
+        if len(tbl_raw) != tbl_len:
+            raise EOFError("FPakEntry 压缩块表越界")
+        for i in range(n_blocks):
+            b_start, b_end = struct.unpack_from("<qq", tbl_raw, i * 16)
+            blocks.append((b_start, b_end))
+        hdr_len += 4 + tbl_len
+
+    tail = f.read(5)
+    if len(tail) != 5:
+        raise EOFError("FPakEntry 标志字段越界")
+    flags = tail[0]
+    blk_sz = struct.unpack_from("<I", tail, 1)[0]
+    hdr_len += 5
+    comp_name = _map_compression_name(footer.version, comp_idx, footer.compression_methods)
+    return (
+        PakEntry(
+            path=path,
+            offset=int(offset_val),
+            compressed_size=int(comp_sz),
+            uncompressed_size=int(uncomp_sz),
+            compression=comp_name,
+            compression_index=int(comp_idx),
+            sha1=sha1,
+            encrypted=bool(flags & 1),
+            compression_block_size=int(blk_sz),
+            blocks=blocks,
+        ),
+        hdr_len,
+    )
+
+
 def read_pak_entry_bytes(pak_path: str, archive: PakArchive, entry: PakEntry) -> bytes:
     """从未加密 .pak 中读取单个条目（支持 None / Zlib / Gzip）。"""
     if entry.encrypted:
@@ -403,16 +473,7 @@ def read_pak_entry_bytes(pak_path: str, archive: PakArchive, entry: PakEntry) ->
         raise PakUnsupportedCompressionError(f"条目压缩格式 {comp} 需借助 repak 解压: {entry.path}")
 
     with open(pak_path, "rb") as f:
-        f.seek(entry.offset)
-        header_probe = f.read(128)
-        inline_ent, hdr_len = _read_pak_entry_at(header_probe, 0, archive.footer, path=entry.path)
-        if inline_ent.compression_index != 0 and inline_ent.blocks and hdr_len > len(header_probe):
-            f.seek(entry.offset)
-            header_probe = f.read(hdr_len + 4096)
-            inline_ent, hdr_len = _read_pak_entry_at(header_probe, 0, archive.footer, path=entry.path)
-        if inline_ent.compression_index != 0 and not inline_ent.blocks:
-            # 超过 128B 的多块头重新读取完整头
-            pass
+        inline_ent, hdr_len = _read_pak_entry_from_fp(f, entry.offset, archive.footer, path=entry.path)
         if inline_ent.encrypted:
             raise PakEncryptedError(f"条目已加密（需 AES-256 Key）: {entry.path}")
 
@@ -424,10 +485,10 @@ def read_pak_entry_bytes(pak_path: str, archive: PakArchive, entry: PakEntry) ->
             return data
 
         wbits = (16 + zlib.MAX_WBITS) if comp == "Gzip" else zlib.MAX_WBITS
-        # 重新精确解析可能超过 128B 的内联压缩块表
-        if inline_ent.blocks:
+        blocks = inline_ent.blocks or entry.blocks
+        if blocks:
             parts: List[bytes] = []
-            for b_start, b_end in inline_ent.blocks:
+            for b_start, b_end in blocks:
                 abs_start = (entry.offset + b_start) if archive.footer.version >= 7 else b_start
                 abs_end = (entry.offset + b_end) if archive.footer.version >= 7 else b_end
                 f.seek(abs_start)
@@ -449,10 +510,12 @@ def write_ue_patch_pak(
     files: Dict[str, bytes],
     out_pak_path: str,
     mount_point: str = "../../../",
+    pak_version: int = 8,
 ) -> str:
-    """写出标准 UE Pak V8B 无加密无压缩外挂补丁包（*_P.pak）。"""
+    """写出标准 UE Pak V4 或 V8B 无加密无压缩外挂补丁包（*_P.pak）。"""
     os.makedirs(os.path.dirname(os.path.abspath(out_pak_path)), exist_ok=True)
     mp = mount_point if mount_point.endswith("/") else mount_point + "/"
+    target_ver = 4 if int(pak_version) < 8 else 8
 
     payload = bytearray()
     index_entries: List[Tuple[str, int, int, bytes]] = []
@@ -475,12 +538,18 @@ def write_ue_patch_pak(
 
     index_hash = hashlib.sha1(index).digest()
     footer = bytearray()
-    footer.extend(b"\x00" * 16)  # encryption_key_guid
-    footer.append(0)  # encrypted_index = False
-    footer.extend(_PAK_MAGIC_BYTES)
-    footer.extend(struct.pack("<Iqq", 8, index_offset, len(index)))
-    footer.extend(index_hash)
-    footer.extend(b"\x00" * 160)  # 5 * 32 compression method slots (V8B)
+    if target_ver == 4:
+        footer.append(0)  # encrypted_index = False
+        footer.extend(_PAK_MAGIC_BYTES)
+        footer.extend(struct.pack("<Iqq", 4, index_offset, len(index)))
+        footer.extend(index_hash)
+    else:
+        footer.extend(b"\x00" * 16)  # encryption_key_guid
+        footer.append(0)  # encrypted_index = False
+        footer.extend(_PAK_MAGIC_BYTES)
+        footer.extend(struct.pack("<Iqq", 8, index_offset, len(index)))
+        footer.extend(index_hash)
+        footer.extend(b"\x00" * 160)  # 5 * 32 compression method slots (V8B)
 
     tmp = out_pak_path + ".tmp"
     with open(tmp, "wb") as wf:
@@ -552,23 +621,28 @@ def inspect_unreal_project(
                 rel = os.path.relpath(fp, os.path.dirname(os.path.dirname(loc_dir))).replace("\\", "/")
                 if os.path.basename(proj_sub).lower() != "content":
                     rel = os.path.join(os.path.basename(proj_sub), rel).replace("\\", "/")
+                rel_norm = _normalize_internal_path(rel)
+                is_eng = is_engine_locres(rel_norm)
                 cnt = 0
-                try:
-                    with open(fp, "rb") as rf:
-                        cnt = parse_locres(rf.read()).entry_count
-                except Exception:
-                    pass
-                report.locres_files.append(
-                    UnrealLocresRef(
-                        source="loose",
-                        internal_path=_normalize_internal_path(rel),
-                        culture=_extract_culture(rel),
-                        disk_path=fp,
-                        compression="None",
-                        encrypted=False,
-                        entry_count=cnt,
-                    )
+                if not is_eng:
+                    try:
+                        with open(fp, "rb") as rf:
+                            cnt = parse_locres(rf.read()).entry_count
+                    except Exception:
+                        pass
+                lr_obj = UnrealLocresRef(
+                    source="loose",
+                    internal_path=rel_norm,
+                    culture=_extract_culture(rel_norm),
+                    disk_path=fp,
+                    compression="None",
+                    encrypted=False,
+                    entry_count=cnt,
                 )
+                if is_eng:
+                    report.engine_locres_files.append(lr_obj)
+                else:
+                    report.locres_files.append(lr_obj)
 
     # 2. 扫描松散字体挂点
     loose_fonts_dir = os.path.join(proj_sub, "Content")
@@ -617,19 +691,27 @@ def inspect_unreal_project(
                                 for ip in repak_list(full, aes_key=aes_key, repak_exe=rexe):
                                     ipn = _normalize_internal_path(ip)
                                     if ipn.lower().endswith(".locres"):
-                                        report.locres_files.append(
-                                            UnrealLocresRef(
+                                        lr_obj = UnrealLocresRef(
+                                            source="pak",
+                                            internal_path=ipn,
+                                            culture=_extract_culture(ipn),
+                                            pak_path=full,
+                                            compression="AES",
+                                            encrypted=True,
+                                        )
+                                        if is_engine_locres(ipn):
+                                            report.engine_locres_files.append(lr_obj)
+                                        else:
+                                            report.locres_files.append(lr_obj)
+                                    elif _is_font_hook_path(ipn):
+                                        report.font_hooks.append(
+                                            UnrealFontHook(
                                                 source="pak",
                                                 internal_path=ipn,
-                                                culture=_extract_culture(ipn),
                                                 pak_path=full,
                                                 compression="AES",
                                                 encrypted=True,
                                             )
-                                        )
-                                    elif _is_font_hook_path(ipn):
-                                        report.font_hooks.append(
-                                            UnrealFontHook(source="pak", internal_path=ipn, pak_path=full)
                                         )
                             except Exception as exc:
                                 report.warnings.append(f"AES 解包列表失败 ({fn}): {exc}")
@@ -639,27 +721,36 @@ def inspect_unreal_project(
                     if ent.compression and ent.compression != "None":
                         comp_set.add(ent.compression)
                     if ent.path.lower().endswith(".locres"):
+                        is_eng = is_engine_locres(ent.path)
                         cnt = 0
-                        if not ent.encrypted and ent.compression in ("None", "Zlib", "Gzip"):
+                        if not is_eng and not ent.encrypted and ent.compression in ("None", "Zlib", "Gzip"):
                             try:
                                 raw = read_pak_entry_bytes(full, arch, ent)
                                 cnt = parse_locres(raw).entry_count
                             except Exception:
                                 cnt = 0
-                        report.locres_files.append(
-                            UnrealLocresRef(
+                        lr_obj = UnrealLocresRef(
+                            source="pak",
+                            internal_path=ent.path,
+                            culture=_extract_culture(ent.path),
+                            pak_path=full,
+                            compression=ent.compression,
+                            encrypted=ent.encrypted,
+                            entry_count=cnt,
+                        )
+                        if is_eng:
+                            report.engine_locres_files.append(lr_obj)
+                        else:
+                            report.locres_files.append(lr_obj)
+                    elif _is_font_hook_path(ent.path):
+                        report.font_hooks.append(
+                            UnrealFontHook(
                                 source="pak",
                                 internal_path=ent.path,
-                                culture=_extract_culture(ent.path),
                                 pak_path=full,
                                 compression=ent.compression,
                                 encrypted=ent.encrypted,
-                                entry_count=cnt,
                             )
-                        )
-                    elif _is_font_hook_path(ent.path):
-                        report.font_hooks.append(
-                            UnrealFontHook(source="pak", internal_path=ent.path, pak_path=full)
                         )
 
     report.pak_versions = sorted(ver_set)
@@ -696,6 +787,12 @@ def inspect_unreal_project(
     else:
         report.support_tier = "T3_NO_LOCRES"
         extra = "（检测到 IoStore .utoc/.ucas）" if report.has_iostore else ""
-        report.summary = f"未检测到 .locres 本地化表{extra}，可能为硬编码蓝图/DataTable（T3，暂不支持自动汉化）。"
+        if report.engine_locres_files:
+            report.summary = (
+                f"仅检测到 {len(report.engine_locres_files)} 个 UE 引擎内置 .locres，"
+                f"未发现游戏本体本地化表{extra}（多为蓝图/DataTable 硬编码，T3 暂不支持自动汉化）。"
+            )
+        else:
+            report.summary = f"未检测到 .locres 本地化表{extra}，可能为硬编码蓝图/DataTable（T3，暂不支持自动汉化）。"
 
     return report

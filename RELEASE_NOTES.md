@@ -1,7 +1,5 @@
-- 新增 **Unreal Engine 4 / 5** 第一期纯 Python 原生支持（`30_src/ue_locres.py`、`30_src/ue_pak.py`）：
-  - 实现 `.locres`（v0–v3：`Legacy` / `Compact` / `Optimized` / `CityHash64_UTF16`）无损读写器，完整保留命名空间、Key、全部哈希与 `RefCount`。
-  - 实现未加密标准 `.pak`（v4–v11，含 V8A/V8B、`EncodedPakEntry` / `FullDirectoryIndex` 与 None/Zlib/Gzip 解压）只读索引解析，以及 `~mods/lgt_zh_patch_P.pak`（V8B 无压缩）补丁封包生成；同步支持松散 `Content/Localization/**/*.locres` 目录。
-- 新增 **UE 项目深度预检分级**（`inspect_unreal_project()`）：自动区分 `T1_PURE_PYTHON` / `T2_NEEDS_REPAK` / `T2_NEEDS_AES_KEY` / `T3_NO_LOCRES` / `T4_SIGNED_OR_BLOCKED`，识别前即明确告知兼容性与所需条件。
-- 新增 **Unreal Engine 4 / 5** 第二期可选扩展（`30_src/ue_repak.py`）：通过 **33Turbo** 按需缓存并双重 SHA-256 强校验 MIT/Apache-2.0 `trumank/repak` **`v0.2.3`**（解锁 Oodle/LZ4/Zstd 等压缩格式读取，不增加主程序体积）；GUI 与 CLI 提供**仅本地内存使用**的可选 AES-256 Key 输入（不内置、不联网查询、不写入日志或 `config.json`）。
-- 完善 UE 补丁字体与无损卸载：优先原地覆写当前主语种 `.locres`，按需通过 `font_manager` 同路径注入完整静态中文字体（`LXGWNeoXiHeiPlus.ttf`）覆盖 `DroidSansFallback.ttf` 或原始 TTF `*.ufont`，并支持基于 manifest 的免密钥一键无损卸载与 `~mods` 目录清理。
-- 修复「项目来源」弹窗仓库地址显示为空白可输入 `Entry` 的问题：改为只读可点击高亮链接标签（点击在浏览器打开，hover 高亮，修复 `StringVar` 生命周期），并补齐回归测试与 UE 合成测试（共 `173` 项离线单元测试全部通过，并通过与真实 `repak v0.2.3` 的双向互操作校验）。
+- 修复 **UE `.pak` 多块压缩条目 `FPakEntry 压缩块表越界`**：[ue_pak.py](30_src/ue_pak.py) 改为按精确字节数动态读取 `FPakEntry` 内联头与压缩块表，不再受原 `128` 字节探测上限限制，支持任意体积（≥5 块 / >256 KB）的 Zlib/Gzip `.locres` 与 `.ufont` 资产无损解压。
+- 优化 **UE 引擎内置与游戏本体 `.locres` 预检分离**：新增 `is_engine_locres()` 识别 `Engine/` 与引擎插件目录；若仅存在引擎内置 `.locres` 则准确判定为 **`T3_NO_LOCRES`** 并提示多为蓝图/DataTable 硬编码，避免误报 `T1` 或混入数千条无关引擎日志词条；混合项目中默认仅提取与回写游戏本体 `.locres`。
+- 兼容 **UE4 旧版 `.pak`（v4–v7）补丁写入**：`write_ue_patch_pak()` 新增 `pak_version` 参数，当原包最高版本 `< 8` 时自动写出标准 **Pak v4** `~mods/lgt_zh_patch_P.pak`（45 字节尾），避免旧版 UE4 引擎忽略 v8 补丁包。
+- 修复 **T1 未加密 `.pak` 的 `.ufont` 字体挂点替换被静默跳过** 的导入作用域缺陷与压缩/加密标记透传问题，确保原始 TTF 字节流 `.ufont` 能正确覆盖为完整静态中文字体。
+- 补齐回归测试与 CI 离线隔离：新增多块 Zlib、仅 `Engine/` 判 T3 与混合跳过、Pak v4 `_P.pak` 与 `.ufont` 覆盖用例，并在 `ci.yml` 默认启用 `LGT_NO_FONT_DOWNLOAD=1` 与 `LGT_NO_REPAK_DOWNLOAD=1`（共 `176` 项离线单元测试通过）。

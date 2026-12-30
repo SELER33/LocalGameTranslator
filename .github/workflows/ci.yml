@@ -47,4 +47,7 @@ jobs:
           print(f'[OK] Hygiene check passed across {len(files)} tracked files.')
           '@ | python -
       - name: Run unit tests
+        env:
+          LGT_NO_FONT_DOWNLOAD: "1"
+          LGT_NO_REPAK_DOWNLOAD: "1"
         run: python -m unittest discover -s tests -v

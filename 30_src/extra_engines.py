@@ -2179,13 +2179,13 @@ def extract_unreal(
     if report.has_encrypted_index and not report.locres_files and (aes_key or "").strip():
         repak_exe = ensure_repak_exe(log_cb=log_cb, progress_cb=progress_cb, cancel_event=cancel_event)
         if repak_exe:
-            from .ue_pak import UnrealLocresRef, _extract_culture, _normalize_internal_path
+            from .ue_pak import UnrealLocresRef, _extract_culture, _normalize_internal_path, is_engine_locres
 
             for pak_fp in report.pak_files:
                 try:
                     for ip in repak_list(pak_fp, aes_key=aes_key, repak_exe=repak_exe):
                         ipn = _normalize_internal_path(ip)
-                        if ipn.lower().endswith(".locres"):
+                        if ipn.lower().endswith(".locres") and not is_engine_locres(ipn):
                             report.locres_files.append(
                                 UnrealLocresRef(
                                     source="pak",
@@ -2247,7 +2247,17 @@ def install_unreal_patch(
 ) -> Tuple[str, str]:
     from .font_manager import is_standalone_ttf, resolve_best_chinese_font
     from .ue_locres import apply_locres_translations, build_locres, parse_locres
-    from .ue_pak import _PATCH_PAK_NAME, inspect_unreal_project, write_ue_patch_pak
+    from .ue_pak import (
+        _PATCH_PAK_NAME,
+        UnrealFontHook,
+        UnrealLocresRef,
+        _extract_culture,
+        _is_font_hook_path,
+        _normalize_internal_path,
+        inspect_unreal_project,
+        is_engine_locres,
+        write_ue_patch_pak,
+    )
     from .ue_repak import ensure_repak_exe, repak_list
 
     report = inspect_unreal_project(game_root, aes_key=aes_key)
@@ -2258,12 +2268,10 @@ def install_unreal_patch(
     if report.has_encrypted_index and not report.locres_files and (aes_key or "").strip():
         repak_exe = ensure_repak_exe(log_cb=log_cb, progress_cb=progress_cb, cancel_event=cancel_event)
         if repak_exe:
-            from .ue_pak import UnrealFontHook, UnrealLocresRef, _extract_culture, _is_font_hook_path, _normalize_internal_path
-
             for pak_fp in report.pak_files:
                 for ip in repak_list(pak_fp, aes_key=aes_key, repak_exe=repak_exe):
                     ipn = _normalize_internal_path(ip)
-                    if ipn.lower().endswith(".locres"):
+                    if ipn.lower().endswith(".locres") and not is_engine_locres(ipn):
                         report.locres_files.append(
                             UnrealLocresRef(
                                 source="pak",
@@ -2276,7 +2284,13 @@ def install_unreal_patch(
                         )
                     elif _is_font_hook_path(ipn):
                         report.font_hooks.append(
-                            UnrealFontHook(source="pak", internal_path=ipn, pak_path=pak_fp)
+                            UnrealFontHook(
+                                source="pak",
+                                internal_path=ipn,
+                                pak_path=pak_fp,
+                                compression="AES",
+                                encrypted=True,
+                            )
                         )
 
     targets = _select_primary_ue_locres(report.locres_files)
@@ -2342,10 +2356,15 @@ def install_unreal_patch(
                     try:
                         orig_font = _read_ue_locres_bytes(
                             UnrealLocresRef(
-                                source="pak", internal_path=fh.internal_path, culture="",
-                                pak_path=fh.pak_path, compression="None", encrypted=report.has_encrypted_index,
+                                source="pak",
+                                internal_path=fh.internal_path,
+                                culture="",
+                                pak_path=fh.pak_path,
+                                compression=fh.compression or "None",
+                                encrypted=bool(fh.encrypted),
                             ),
-                            aes_key=aes_key, repak_exe=repak_exe,
+                            aes_key=aes_key,
+                            repak_exe=repak_exe,
                         )
                         if _looks_like_raw_ttf(orig_font):
                             pak_payload[fh.internal_path] = zh_ttf_bytes
@@ -2358,7 +2377,8 @@ def install_unreal_patch(
         paks_dir = report.paks_dir or os.path.join(report.project_subdir, "Content", "Paks")
         mods_dir = os.path.join(paks_dir, "~mods")
         out_pak = os.path.join(mods_dir, _PATCH_PAK_NAME)
-        write_ue_patch_pak(pak_payload, out_pak)
+        patch_pak_ver = 4 if (report.pak_versions and max(report.pak_versions) < 8) else 8
+        write_ue_patch_pak(pak_payload, out_pak, pak_version=patch_pak_ver)
         created_files.append(os.path.relpath(out_pak, game_root))
         rm_empty.append(os.path.relpath(mods_dir, game_root))
 

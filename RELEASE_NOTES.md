@@ -1,5 +1,4 @@
-- 新增 **Electron（`resources/app.asar` / `resources/app/`）与通用 HTML5（Construct 3 / Phaser / PixiJS）** 全流程支持：纯 Python 解析并无损重打包 `app.asar`（自动重算 SHA-256 `integrity` 分块并备份原包），复用运行时中文补丁注入与一键无损卸载。
-- 补齐 **Godot 3 / 4** 全流程无损汉化闭环：提取侧新增 `.gd` 脚本字面量与二进制 `.translation` 支持；补丁侧自动生成 `lgt_zh/lgt_zh_patch.po`、`override.cfg` 与中文字体回退，零改动原 `.pck`/`.exe`。
-- 补强已有日系引擎的归档直读与无损外挂补丁：**Kirikiri `.xp3`** 支持标准封包直读提取与生成无损外挂 `patch.xp3`；**RPG Maker XP / VX / VX Ace** 支持 `.rgssad` / `.rgss2a` / `.rgss3a` 归档直读提取；**Wolf RPG** 新增 `.wolf`（DXArchive）文件头探测与提示。
-- 新增 **Artemis Engine（`.pfs` `pf2`/`pf6`/`pf8` + `.ast` 剧本，支持生成增量 `root.pfs.000`）**、**WebGAL**、**Monogatari**、**GameMaker Studio 1.4 / 2（`data.win` 安全 `STRG` 扩容回写 + `TXTR`/`AUDO` 指针修正与 CJK 位图字库检测）**、**RPG Maker 2000 / 2003（纯 Python LCF 解析 + EasyRPG `Language/zh_CN/` 无损 `.po` 语言包）** 与 **NScripter / ONScripter（`nscript.dat` XOR `0x84` 及明文脚本）** 完整提取、无损补丁与一键卸载支持。
-- 独立规划 **Unreal Engine 4 / 5** 为未来专项更新方向：当前仅在 GUI 提供指纹识别提示，完整分期规划见 `docs/UE_ROADMAP.md`；同时补全仅提取引擎（如 SRPG Studio）的明确状态文案。
+- 新增 **Pixel Game Maker MV（PGMMV）** 原生全流程支持：内置纯 Python / MITNC-1.0 净室实现的 Twofish-128/192/256 与 Weakfish 编解码器（`30_src/pgmmv_codec.py`），自动识别加密（`enc` 文件头）与明文 `Resources/data/project.json` 及 `info.json`。
+- 高速解密与精准提取：支持自动剥离密钥尾零对齐引擎原生密钥长度，解密路径自动启用 `numpy` 向量化批处理（大型加密 `project.json` 数秒内完成解密）；仅提取 `textList` 叶子文本、`gameInformation` 与 `info.json` 展示字段，避免误提内部对象/变量名。
+- 无损补丁、字体自动升级与一键卸载：补丁回写时保留原加密格式自动重加密并保持 `info.json` 密钥不变；自动检测并切换非位图 TTF 字体至内置 `SourceHanSansCN-Regular.ttf`（或系统 `.ttf` 中文字体回退）以消除中文缺字方块，同时保留原版位图数字字体；全程 `.zh_bak` 备份并生成清单与 `uninstall_zh_patch.bat` 支持一键无损还原。
+- 完善引擎接线与单元测试：在提取器、补丁器、CLI（`--engine pgmmv`）与主界面完整接入 PGMMV，并新增 Twofish 官方测试向量、Weakfish/资源往返及加密/明文全生命周期合成单元测试（全部 160 项测试通过）。

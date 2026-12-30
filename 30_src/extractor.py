@@ -1824,6 +1824,8 @@ def inspect_engine_fingerprint(game_dir: str) -> Dict[str, str]:
         label = "RPG Maker 2000/2003 (EasyRPG)"
     elif eng == "nscripter":
         label = "NScripter / ONScripter"
+    elif eng == "pgmmv":
+        label = "Pixel Game Maker MV (PGMMV)"
     elif eng == "unity":
         label = "Unity IL2CPP" if os.path.isfile(os.path.join(game_dir, "GameAssembly.dll")) else "Unity Mono"
     elif not eng:
@@ -1876,9 +1878,13 @@ def _detect_extractable_engine_exact(game_dir: str) -> str | None:
         find_html5_game_root,
         find_monogatari_root,
         find_nscripter_root,
+        find_pgmmv_root,
         find_rpgm_2k_root,
         find_webgal_root,
     )
+
+    if find_pgmmv_root(game_dir):
+        return "pgmmv"
 
     if find_webgal_root(game_dir):
         return "webgal"
@@ -2047,7 +2053,7 @@ def extract_from_game_dir(
         items, scanned, warnings = extract_godot(game_dir, log_cb=log_cb)
     elif engine == "srpg_studio":
         items, scanned, warnings = extract_srpg_studio(game_dir, log_cb=log_cb)
-    elif engine in ("electron", "html5", "artemis", "webgal", "monogatari", "gamemaker", "rpgm_2k", "nscripter"):
+    elif engine in ("electron", "html5", "artemis", "webgal", "monogatari", "gamemaker", "rpgm_2k", "nscripter", "pgmmv"):
         from . import extra_engines as _ee
         col_ext = _OrderedTextCollector()
         ext_fn = getattr(_ee, f"extract_{engine}")

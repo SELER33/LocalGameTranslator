@@ -2,7 +2,8 @@
 """扩展游戏引擎适配器（纯 Python 标准库，MITNC-1.0）：
 Electron ASAR / 通用 HTML5(Construct3, Phaser, PixiJS) / Godot 3&4 无损补丁 /
 Artemis(.pfs+.ast) / WebGAL / Monogatari / GameMaker(data.win) /
-RPG Maker 2000&2003(LCF+EasyRPG) / NScripter(nscript.dat) / UE 指纹识别。
+RPG Maker 2000&2003(LCF+EasyRPG) / NScripter(nscript.dat) /
+Pixel Game Maker MV (PGMMV) / UE 指纹识别。
 """
 from __future__ import annotations
 
@@ -1678,3 +1679,296 @@ def install_nscripter_patch(
         done_msg="NScripter Chinese patch removed.",
     )
     return "nscripter", f"已安装 NScripter 中文补丁（回写 {len(backups)} 个文件 / {total_hits:,} 处）"
+
+
+# ---------------------------------------------------------------------------
+# 10. Pixel Game Maker MV (PGMMV) — Twofish/Weakfish encrypted project.json
+# ---------------------------------------------------------------------------
+def _pgmmv_paths(game_dir: str) -> Tuple[str, str]:
+    data_dir = os.path.join(game_dir, "Resources", "data")
+    return os.path.join(data_dir, "project.json"), os.path.join(data_dir, "info.json")
+
+
+def find_pgmmv_root(game_dir: str) -> Optional[str]:
+    proj_fp, info_fp = _pgmmv_paths(game_dir)
+    if not (os.path.isfile(proj_fp) and os.path.isfile(info_fp)):
+        return None
+    info_read = info_fp + ".zh_bak" if os.path.isfile(info_fp + ".zh_bak") else info_fp
+    try:
+        with open(info_read, "r", encoding="utf-8-sig") as f:
+            info_obj = json.load(f)
+    except Exception:
+        return None
+    if not isinstance(info_obj, dict):
+        return None
+    try:
+        with open(proj_fp, "rb") as f:
+            head = f.read(4096)
+    except OSError:
+        return None
+    if not head:
+        return None
+    if head.startswith(b"enc"):
+        if "key" in info_obj or "projectFolderSave" in info_obj or "title" in info_obj:
+            return game_dir
+        return None
+    stripped = head.lstrip(b"\xef\xbb\xbf \t\r\n")
+    if stripped.startswith(b"{"):
+        has_runtime = any(
+            os.path.isfile(os.path.join(game_dir, fn))
+            for fn in ("player.exe", "libcocos2d.dll", "mozjs-33.dll")
+        )
+        has_pgmmv_info = "projectFolderSave" in info_obj or "key" in info_obj
+        has_pgmmv_keys = any(tok in head for tok in (b'"textList"', b'"initialLocale"', b'"tileWidth"'))
+        if has_runtime or has_pgmmv_info or has_pgmmv_keys:
+            return game_dir
+    return None
+
+
+def _load_pgmmv_data(
+    game_root: str,
+    log_cb: Optional[Callable[[str], None]] = None,
+) -> Tuple[Dict[str, Any], Dict[str, Any], bytes, bool, str, str]:
+    from .pgmmv_codec import decrypt_pgmmv_key, decrypt_pgmmv_resource
+
+    proj_fp, info_fp = _pgmmv_paths(game_root)
+    info_src = info_fp + ".zh_bak" if os.path.isfile(info_fp + ".zh_bak") else info_fp
+    proj_src = proj_fp + ".zh_bak" if os.path.isfile(proj_fp + ".zh_bak") else proj_fp
+
+    with open(info_src, "r", encoding="utf-8-sig") as f:
+        info_obj = json.load(f)
+    if not isinstance(info_obj, dict):
+        raise ValueError("PGMMV info.json 格式无效")
+
+    key_b64 = info_obj.get("key")
+    raw_key = decrypt_pgmmv_key(str(key_b64)) if isinstance(key_b64, str) and key_b64.strip() else b""
+
+    with open(proj_src, "rb") as f:
+        proj_raw = f.read()
+    was_encrypted = proj_raw.startswith(b"enc")
+    if was_encrypted:
+        if log_cb:
+            log_cb(f"[PGMMV] 检测到加密 project.json（{len(proj_raw) / 1048576:.2f} MB），正在解密...")
+        proj_bytes = decrypt_pgmmv_resource(proj_raw, raw_key)
+    else:
+        proj_bytes = proj_raw
+
+    proj_obj = json.loads(proj_bytes.decode("utf-8-sig"))
+    if not isinstance(proj_obj, dict):
+        raise ValueError("PGMMV project.json 解密结果不是有效的 JSON 对象")
+    return info_obj, proj_obj, raw_key, was_encrypted, proj_fp, info_fp
+
+
+def _iter_pgmmv_leaves(nodes: Any):
+    if not isinstance(nodes, list):
+        return
+    for nd in nodes:
+        if not isinstance(nd, dict):
+            continue
+        if nd.get("folder"):
+            yield from _iter_pgmmv_leaves(nd.get("children"))
+        else:
+            yield nd
+
+
+def _pgmmv_lookup(changed: Dict[str, str], val: str) -> Optional[str]:
+    hit = changed.get(val)
+    if hit is not None and hit != val:
+        return hit
+    norm = val.replace("\r\n", "\n").replace("\r", "\n")
+    if norm != val:
+        hit = changed.get(norm)
+        if hit is not None and hit != norm:
+            return hit
+    return None
+
+
+def extract_pgmmv(
+    game_dir: str,
+    add_fn: Callable[[str], None],
+    log_cb: Optional[Callable[[str], None]] = None,
+) -> Tuple[int, List[str]]:
+    info_obj, proj_obj, _raw_key, was_encrypted, _proj_fp, _info_fp = _load_pgmmv_data(game_dir, log_cb=log_cb)
+    warnings: List[str] = []
+
+    game_info = proj_obj.get("gameInformation") if isinstance(proj_obj.get("gameInformation"), dict) else {}
+    primary_loc = str(proj_obj.get("initialLocale") or game_info.get("mainLanguage") or "").strip()
+
+    leaf_count = 0
+    for nd in _iter_pgmmv_leaves(proj_obj.get("textList")):
+        leaf_count += 1
+        tmap = nd.get("text")
+        if not isinstance(tmap, dict):
+            continue
+        if primary_loc and isinstance(tmap.get(primary_loc), str) and tmap[primary_loc].strip():
+            add_fn(tmap[primary_loc])
+        else:
+            for v in tmap.values():
+                if isinstance(v, str) and v.strip():
+                    add_fn(v)
+
+    for fld in ("title", "description", "genre"):
+        gv = game_info.get(fld)
+        if isinstance(gv, str) and gv.strip():
+            add_fn(gv)
+        iv = info_obj.get(fld)
+        if isinstance(iv, str) and iv.strip():
+            add_fn(iv)
+
+    if log_cb:
+        mode = "加密" if was_encrypted else "明文"
+        log_cb(f"[PGMMV] 解析 project.json（{mode}），扫描 textList 叶子节点 {leaf_count:,} 条")
+    return 2, warnings
+
+
+def _pick_pgmmv_chinese_font(
+    game_root: str,
+    pick_chinese_font_fn: Callable[[], Optional[str]],
+    created_files: List[str],
+) -> Tuple[Optional[str], Optional[str]]:
+    fonts_dir = os.path.join(game_root, "Resources", "fonts")
+    builtin_shs = os.path.join(fonts_dir, "SourceHanSansCN-Regular.ttf")
+    if os.path.isfile(builtin_shs):
+        return "SourceHanSansCN-Regular", "Source Han Sans CN"
+
+    src_font: Optional[str] = None
+    cand = pick_chinese_font_fn()
+    if cand and os.path.isfile(cand) and cand.lower().endswith(".ttf"):
+        src_font = cand
+    if not src_font:
+        for sys_cand in (r"C:\Windows\Fonts\simhei.ttf", r"C:\Windows\Fonts\Deng.ttf"):
+            if os.path.isfile(sys_cand):
+                src_font = sys_cand
+                break
+    if not src_font:
+        return None, None
+
+    os.makedirs(fonts_dir, exist_ok=True)
+    dst_font = os.path.join(fonts_dir, "zh_font.ttf")
+    if not os.path.isfile(dst_font):
+        shutil.copy2(src_font, dst_font)
+        created_files.append(os.path.relpath(dst_font, game_root))
+    return "zh_font", "zh_font"
+
+
+def _atomic_write_bytes(path: str, data: bytes) -> None:
+    tmp = path + ".tmp"
+    with open(tmp, "wb") as wf:
+        wf.write(data)
+    os.replace(tmp, path)
+
+
+def install_pgmmv_patch(
+    game_root: str,
+    changed: Dict[str, str],
+    pick_chinese_font_fn: Callable[[], Optional[str]],
+    write_uninstall_bat_fn: Callable[..., Any],
+    log_cb: Optional[Callable[[str], None]] = None,
+) -> Tuple[str, str]:
+    from .pgmmv_codec import encrypt_pgmmv_resource
+
+    info_obj, proj_obj, raw_key, was_encrypted, proj_fp, info_fp = _load_pgmmv_data(game_root, log_cb=log_cb)
+
+    text_hits = 0
+    for nd in _iter_pgmmv_leaves(proj_obj.get("textList")):
+        tmap = nd.get("text")
+        if not isinstance(tmap, dict):
+            continue
+        for loc, val in list(tmap.items()):
+            if not isinstance(val, str):
+                continue
+            dst = _pgmmv_lookup(changed, val)
+            if dst is not None:
+                tmap[loc] = dst
+                text_hits += 1
+
+    info_hits = 0
+    game_info = proj_obj.get("gameInformation")
+    if isinstance(game_info, dict):
+        for fld in ("title", "description", "genre"):
+            val = game_info.get(fld)
+            if isinstance(val, str):
+                dst = _pgmmv_lookup(changed, val)
+                if dst is not None:
+                    game_info[fld] = dst
+                    info_hits += 1
+
+    info_file_hits = 0
+    for fld in ("title", "description", "genre"):
+        val = info_obj.get(fld)
+        if isinstance(val, str):
+            dst = _pgmmv_lookup(changed, val)
+            if dst is not None:
+                info_obj[fld] = dst
+                info_file_hits += 1
+    info_hits += info_file_hits
+
+    if text_hits == 0 and info_hits == 0:
+        return "pgmmv", "未在 PGMMV project.json/info.json 中匹配到可回写译文。"
+
+    created_files: List[str] = []
+    backups: List[Tuple[str, str]] = []
+    font_hits = 0
+    zh_font_name: Optional[str] = None
+    if text_hits > 0:
+        zh_font_name, zh_ttf_name = _pick_pgmmv_chinese_font(game_root, pick_chinese_font_fn, created_files)
+        if zh_font_name and zh_ttf_name:
+            for nd in _iter_pgmmv_leaves(proj_obj.get("fontList")):
+                if nd.get("imageFontFlag"):
+                    continue
+                nd["fontName"] = zh_font_name
+                nd["ttfName"] = zh_ttf_name
+                lsettings = nd.get("localeSettings")
+                if isinstance(lsettings, dict):
+                    for ls in lsettings.values():
+                        if isinstance(ls, dict) and not ls.get("imageFontFlag"):
+                            ls["fontName"] = zh_font_name
+                            ls["ttfName"] = zh_ttf_name
+                font_hits += 1
+
+    proj_bytes = json.dumps(proj_obj, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+    if was_encrypted:
+        if log_cb:
+            log_cb(f"[PGMMV] 正在按原格式重加密 project.json（{len(proj_bytes) / 1048576:.2f} MB）...")
+        last_step = [0]
+
+        def _enc_progress(frac: float) -> None:
+            if not log_cb:
+                return
+            step = int(frac * 5)
+            if step > last_step[0] and step <= 5:
+                last_step[0] = step
+                log_cb(f"[PGMMV] 重加密进度：{min(100, step * 20)}%")
+
+        out_proj = encrypt_pgmmv_resource(proj_bytes, raw_key, progress_cb=_enc_progress)
+    else:
+        out_proj = proj_bytes
+
+    proj_bak = proj_fp + ".zh_bak"
+    if not os.path.isfile(proj_bak):
+        shutil.copy2(proj_fp, proj_bak)
+    _atomic_write_bytes(proj_fp, out_proj)
+    backups.append((os.path.relpath(proj_bak, game_root), os.path.relpath(proj_fp, game_root)))
+
+    if info_file_hits > 0:
+        info_bak = info_fp + ".zh_bak"
+        if not os.path.isfile(info_bak):
+            shutil.copy2(info_fp, info_bak)
+        info_bytes = json.dumps(info_obj, ensure_ascii=False, indent=2).encode("utf-8")
+        _atomic_write_bytes(info_fp, info_bytes)
+        backups.append((os.path.relpath(info_bak, game_root), os.path.relpath(info_fp, game_root)))
+
+    _write_manifest(game_root, "pgmmv", created_files, backups)
+    uninst = os.path.join(game_root, "uninstall_zh_patch.bat")
+    write_uninstall_bat_fn(
+        uninst,
+        rel_deletes=created_files + ["zh_patch_manifest.json"],
+        rel_restore_pairs=backups,
+        done_msg="PGMMV Chinese patch removed and original files restored.",
+    )
+    font_desc = f"升级 {font_hits} 个 TTF 字体为 {zh_font_name}" if zh_font_name and font_hits else "保持原字体"
+    enc_desc = "已原格式重加密" if was_encrypted else "明文写回"
+    return (
+        "pgmmv",
+        f"已安装 PGMMV 中文补丁（回写 {text_hits:,} 条文本，{font_desc}，{enc_desc}，支持一键无损卸载）",
+    )

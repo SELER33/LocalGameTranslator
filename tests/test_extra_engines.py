@@ -539,5 +539,258 @@ class TestExtraEngines(unittest.TestCase):
             patcher.resolve_game_engine(gu)
 
 
+class TestPGMMVEngine(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp(prefix="lgt_pgmmv_")
+        self.codec = importlib.import_module("30_src.pgmmv_codec")
+
+    def tearDown(self):
+        shutil.rmtree(self.tmp, ignore_errors=True)
+
+    def _write_zh(self, mapping: dict[str, str]) -> str:
+        p = os.path.join(self.tmp, "zh.json")
+        with open(p, "w", encoding="utf-8") as f:
+            json.dump(mapping, f, ensure_ascii=False)
+        return p
+
+    def test_twofish_official_vectors_and_cbc(self):
+        vectors = [
+            (bytes(16), bytes(16), bytes.fromhex("9F589F5CF6122C32B6BFEC2F2AE8C35A")),
+            (
+                bytes.fromhex("0123456789ABCDEFFEDCBA98765432100011223344556677"),
+                bytes(16),
+                bytes.fromhex("CFD1D2E5A9BE9CDF501F13B892BD2248"),
+            ),
+            (
+                bytes.fromhex("0123456789ABCDEFFEDCBA987654321000112233445566778899AABBCCDDEEFF"),
+                bytes(16),
+                bytes.fromhex("37527BE0052334B89F0CFCCAE87CFA20"),
+            ),
+        ]
+        for key, pt, expected_ct in vectors:
+            cipher = self.codec.TwofishCipher(key)
+            ct = cipher.encrypt_block(pt)
+            self.assertEqual(ct, expected_ct)
+            self.assertEqual(cipher.decrypt_block(ct), pt)
+
+        # >= 8 KB CBC 往返：验证 NumPy 与纯 Python 路径结果完全一致
+        key21 = b"0123456789abcdef12345"
+        cipher2 = self.codec.TwofishCipher(key21)
+        payload = (b"SyntheticPGMMVBlock!" * 512)[:8192]
+        self.assertEqual(len(payload) % 16, 0)
+        iv = self.codec.PGMMV_IV
+        ct_big = cipher2.encrypt_cbc(payload, iv)
+        self.assertEqual(cipher2.decrypt_cbc(ct_big, iv, use_numpy=True), payload)
+        self.assertEqual(cipher2.decrypt_cbc(ct_big, iv, use_numpy=False), payload)
+
+        # 单块边缘情况
+        one_blk = b"SixteenByteBlock"
+        ct_one = cipher2.encrypt_cbc(one_blk, iv)
+        self.assertEqual(cipher2.decrypt_cbc_numpy(ct_one, iv), one_blk)
+        self.assertEqual(cipher2.decrypt_cbc_pure(ct_one, iv), one_blk)
+        self.assertEqual(cipher2.decrypt_cbc_numpy(b"", iv), b"")
+
+    def test_weakfish_and_pgmmv_resource_roundtrip(self):
+        blk = bytes(range(16))
+        self.assertEqual(
+            self.codec.weakfish_decrypt_block(self.codec.weakfish_encrypt_block(blk)),
+            blk,
+        )
+
+        # 21 字节密钥（补零到 32 字节封装后解包仍应剥离尾部 \x00 得到 21 字节 -> Twofish-192）
+        key21 = b"sample_key_21_bytes!!"
+        self.assertEqual(len(key21), 21)
+        wrapped21 = self.codec.encrypt_pgmmv_key(key21)
+        self.assertEqual(self.codec.decrypt_pgmmv_key(wrapped21), key21)
+
+        # 短密钥（Weakfish 回退路径）
+        short_key = b"abc123"
+        wrapped_short = self.codec.encrypt_pgmmv_key(short_key)
+        self.assertEqual(self.codec.decrypt_pgmmv_key(wrapped_short), short_key)
+
+        for pad_case in range(16):
+            data = bytes((i * 7 + pad_case) & 0xFF for i in range(64 + pad_case))
+            enc = self.codec.encrypt_pgmmv_resource(data, key21)
+            self.assertTrue(self.codec.is_pgmmv_encrypted(enc))
+            self.assertEqual(self.codec.decrypt_pgmmv_resource(enc, key21, use_numpy=False), data)
+            self.assertEqual(self.codec.decrypt_pgmmv_resource(enc, key21, use_numpy=True), data)
+
+            enc_s = self.codec.encrypt_pgmmv_resource(data, short_key)
+            self.assertEqual(self.codec.decrypt_pgmmv_resource(enc_s, short_key), data)
+
+        # 明文直通
+        plain = b'{"hello": "world"}'
+        self.assertEqual(self.codec.decrypt_pgmmv_resource(plain, key21), plain)
+
+    def _make_sample_project(self) -> dict:
+        return {
+            "version": "1.0.6",
+            "initialLocale": "ja_JP",
+            "tileWidth": 64,
+            "gameInformation": {
+                "title": "サンプルの物語",
+                "author": "",
+                "genre": "アクション",
+                "description": "冒険が始まる。",
+                "mainLanguage": "ja_JP",
+                "language": ["ja_JP"],
+            },
+            "fontList": [
+                {
+                    "id": 0,
+                    "name": "bmp_dmg",
+                    "imageFontFlag": True,
+                    "fontName": "",
+                    "ttfName": "M+ 1m",
+                    "localeSettings": {"ja_JP": {"imageFontFlag": True, "fontName": "", "ttfName": "M+ 1m"}},
+                    "folder": False,
+                },
+                {
+                    "id": 1,
+                    "name": "body",
+                    "imageFontFlag": False,
+                    "fontName": "mplus-1p-bold",
+                    "ttfName": "M+ 1p",
+                    "localeSettings": {"ja_JP": {"imageFontFlag": False, "fontName": "mplus-1p-bold", "ttfName": "M+ 1p"}},
+                    "folder": False,
+                },
+            ],
+            "textList": [
+                {
+                    "id": 1,
+                    "name": "会話フォルダ名",
+                    "folder": True,
+                    "children": [
+                        {
+                            "id": 2,
+                            "name": "内部ノード名",
+                            "fontId": 1,
+                            "text": {"ja_JP": "こんにちは、勇者様。\n準備はいいですか？"},
+                            "folder": False,
+                        },
+                        {
+                            "id": 3,
+                            "name": "選択肢",
+                            "fontId": 1,
+                            "text": {"ja_JP": "出発する"},
+                            "folder": False,
+                        },
+                    ],
+                }
+            ],
+            "objectList": [
+                {"id": 1, "name": "内部オブジェクト名", "variableList": [{"name": "内部変数名"}]}
+            ],
+        }
+
+    def test_pgmmv_encrypted_full_lifecycle(self):
+        g = os.path.join(self.tmp, "pgmmv_enc")
+        data_dir = os.path.join(g, "Resources", "data")
+        fonts_dir = os.path.join(g, "Resources", "fonts")
+        os.makedirs(data_dir)
+        os.makedirs(fonts_dir)
+        with open(os.path.join(fonts_dir, "SourceHanSansCN-Regular.ttf"), "wb") as f:
+            f.write(b"TTF_STUB")
+
+        raw_key = b"unit_test_21byte_key!"
+        info_obj = {
+            "title": "サンプルの物語",
+            "author": "",
+            "genre": "アクション",
+            "description": "冒険が始まる。",
+            "key": self.codec.encrypt_pgmmv_key(raw_key),
+            "projectFolderSave": False,
+        }
+        info_bytes = json.dumps(info_obj, ensure_ascii=False, indent=2).encode("utf-8")
+        info_fp = os.path.join(data_dir, "info.json")
+        with open(info_fp, "wb") as f:
+            f.write(info_bytes)
+
+        proj_plain = json.dumps(self._make_sample_project(), ensure_ascii=False).encode("utf-8")
+        proj_enc = self.codec.encrypt_pgmmv_resource(proj_plain, raw_key)
+        proj_fp = os.path.join(data_dir, "project.json")
+        with open(proj_fp, "wb") as f:
+            f.write(proj_enc)
+
+        self.assertEqual(extractor.detect_extractable_engine(g), "pgmmv")
+        self.assertEqual(patcher.detect_game_engine(g)[0], "pgmmv")
+        self.assertEqual(extractor.inspect_engine_fingerprint(g)["label"], "Pixel Game Maker MV (PGMMV)")
+
+        res = extractor.extract_from_game_dir(g, out_json_path=os.path.join(self.tmp, "pg_ext.json"))
+        self.assertEqual(res.engine, "pgmmv")
+        items = json.load(open(res.out_json_path, encoding="utf-8"))
+        self.assertIn("こんにちは、勇者様。\n準備はいいですか？", items)
+        self.assertIn("出発する", items)
+        self.assertIn("サンプルの物語", items)
+        self.assertNotIn("内部オブジェクト名", items)
+        self.assertNotIn("内部変数名", items)
+        self.assertNotIn("会話フォルダ名", items)
+        self.assertNotIn("内部ノード名", items)
+
+        zh_p = self._write_zh({
+            "こんにちは、勇者様。\n準備はいいですか？": "你好，勇者大人。\n准备好了吗？",
+            "出発する": "出发",
+            "サンプルの物語": "示例物语",
+            "冒険が始まる。": "冒险开始了。",
+        })
+        eng, _ = patcher.install_patch_to_game(zh_p, g)
+        self.assertEqual(eng, "pgmmv")
+
+        patched_raw = open(proj_fp, "rb").read()
+        self.assertTrue(patched_raw.startswith(b"enc"))
+        dec_proj = json.loads(self.codec.decrypt_pgmmv_resource(patched_raw, raw_key).decode("utf-8"))
+        leaf0 = dec_proj["textList"][0]["children"][0]["text"]["ja_JP"]
+        self.assertEqual(leaf0, "你好，勇者大人。\n准备好了吗？")
+        self.assertEqual(dec_proj["gameInformation"]["title"], "示例物语")
+        # 位图字体保持不变，TTF 字体升级为内置 SourceHanSansCN-Regular
+        self.assertEqual(dec_proj["fontList"][0]["fontName"], "")
+        self.assertEqual(dec_proj["fontList"][1]["fontName"], "SourceHanSansCN-Regular")
+        self.assertEqual(dec_proj["fontList"][1]["localeSettings"]["ja_JP"]["fontName"], "SourceHanSansCN-Regular")
+
+        patched_info = json.load(open(info_fp, encoding="utf-8"))
+        self.assertEqual(patched_info["key"], info_obj["key"])
+        self.assertEqual(patched_info["title"], "示例物语")
+
+        u_eng, _ = patcher.uninstall_patch_from_game(g)
+        self.assertEqual(u_eng, "pgmmv")
+        self.assertEqual(open(proj_fp, "rb").read(), proj_enc)
+        self.assertEqual(open(info_fp, "rb").read(), info_bytes)
+        self.assertFalse(os.path.exists(os.path.join(g, "zh_patch_manifest.json")))
+        self.assertFalse(os.path.exists(os.path.join(g, "uninstall_zh_patch.bat")))
+
+    def test_pgmmv_plaintext_full_lifecycle(self):
+        g = os.path.join(self.tmp, "pgmmv_plain")
+        data_dir = os.path.join(g, "Resources", "data")
+        os.makedirs(data_dir)
+        info_obj = {"title": "サンプルの物語", "author": "", "genre": "", "description": "", "projectFolderSave": False}
+        info_bytes = json.dumps(info_obj, ensure_ascii=False).encode("utf-8")
+        info_fp = os.path.join(data_dir, "info.json")
+        with open(info_fp, "wb") as f:
+            f.write(info_bytes)
+
+        proj_plain = json.dumps(self._make_sample_project(), ensure_ascii=False).encode("utf-8")
+        proj_fp = os.path.join(data_dir, "project.json")
+        with open(proj_fp, "wb") as f:
+            f.write(proj_plain)
+
+        res = extractor.extract_from_game_dir(g, out_json_path=os.path.join(self.tmp, "pg_plain.json"))
+        self.assertEqual(res.engine, "pgmmv")
+        items = json.load(open(res.out_json_path, encoding="utf-8"))
+        self.assertIn("出発する", items)
+
+        zh_p = self._write_zh({"出発する": "出发", "サンプルの物語": "示例物语"})
+        eng, _ = patcher.install_patch_to_game(zh_p, g)
+        self.assertEqual(eng, "pgmmv")
+        patched_raw = open(proj_fp, "rb").read()
+        self.assertTrue(patched_raw.startswith(b"{"))
+        patched_proj = json.loads(patched_raw.decode("utf-8"))
+        self.assertEqual(patched_proj["textList"][0]["children"][1]["text"]["ja_JP"], "出发")
+
+        u_eng, _ = patcher.uninstall_patch_from_game(g)
+        self.assertEqual(u_eng, "pgmmv")
+        self.assertEqual(open(proj_fp, "rb").read(), proj_plain)
+        self.assertEqual(open(info_fp, "rb").read(), info_bytes)
+
+
 if __name__ == "__main__":
     unittest.main()

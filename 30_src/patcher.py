@@ -1641,9 +1641,13 @@ def _detect_game_engine_exact(game_dir: str) -> Tuple[str, str] | None:
         find_gamemaker_data_file,
         find_monogatari_root,
         find_nscripter_root,
+        find_pgmmv_root,
         find_rpgm_2k_root,
         find_webgal_root,
     )
+
+    if find_pgmmv_root(game_dir):
+        return ("pgmmv", game_dir)
 
     if find_electron_root(game_dir):
         return ("electron", game_dir)
@@ -2330,7 +2334,7 @@ def install_patch_to_game(
     elif forced_engine in (
         "nwjs", "twine", "unity", "kirikiri", "rpgm_ruby", "wolf",
         "electron", "godot", "artemis", "webgal", "monogatari",
-        "gamemaker", "rpgm_2k", "nscripter",
+        "gamemaker", "rpgm_2k", "nscripter", "pgmmv",
     ):
         det_eng, target, resolved_root = resolve_game_engine(game_dir)
         engine = forced_engine if forced_engine != "nwjs" or det_eng != "twine" else "twine"
@@ -2614,6 +2618,10 @@ def install_patch_to_game(
     if engine == "nscripter":
         from .extra_engines import install_nscripter_patch
         return install_nscripter_patch(game_root, changed, _write_uninstall_bat)
+
+    if engine == "pgmmv":
+        from .extra_engines import install_pgmmv_patch
+        return install_pgmmv_patch(game_root, changed, pick_chinese_font, _write_uninstall_bat, log_cb=log_cb)
 
     if engine == "kirikiri":
         ks_dir = target
@@ -3046,7 +3054,7 @@ def uninstall_patch_from_game(game_dir: str) -> Tuple[str, str]:
             return ("rpgm_ruby", f"未在 {game_root} 中检测到已安装的 RGSS 补丁文件。")
         return ("rpgm_ruby", f"已安全移除 RGSS 补丁文件（清理 {len(removed)} 个文件）。")
 
-    if engine in ("electron", "godot", "artemis", "webgal", "monogatari", "gamemaker", "rpgm_2k", "nscripter"):
+    if engine in ("electron", "godot", "artemis", "webgal", "monogatari", "gamemaker", "rpgm_2k", "nscripter", "pgmmv"):
         from .extra_engines import uninstall_manifest_patch
         return uninstall_manifest_patch(game_root, engine)
 
@@ -3278,7 +3286,7 @@ def main():
         "--engine",
         choices=(
             "auto", "renpy", "nwjs", "twine", "unity", "kirikiri", "rpgm_ruby", "wolf",
-            "electron", "godot", "artemis", "webgal", "monogatari", "gamemaker", "rpgm_2k", "nscripter", "all",
+            "electron", "godot", "artemis", "webgal", "monogatari", "gamemaker", "rpgm_2k", "nscripter", "pgmmv", "all",
         ),
         default="auto",
         help="指定引擎（默认 auto）",

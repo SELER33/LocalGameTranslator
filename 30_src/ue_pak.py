@@ -82,6 +82,7 @@ class UnrealFontHook:
     disk_path: Optional[str] = None
     compression: str = "None"
     encrypted: bool = False
+    pak_entry_path: str = ""
 
 
 @dataclass
@@ -89,7 +90,7 @@ class UnrealPreflightReport:
     game_dir: str
     project_subdir: str
     paks_dir: str
-    support_tier: str  # T1_PURE_PYTHON | T2_NEEDS_REPAK | T2_NEEDS_AES_KEY | T3_NO_LOCRES | T4_SIGNED_OR_BLOCKED
+    support_tier: str  # T1_PURE_PYTHON | T2_NEEDS_REPAK | T2_NEEDS_AES_KEY | T3_UASSET_PATCHABLE | T3_NO_LOCRES | T4_SIGNED_OR_BLOCKED
     pak_files: List[str] = field(default_factory=list)
     pak_versions: List[int] = field(default_factory=list)
     has_iostore: bool = False
@@ -99,6 +100,9 @@ class UnrealPreflightReport:
     locres_files: List[UnrealLocresRef] = field(default_factory=list)
     engine_locres_files: List[UnrealLocresRef] = field(default_factory=list)
     font_hooks: List[UnrealFontHook] = field(default_factory=list)
+    uasset_ftext_count: int = 0
+    dialogue_wave_count: int = 0
+    staged_culture: str = "en"
     warnings: List[str] = field(default_factory=list)
     summary: str = ""
 
@@ -743,13 +747,16 @@ def inspect_unreal_project(
                         else:
                             report.locres_files.append(lr_obj)
                     elif _is_font_hook_path(ent.path):
+                        from .ue_uasset import normalize_pak_virtual_path
+
                         report.font_hooks.append(
                             UnrealFontHook(
                                 source="pak",
-                                internal_path=ent.path,
+                                internal_path=normalize_pak_virtual_path(arch.mount_point, ent.path),
                                 pak_path=full,
                                 compression=ent.compression,
                                 encrypted=ent.encrypted,
+                                pak_entry_path=ent.path,
                             )
                         )
 
@@ -785,14 +792,35 @@ def inspect_unreal_project(
         else:
             report.summary = "检测到加密 .pak 索引（T2）：请本地填写可选 AES-256 Key 后重新检测。"
     else:
-        report.support_tier = "T3_NO_LOCRES"
-        extra = "（检测到 IoStore .utoc/.ucas）" if report.has_iostore else ""
-        if report.engine_locres_files:
+        ft_hits = []
+        dw_entries = []
+        culture = "en"
+        if not report.has_sig and report.pak_files and not report.has_iostore:
+            try:
+                from .ue_uasset import scan_pak_uasset_texts
+
+                ft_hits, dw_entries, culture = scan_pak_uasset_texts(report.pak_files)
+            except Exception as exc:
+                report.warnings.append(f"资产直读预检异常: {exc}")
+        report.uasset_ftext_count = len(ft_hits)
+        report.dialogue_wave_count = len(dw_entries)
+        report.staged_culture = culture
+        if ft_hits or dw_entries:
+            report.support_tier = "T3_UASSET_PATCHABLE"
+            font_note = f"含 {len(report.font_hooks)} 个字体挂点" if report.font_hooks else "未发现可覆盖字体挂点"
             report.summary = (
-                f"仅检测到 {len(report.engine_locres_files)} 个 UE 引擎内置 .locres，"
-                f"未发现游戏本体本地化表{extra}（多为蓝图/DataTable 硬编码，T3 暂不支持自动汉化）。"
+                f"T3 资产直读支持（无游戏 .locres）：扫出 {len(ft_hits)} 条 FText + "
+                f"{len(dw_entries)} 条 DialogueWave，{font_note}（输出无损 ~mods/_P.pak）。"
             )
         else:
-            report.summary = f"未检测到 .locres 本地化表{extra}，可能为硬编码蓝图/DataTable（T3，暂不支持自动汉化）。"
+            report.support_tier = "T3_NO_LOCRES"
+            extra = "（检测到 IoStore .utoc/.ucas）" if report.has_iostore else ""
+            if report.engine_locres_files:
+                report.summary = (
+                    f"仅检测到 {len(report.engine_locres_files)} 个 UE 引擎内置 .locres，"
+                    f"未发现游戏本体本地化表{extra}（多为蓝图/DataTable 硬编码，T3 暂不支持自动汉化）。"
+                )
+            else:
+                report.summary = f"未检测到 .locres 本地化表{extra}，可能为硬编码蓝图/DataTable（T3，暂不支持自动汉化）。"
 
     return report

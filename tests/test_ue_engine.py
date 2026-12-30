@@ -18,6 +18,7 @@ from unittest import mock
 ue_locres = importlib.import_module("30_src.ue_locres")
 ue_pak = importlib.import_module("30_src.ue_pak")
 ue_repak = importlib.import_module("30_src.ue_repak")
+ue_uasset = importlib.import_module("30_src.ue_uasset")
 font_manager = importlib.import_module("30_src.font_manager")
 extractor = importlib.import_module("30_src.extractor")
 patcher = importlib.import_module("30_src.patcher")
@@ -584,6 +585,258 @@ class TestUEEngine(unittest.TestCase):
         u_eng, _ = patcher.uninstall_patch_from_game(g)
         self.assertEqual(u_eng, "unreal")
         self.assertFalse(os.path.exists(mod_pak))
+
+    @staticmethod
+    def _build_synthetic_uasset_pair(
+        names: list[str],
+        uexp_body: bytes,
+        *,
+        exp_cnt: int = 1,
+        fv4: int = 0,
+        legacy_ver: int = -7,
+    ) -> tuple[bytes, bytes]:
+        """构造最小合法 cooked UE4 .uasset/.uexp 对（含 BulkDataStartOffset 与 Export 表）。"""
+        name_tbl = bytearray()
+        for nm in names:
+            name_tbl.extend(ue_locres.pack_fstring(nm))
+            if fv4 == 0 or fv4 >= 504:
+                name_tbl.extend(b"\x00\x00\x00\x00")
+
+        hdr = bytearray()
+        hdr.extend(struct.pack("<Ii", ue_uasset.PACKAGE_FILE_TAG, legacy_ver))
+        if legacy_ver != -4:
+            hdr.extend(struct.pack("<i", 0))
+        hdr.extend(struct.pack("<ii", fv4, 0))
+        if legacy_ver <= -2:
+            hdr.extend(struct.pack("<i", 0))  # n_custom
+        tot_hdr_pos = len(hdr)
+        hdr.extend(struct.pack("<i", 0))
+        hdr.extend(ue_locres.pack_fstring("None"))
+        hdr.extend(struct.pack("<I", 0x80040000))  # PackageFlags
+        name_desc_pos = len(hdr)
+        hdr.extend(struct.pack("<ii", len(names), 0))
+        hdr.extend(struct.pack("<ii", 0, 0))  # GatherableTextData
+        exp_desc_pos = len(hdr)
+        hdr.extend(struct.pack("<ii", exp_cnt, 0))
+        hdr.extend(struct.pack("<ii", 0, 0))  # ImportCount/Offset
+        hdr.extend(b"\x00" * 16)
+        bd_pos = len(hdr)
+        hdr.extend(struct.pack("<q", 0))
+        hdr.extend(b"\x00" * 12)
+
+        name_off = len(hdr)
+        struct.pack_into("<ii", hdr, name_desc_pos, len(names), name_off)
+        hdr.extend(name_tbl)
+
+        exp_off = len(hdr)
+        struct.pack_into("<ii", hdr, exp_desc_pos, exp_cnt, exp_off)
+        exp_size = 72
+        hdr.extend(b"\x00" * (exp_size * exp_cnt))
+
+        ua_len = len(hdr)
+        ux = uexp_body + struct.pack("<I", ue_uasset.PACKAGE_FILE_TAG)
+        serial_size = len(ux) - 4
+        serial_offset = ua_len
+        bulk_offset = ua_len + serial_size
+
+        struct.pack_into("<i", hdr, tot_hdr_pos, ua_len)
+        struct.pack_into("<q", hdr, bd_pos, bulk_offset)
+        if exp_cnt >= 1:
+            struct.pack_into("<qq", hdr, exp_off + 28, serial_size, serial_offset)
+        return bytes(hdr), ux
+
+    @staticmethod
+    def _build_ftext_bytes(namespace: str, guid_key: str, source: str) -> bytes:
+        return (
+            struct.pack("<IB", 0, 0)
+            + ue_locres.pack_fstring(namespace)
+            + ue_locres.pack_fstring(guid_key)
+            + ue_locres.pack_fstring(source)
+        )
+
+    @classmethod
+    def _build_dialogue_wave_pair(cls, spoken_text: str) -> tuple[bytes, bytes]:
+        names = ["DialogueWave", "SpokenText", "StrProperty", "None"]
+        val = ue_locres.pack_fstring(spoken_text)
+        uexp_body = (
+            struct.pack("<QQqB", 1, 2, len(val), 0)
+            + val
+            + struct.pack("<Q", 3)
+        )
+        return cls._build_synthetic_uasset_pair(names, uexp_body)
+
+    def test_ue_str_crc32_and_locmeta(self):
+        self.assertEqual(ue_uasset.ue_str_crc32("Start Game"), ue_uasset.ue_str_crc32("Start Game"))
+        self.assertNotEqual(ue_uasset.ue_str_crc32("Start Game"), ue_uasset.ue_str_crc32("Start game"))
+        h_zh = ue_uasset.ue_str_crc32("你好，世界")
+        self.assertTrue(0 <= h_zh <= 0xFFFFFFFF)
+        meta = ue_uasset.build_locmeta("en", "Game")
+        self.assertTrue(meta.startswith(ue_uasset.LOCMETA_MAGIC + b"\x00"))
+        cult, pos = ue_locres.read_fstring(meta, 17)
+        rel, _ = ue_locres.read_fstring(meta, pos)
+        self.assertEqual(cult, "en")
+        self.assertEqual(rel, "en/Game.locres")
+
+    def test_normalize_pak_virtual_path(self):
+        self.assertEqual(
+            ue_uasset.normalize_pak_virtual_path("../../../", "SampleGame/Content/UI/Menu.uasset"),
+            "SampleGame/Content/UI/Menu.uasset",
+        )
+        self.assertEqual(
+            ue_uasset.normalize_pak_virtual_path("../../../SampleGame/Content/", "Audio/Line_Dialogue.uasset"),
+            "SampleGame/Content/Audio/Line_Dialogue.uasset",
+        )
+        self.assertEqual(
+            ue_uasset.normalize_pak_virtual_path("../../../SampleGame/Content/", "SampleGame/Content/Audio/Line.uasset"),
+            "SampleGame/Content/Audio/Line.uasset",
+        )
+
+    def test_uasset_ftext_and_dialogue_wave_patch_roundtrip(self):
+        widget_body = (
+            self._build_ftext_bytes("", "0123456789ABCDEF0123456789ABCDEF", "A")
+            + self._build_ftext_bytes("", "11111111222222223333333344444444", "v1.0")
+            + self._build_ftext_bytes("", "55555555666666667777777788888888", "DemoHandler")
+            + self._build_ftext_bytes("", "AAAABBBBCCCCDDDDEEEEFFFF00001111", "Start New Game")
+            + self._build_ftext_bytes("Menu", "22223333444455556666777788889999", "Options")
+        )
+        hits = ue_uasset.scan_ftext_in_uexp(widget_body, asset_path="SampleGame/Content/UI/MainMenu.uasset")
+        self.assertEqual([(h.namespace, h.source) for h in hits], [("", "Start New Game"), ("Menu", "Options")])
+
+        orig_ua, orig_ux = self._build_dialogue_wave_pair("(This might be useful later.)")
+        self.assertEqual(ue_uasset.extract_dialogue_wave_text(orig_ua, orig_ux), "(This might be useful later.)")
+        patched = ue_uasset.patch_dialogue_wave_uasset_uexp(orig_ua, orig_ux, "（这之后可能有用。）")
+        self.assertIsNotNone(patched)
+        new_ua, new_ux = patched
+        self.assertEqual(new_ux[-4:], struct.pack("<I", ue_uasset.PACKAGE_FILE_TAG))
+        self.assertEqual(ue_uasset.extract_dialogue_wave_text(new_ua, new_ux), "（这之后可能有用。）")
+        # 校验 SerialSize 与 BulkDataStartOffset 已同步更新
+        hdr = ue_uasset.parse_uasset_header(new_ua)
+        ss, so = struct.unpack_from("<qq", new_ua, hdr.exp_off + 28)
+        self.assertEqual(ss, len(new_ux) - 4)
+        self.assertEqual(so, len(new_ua))
+
+    def test_ue_t3_uasset_full_lifecycle_split_chunks_with_font_override(self):
+        from tests.test_font_manager import build_minimal_ttf
+
+        g = os.path.join(self.tmp, "ue_t3_uasset_full")
+        paks_dir = os.path.join(g, "SampleGame", "Content", "Paks")
+        pak0 = os.path.join(paks_dir, "pakchunk0-WindowsNoEditor.pak")
+        pak1 = os.path.join(paks_dir, "pakchunk1-WindowsNoEditor.pak")
+
+        cache_fonts = os.path.join(self.tmp, "cache_fonts_t3")
+        os.makedirs(cache_fonts)
+        zh_ttf = build_minimal_ttf(font_manager.CORE_GLYPH_PROBE + "开始新游戏设置你好世界")
+        with open(os.path.join(cache_fonts, font_manager.COMPLETE_FONT_FILENAME), "wb") as f:
+            f.write(zh_ttf)
+
+        eng_blob = ue_locres.build_locres(
+            ue_locres.LocresDocument(
+                version=1,
+                namespaces=[ue_locres.LocresNamespace(name="Engine", entries=[ue_locres.LocresEntry("Err", "Internal Engine Msg")])],
+            )
+        )
+        widget_body = (
+            self._build_ftext_bytes("", "00000000000000000000000000000001", "A")
+            + self._build_ftext_bytes("", "00000000000000000000000000000002", "v1.0")
+            + self._build_ftext_bytes("", "AAAABBBBCCCCDDDDEEEEFFFF00001111", "Start New Game")
+            + self._build_ftext_bytes("UI", "AAAABBBBCCCCDDDDEEEEFFFF00002222", "Settings")
+        )
+        w_ua, w_ux = self._build_synthetic_uasset_pair(["WidgetBlueprint", "TextProperty", "None"], widget_body)
+        d_ua, d_ux = self._build_dialogue_wave_pair("Hello there, traveler.")
+        orig_ufont = build_minimal_ttf("AB") + b"\x00" * (128 * 1024)
+
+        _pack_custom_pak(
+            {
+                "Engine/Content/Localization/Engine/en/Engine.locres": eng_blob,
+                "SampleGame/Config/DefaultGame.ini": b"[/Script/UnrealEd.ProjectPackagingSettings]\r\n+CulturesToStage=en\r\n",
+                "SampleGame/Content/UI/MainMenu.uasset": w_ua,
+                "SampleGame/Content/UI/MainMenu.uexp": w_ux,
+                "SampleGame/Content/Fonts/MainUI.ufont": orig_ufont,
+            },
+            pak0,
+            version=4,
+            compression_method="Zlib",
+            compress_zlib=True,
+            block_size=65536,
+            mount_point="../../../",
+        )
+        _pack_custom_pak(
+            {
+                "Audio/Line01_Dialogue.uasset": d_ua,
+                "Audio/Line01_Dialogue.uexp": d_ux,
+            },
+            pak1,
+            version=4,
+            compression_method="Zlib",
+            compress_zlib=True,
+            mount_point="../../../SampleGame/Content/",
+        )
+        orig_pak0 = open(pak0, "rb").read()
+        orig_pak1 = open(pak1, "rb").read()
+
+        rep = ue_pak.inspect_unreal_project(g)
+        self.assertEqual(rep.support_tier, "T3_UASSET_PATCHABLE")
+        self.assertEqual(rep.uasset_ftext_count, 2)
+        self.assertEqual(rep.dialogue_wave_count, 1)
+        self.assertEqual(extractor.detect_extractable_engine(g), "unreal")
+
+        res = extractor.extract_from_game_dir(g, out_json_path=os.path.join(self.tmp, "t3_ext.json"))
+        self.assertEqual(res.engine, "unreal")
+        with open(res.out_json_path, encoding="utf-8") as rf:
+            items = json.load(rf)
+        self.assertIn("Start New Game", items)
+        self.assertIn("Settings", items)
+        self.assertIn("Hello there, traveler.", items)
+        self.assertNotIn("Internal Engine Msg", items)
+        self.assertNotIn("v1.0", items)
+        self.assertNotIn("A", items)
+
+        zh_p = self._write_zh(
+            {
+                "Start New Game": "开始新游戏",
+                "Settings": "设置",
+                "Hello there, traveler.": "你好，旅人。",
+            }
+        )
+        with mock.patch.object(font_manager, "CUSTOM_FONT_DIR", cache_fonts):
+            eng, msg = patcher.install_patch_to_game(zh_p, g)
+        self.assertEqual(eng, "unreal")
+        self.assertIn("FText 2 条", msg)
+        self.assertIn("DialogueWave 1 条", msg)
+        self.assertIn("覆盖 1 个字体挂点", msg)
+
+        with open(pak0, "rb") as rf:
+            self.assertEqual(rf.read(), orig_pak0)
+        with open(pak1, "rb") as rf:
+            self.assertEqual(rf.read(), orig_pak1)
+
+        mod_pak = os.path.join(paks_dir, "~mods", ue_pak._PATCH_PAK_NAME)
+        mod_arch = ue_pak.read_pak_index(mod_pak)
+        self.assertEqual(mod_arch.footer.version, 4)
+        by_path = {e.path: e for e in mod_arch.entries}
+        self.assertIn("SampleGame/Content/Localization/Game/Game.locmeta", by_path)
+        self.assertIn("SampleGame/Content/Localization/Game/en/Game.locres", by_path)
+        self.assertIn("SampleGame/Content/Localization/Game/zh-Hans/Game.locres", by_path)
+        self.assertIn("SampleGame/Content/Audio/Line01_Dialogue.uasset", by_path)
+        self.assertIn("SampleGame/Content/Audio/Line01_Dialogue.uexp", by_path)
+        self.assertIn("SampleGame/Content/Fonts/MainUI.ufont", by_path)
+
+        loc_doc = ue_locres.parse_locres(
+            ue_pak.read_pak_entry_bytes(mod_pak, mod_arch, by_path["SampleGame/Content/Localization/Game/en/Game.locres"])
+        )
+        self.assertEqual(loc_doc.version, ue_locres.LOCRES_COMPACT)
+        loc_map = {(ns.name, e.key): (e.text, e.source_hash) for ns in loc_doc.namespaces for e in ns.entries}
+        self.assertEqual(loc_map[("", "AAAABBBBCCCCDDDDEEEEFFFF00001111")], ("开始新游戏", ue_uasset.ue_str_crc32("Start New Game")))
+        self.assertEqual(loc_map[("UI", "AAAABBBBCCCCDDDDEEEEFFFF00002222")], ("设置", ue_uasset.ue_str_crc32("Settings")))
+
+        p_ua = ue_pak.read_pak_entry_bytes(mod_pak, mod_arch, by_path["SampleGame/Content/Audio/Line01_Dialogue.uasset"])
+        p_ux = ue_pak.read_pak_entry_bytes(mod_pak, mod_arch, by_path["SampleGame/Content/Audio/Line01_Dialogue.uexp"])
+        self.assertEqual(ue_uasset.extract_dialogue_wave_text(p_ua, p_ux), "你好，旅人。")
+
+        u_eng, _ = patcher.uninstall_patch_from_game(g)
+        self.assertEqual(u_eng, "unreal")
+        self.assertFalse(os.path.exists(mod_pak))
+        self.assertFalse(os.path.exists(os.path.join(paks_dir, "~mods")))
 
 
 if __name__ == "__main__":

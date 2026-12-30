@@ -7,9 +7,9 @@ on:
   workflow_dispatch:
     inputs:
       version:
-        description: "Semver version (3-part, e.g. 2.4.1)"
+        description: "Semver version (3-part, e.g. 2.4.2)"
         required: true
-        default: "2.4.1"
+        default: "2.4.2"
 
 permissions:
   contents: write
@@ -82,7 +82,7 @@ jobs:
           $tag = "${{ github.ref_name }}"
           if ($tag -match "^v(\d+\.\d+\.\d+)$") { $ver = "$($Matches[1])" }
           elseif ("${{ inputs.version }}") { $ver = "${{ inputs.version }}" }
-          else { $ver = "2.4.1" }
+          else { $ver = "2.4.2" }
           python build_exe.py --version $ver --compiler mingw64 --shell-apk lgt_webview_shell.apk
       - name: Generate SHA256 checksum
         shell: pwsh

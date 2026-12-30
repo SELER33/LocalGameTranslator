@@ -1,5 +1,5 @@
-- 修复 **UE `.pak` 多块压缩条目 `FPakEntry 压缩块表越界`**：[ue_pak.py](30_src/ue_pak.py) 改为按精确字节数动态读取 `FPakEntry` 内联头与压缩块表，不再受原 `128` 字节探测上限限制，支持任意体积（≥5 块 / >256 KB）的 Zlib/Gzip `.locres` 与 `.ufont` 资产无损解压。
-- 优化 **UE 引擎内置与游戏本体 `.locres` 预检分离**：新增 `is_engine_locres()` 识别 `Engine/` 与引擎插件目录；若仅存在引擎内置 `.locres` 则准确判定为 **`T3_NO_LOCRES`** 并提示多为蓝图/DataTable 硬编码，避免误报 `T1` 或混入数千条无关引擎日志词条；混合项目中默认仅提取与回写游戏本体 `.locres`。
-- 兼容 **UE4 旧版 `.pak`（v4–v7）补丁写入**：`write_ue_patch_pak()` 新增 `pak_version` 参数，当原包最高版本 `< 8` 时自动写出标准 **Pak v4** `~mods/lgt_zh_patch_P.pak`（45 字节尾），避免旧版 UE4 引擎忽略 v8 补丁包。
-- 修复 **T1 未加密 `.pak` 的 `.ufont` 字体挂点替换被静默跳过** 的导入作用域缺陷与压缩/加密标记透传问题，确保原始 TTF 字节流 `.ufont` 能正确覆盖为完整静态中文字体。
-- 补齐回归测试与 CI 离线隔离：新增多块 Zlib、仅 `Engine/` 判 T3 与混合跳过、Pak v4 `_P.pak` 与 `.ufont` 覆盖用例，并在 `ci.yml` 默认启用 `LGT_NO_FONT_DOWNLOAD=1` 与 `LGT_NO_REPAK_DOWNLOAD=1`（共 `176` 项离线单元测试通过）。
+- 新增 **Unreal Engine 4 / 5 第三期（3A + 3B）资产直读支持**（`30_src/ue_uasset.py`）：对无游戏 `.locres` 的未加密 UE `.pak` 自动升级识别为 **`T3_UASSET_PATCHABLE`**，保持纯 Python 零外部依赖。
+- **3A（`FText → Game.locres + Game.locmeta`）**：只读扫描 `.uasset / .umap / .uexp` 中的 `FText(HistoryType=Base + 32 位 GUID Key)` 三元组（自动过滤单字符、版本号、占位文本与内部标识符），按精确 UE `FCrc::StrCrc32` 合成 `Game.locmeta` 与 `<culture>/Game.locres`（同步写入 `zh-Hans/Game.locres`），零改写原资产。
+- **3B（`DialogueWave` 独白/字幕精准补丁）**：对单导出对象 `DialogueWave` 的 `SpokenText` 精准替换为 UTF-16LE 中文 `StrProperty`，同步更新 `PropertySize`、`SerialSize` 与 `BulkDataStartOffset`，并自动归一化分卷 `mount_point` 写入同一 `~mods/lgt_zh_patch_P.pak`（同步覆盖原 `.ufont` 字体挂点，支持一键无损卸载）。
+- **Nuitka 构建提速与版本号抽离**（`30_src/version.py`、`build_exe.py`）：抽离 `APP_VERSION` 避免发版击穿 `gui.c` 缓存；解除 16 线程硬上限、显式 `--lto=no`、裁剪 6 个未用重型子模块（`numpy.testing/f2py/ma/polynomial`、`pytest`、`unittest`），并新增本地调试用 `--fast` 参数（正式 Release 不启用）。
+- 补齐 8 项合成单元测试（UE 第三期全链路 + 构建脚本与屏蔽子模块校验，共 `184` 项离线单元测试全部通过，并通过真实 `repak v0.2.3` V4 互操作校验）。

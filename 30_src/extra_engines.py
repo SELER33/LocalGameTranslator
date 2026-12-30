@@ -2088,7 +2088,7 @@ def find_unreal_extractable_root(game_dir: str, aes_key: Optional[str] = None) -
     from .ue_pak import inspect_unreal_project
 
     report = inspect_unreal_project(game_dir, aes_key=aes_key)
-    if report.support_tier in ("T1_PURE_PYTHON", "T2_NEEDS_REPAK"):
+    if report.support_tier in ("T1_PURE_PYTHON", "T2_NEEDS_REPAK", "T3_UASSET_PATCHABLE"):
         return game_dir
     if report.support_tier == "T2_NEEDS_AES_KEY" and (aes_key or "").strip():
         return game_dir
@@ -2173,6 +2173,28 @@ def extract_unreal(
         raise RuntimeError(report.summary)
     if report.support_tier == "T2_NEEDS_AES_KEY" and not (aes_key or "").strip():
         raise RuntimeError(report.summary)
+
+    if report.support_tier == "T3_UASSET_PATCHABLE":
+        from .ue_uasset import scan_pak_uasset_texts
+
+        if log_cb:
+            log_cb(f"[UE] 预检结果：{report.summary}")
+        if not report.font_hooks:
+            warnings.append("未在 UE 目录/.pak 中检测到可覆盖的 DroidSansFallback.ttf 或 .ufont 字体挂点；回写中文后若显示方块，需在编辑器中挂载 CJK 复合字体。")
+        ft_hits, dw_entries, _culture = scan_pak_uasset_texts(report.pak_files)
+        seen_assets = set()
+        for h in ft_hits:
+            if h.source and h.source.strip():
+                add_fn(h.source)
+            if h.asset_path:
+                seen_assets.add(h.asset_path)
+        for dw in dw_entries:
+            if dw.spoken_text and dw.spoken_text.strip():
+                add_fn(dw.spoken_text)
+            seen_assets.add(dw.virtual_uasset_path)
+        if log_cb:
+            log_cb(f"[UE] 资产直读扫描完成：FText {len(ft_hits)} 条，DialogueWave {len(dw_entries)} 条")
+        return len(seen_assets), warnings
 
     repak_exe: Optional[str] = None
     # 若已提供 AES Key 且尚未列举加密 .pak 内部 .locres，先调用 repak 补全清单
@@ -2293,39 +2315,98 @@ def install_unreal_patch(
                             )
                         )
 
-    targets = _select_primary_ue_locres(report.locres_files)
-    if not targets:
-        raise RuntimeError(report.summary)
-
     pak_payload: Dict[str, bytes] = {}
     backups: List[Tuple[str, str]] = []
     created_files: List[str] = []
     total_hits = 0
     patched_tables = 0
+    ft_hits_written = 0
+    dw_hits_written = 0
 
-    for lr in targets:
-        raw = _read_ue_locres_bytes(
-            lr, aes_key=aes_key, repak_exe=repak_exe,
-            log_cb=log_cb, progress_cb=progress_cb, cancel_event=cancel_event,
+    if report.support_tier == "T3_UASSET_PATCHABLE":
+        from .ue_locres import LOCRES_COMPACT
+        from .ue_pak import read_pak_entry_bytes, read_pak_index
+        from .ue_uasset import (
+            _lookup_translation,
+            build_locmeta,
+            build_synthesized_locres,
+            patch_dialogue_wave_uasset_uexp,
+            scan_pak_uasset_texts,
         )
-        doc = parse_locres(raw)
-        hits = apply_locres_translations(doc, changed)
-        if hits <= 0:
-            continue
-        rebuilt = build_locres(doc)
-        total_hits += hits
-        patched_tables += 1
-        if lr.source == "loose" and lr.disk_path:
-            bak = lr.disk_path + ".zh_bak"
-            if not os.path.isfile(bak):
-                shutil.copy2(lr.disk_path, bak)
-            _atomic_write_bytes(lr.disk_path, rebuilt)
-            backups.append((os.path.relpath(bak, game_root), os.path.relpath(lr.disk_path, game_root)))
-        else:
-            pak_payload[lr.internal_path] = rebuilt
 
-    if total_hits == 0:
-        return "unreal", "未在 UE4/5 .locres 本地化表中匹配到可回写译文。"
+        ft_hits, dw_entries, culture = scan_pak_uasset_texts(report.pak_files)
+        locres_bytes, ft_hits_written = build_synthesized_locres(
+            ft_hits, changed, locres_version=LOCRES_COMPACT
+        )
+        if locres_bytes:
+            proj_name = os.path.basename(report.project_subdir)
+            eff_culture = culture or report.staged_culture or "en"
+            pak_payload[f"{proj_name}/Content/Localization/Game/Game.locmeta"] = build_locmeta(eff_culture, "Game")
+            pak_payload[f"{proj_name}/Content/Localization/Game/{eff_culture}/Game.locres"] = locres_bytes
+            if eff_culture.lower() != "zh-hans":
+                pak_payload[f"{proj_name}/Content/Localization/Game/zh-Hans/Game.locres"] = locres_bytes
+            total_hits += ft_hits_written
+            patched_tables += 1
+
+        dw_by_pak: Dict[str, List[Any]] = {}
+        for dw in dw_entries:
+            dw_by_pak.setdefault(dw.pak_path, []).append(dw)
+        for pak_fp, group in dw_by_pak.items():
+            try:
+                arch = read_pak_index(pak_fp)
+                by_path = {e.path: e for e in arch.entries}
+            except Exception:
+                continue
+            for dw in group:
+                dst = _lookup_translation(changed, dw.spoken_text)
+                if not dst:
+                    continue
+                ea = by_path.get(dw.uasset_entry_path)
+                ex = by_path.get(dw.uexp_entry_path)
+                if not ea or not ex:
+                    continue
+                try:
+                    ua = read_pak_entry_bytes(pak_fp, arch, ea)
+                    ux = read_pak_entry_bytes(pak_fp, arch, ex)
+                except Exception:
+                    continue
+                patched_pair = patch_dialogue_wave_uasset_uexp(ua, ux, dst)
+                if patched_pair:
+                    pak_payload[dw.virtual_uasset_path] = patched_pair[0]
+                    pak_payload[dw.virtual_uexp_path] = patched_pair[1]
+                    dw_hits_written += 1
+                    total_hits += 1
+
+        if total_hits == 0:
+            return "unreal", "未在 UE4/5 资产（FText / DialogueWave）中匹配到可回写译文。"
+    else:
+        targets = _select_primary_ue_locres(report.locres_files)
+        if not targets:
+            raise RuntimeError(report.summary)
+
+        for lr in targets:
+            raw = _read_ue_locres_bytes(
+                lr, aes_key=aes_key, repak_exe=repak_exe,
+                log_cb=log_cb, progress_cb=progress_cb, cancel_event=cancel_event,
+            )
+            doc = parse_locres(raw)
+            hits = apply_locres_translations(doc, changed)
+            if hits <= 0:
+                continue
+            rebuilt = build_locres(doc)
+            total_hits += hits
+            patched_tables += 1
+            if lr.source == "loose" and lr.disk_path:
+                bak = lr.disk_path + ".zh_bak"
+                if not os.path.isfile(bak):
+                    shutil.copy2(lr.disk_path, bak)
+                _atomic_write_bytes(lr.disk_path, rebuilt)
+                backups.append((os.path.relpath(bak, game_root), os.path.relpath(lr.disk_path, game_root)))
+            else:
+                pak_payload[lr.internal_path] = rebuilt
+
+        if total_hits == 0:
+            return "unreal", "未在 UE4/5 .locres 本地化表中匹配到可回写译文。"
 
     # 若发现可替换字体挂点（DroidSansFallback.ttf 或原始 TTF 字节流 .ufont），写入完整静态中文字体
     fonts_overridden = 0
@@ -2357,7 +2438,7 @@ def install_unreal_patch(
                         orig_font = _read_ue_locres_bytes(
                             UnrealLocresRef(
                                 source="pak",
-                                internal_path=fh.internal_path,
+                                internal_path=fh.pak_entry_path or fh.internal_path,
                                 culture="",
                                 pak_path=fh.pak_path,
                                 compression=fh.compression or "None",
@@ -2393,4 +2474,9 @@ def install_unreal_patch(
     )
     font_desc = f"，覆盖 {fonts_overridden} 个字体挂点" if fonts_overridden else ""
     out_desc = f"输出 ~mods/{_PATCH_PAK_NAME}" if pak_payload else "回写松散 .locres"
+    if report.support_tier == "T3_UASSET_PATCHABLE":
+        return (
+            "unreal",
+            f"已安装 UE4/5 资产直读补丁（{out_desc}，FText {ft_hits_written:,} 条 + DialogueWave {dw_hits_written:,} 条{font_desc}，支持一键卸载）",
+        )
     return "unreal", f"已安装 UE4/5 无损补丁（{out_desc}，{patched_tables} 表 / {total_hits:,} 条译文{font_desc}，支持一键卸载）"

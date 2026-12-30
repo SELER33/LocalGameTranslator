@@ -1,6 +1,7 @@
-- 新增统一中文字体与字形完整度校验模块（`30_src/font_manager.py`）：内置纯 Python `cmap`（Format 4 / Format 12）解析器与静态独立 TTF 校验器，自动拒绝游戏自带的裁剪子集字体、`.ttc` 合集误改名与可变字体（`fvar`）。
-- 接入 **33Turbo 按需缓存完整开源中文字体**：默认按需下载并强校验 SHA-256 的静态全字库 `LXGWNeoXiHeiPlus.ttf`（`v1.309`，含 33,520 码位，覆盖完整 GB2312、`…`、`！`、`～`、`♥`、`♡` 等常用全角标点与符号），彻底解决部分游戏缺字显示方框问题。
-- 全引擎字体策略统一升级：
-  - **PGMMV / Godot / Ren'Py PC**：安装补丁时自动审计实际译文字符缺口，若游戏自带字体缺字则自动切换完整 `zh_font.ttf`；离线环境自动按缺字最少回退至系统静态 `.ttf`，并对缺失标点/符号执行等形替换兜底。
-  - **NW.js / RPG Maker MV & MZ**：优化 `standardFontFace` 与 `mainFontFace` 的字体回退链（`Microsoft YaHei`、`SimHei`、`Heiti SC`、`Segoe UI Symbol`），同时保留 Android 壳默认系统字体策略。
-- 补全合成字体测试与 CI 离线稳定性：新增 `tests/test_font_manager.py` 与 PGMMV 子集字体拒收/离线等形回退用例，CI 单元测试默认启用 `LGT_NO_FONT_DOWNLOAD=1` 保证离线可重现。
+- 新增 **Unreal Engine 4 / 5** 第一期纯 Python 原生支持（`30_src/ue_locres.py`、`30_src/ue_pak.py`）：
+  - 实现 `.locres`（v0–v3：`Legacy` / `Compact` / `Optimized` / `CityHash64_UTF16`）无损读写器，完整保留命名空间、Key、全部哈希与 `RefCount`。
+  - 实现未加密标准 `.pak`（v4–v11，含 V8A/V8B、`EncodedPakEntry` / `FullDirectoryIndex` 与 None/Zlib/Gzip 解压）只读索引解析，以及 `~mods/lgt_zh_patch_P.pak`（V8B 无压缩）补丁封包生成；同步支持松散 `Content/Localization/**/*.locres` 目录。
+- 新增 **UE 项目深度预检分级**（`inspect_unreal_project()`）：自动区分 `T1_PURE_PYTHON` / `T2_NEEDS_REPAK` / `T2_NEEDS_AES_KEY` / `T3_NO_LOCRES` / `T4_SIGNED_OR_BLOCKED`，识别前即明确告知兼容性与所需条件。
+- 新增 **Unreal Engine 4 / 5** 第二期可选扩展（`30_src/ue_repak.py`）：通过 **33Turbo** 按需缓存并双重 SHA-256 强校验 MIT/Apache-2.0 `trumank/repak` **`v0.2.3`**（解锁 Oodle/LZ4/Zstd 等压缩格式读取，不增加主程序体积）；GUI 与 CLI 提供**仅本地内存使用**的可选 AES-256 Key 输入（不内置、不联网查询、不写入日志或 `config.json`）。
+- 完善 UE 补丁字体与无损卸载：优先原地覆写当前主语种 `.locres`，按需通过 `font_manager` 同路径注入完整静态中文字体（`LXGWNeoXiHeiPlus.ttf`）覆盖 `DroidSansFallback.ttf` 或原始 TTF `*.ufont`，并支持基于 manifest 的免密钥一键无损卸载与 `~mods` 目录清理。
+- 修复「项目来源」弹窗仓库地址显示为空白可输入 `Entry` 的问题：改为只读可点击高亮链接标签（点击在浏览器打开，hover 高亮，修复 `StringVar` 生命周期），并补齐回归测试与 UE 合成测试（共 `173` 项离线单元测试全部通过，并通过与真实 `repak v0.2.3` 的双向互操作校验）。

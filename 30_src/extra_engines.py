@@ -190,6 +190,11 @@ def detect_unreal_engine(game_dir: str) -> Tuple[bool, str]:
                 paks_dir = os.path.join(sub, "Content", "Paks")
                 if os.path.isdir(paks_dir) and any(p.lower().endswith(".pak") for p in os.listdir(paks_dir)):
                     return True, "Unreal Engine 4/5"
+                loc_dir = os.path.join(sub, "Content", "Localization")
+                if os.path.isdir(loc_dir):
+                    for _r, _ds, fs in os.walk(loc_dir):
+                        if any(f.lower().endswith(".locres") for f in fs):
+                            return True, "Unreal Engine 4/5"
     except OSError:
         pass
     return False, ""
@@ -2071,3 +2076,301 @@ def install_pgmmv_patch(
         "pgmmv",
         f"已安装 PGMMV 中文补丁（回写 {text_hits:,} 条文本，{font_desc}{fb_desc}，{enc_desc}，支持一键无损卸载）",
     )
+
+
+# ---------------------------------------------------------------------------
+# 11. Unreal Engine 4 / 5 — Phase 1 (.pak/.locres) & Phase 2 (repak/AES)
+# ---------------------------------------------------------------------------
+def find_unreal_extractable_root(game_dir: str, aes_key: Optional[str] = None) -> Optional[str]:
+    is_ue, _lbl = detect_unreal_engine(game_dir)
+    if not is_ue:
+        return None
+    from .ue_pak import inspect_unreal_project
+
+    report = inspect_unreal_project(game_dir, aes_key=aes_key)
+    if report.support_tier in ("T1_PURE_PYTHON", "T2_NEEDS_REPAK"):
+        return game_dir
+    if report.support_tier == "T2_NEEDS_AES_KEY" and (aes_key or "").strip():
+        return game_dir
+    return None
+
+
+def _select_primary_ue_locres(locres_files: List[Any]) -> List[Any]:
+    if len(locres_files) <= 1:
+        return list(locres_files)
+    non_zh = [
+        lr for lr in locres_files
+        if not (lr.culture or "").lower().startswith(("zh", "cmn"))
+    ]
+    pool = non_zh if non_zh else list(locres_files)
+    # 若存在多个语种，优先选择单一主语种（en -> ja -> ko -> 其余首个）
+    cultures = sorted({(lr.culture or "").lower() for lr in pool if lr.culture})
+    if len(cultures) > 1:
+        chosen = ""
+        for pref in ("en", "en-us", "en-gb", "ja", "ja-jp", "ko", "ko-kr"):
+            if pref in cultures:
+                chosen = pref
+                break
+        if not chosen:
+            chosen = cultures[0]
+        return [lr for lr in pool if (lr.culture or "").lower() == chosen or not lr.culture]
+    return pool
+
+
+def _read_ue_locres_bytes(
+    lr: Any,
+    aes_key: Optional[str] = None,
+    repak_exe: Optional[str] = None,
+    log_cb: Optional[Callable[[str], None]] = None,
+    progress_cb: Optional[Callable[[float, str], None]] = None,
+    cancel_event: Optional[Any] = None,
+) -> bytes:
+    if lr.source == "loose" and lr.disk_path:
+        bak = lr.disk_path + ".zh_bak"
+        src = bak if os.path.isfile(bak) else lr.disk_path
+        with open(src, "rb") as rf:
+            return rf.read()
+
+    from .ue_pak import PakEncryptedError, PakUnsupportedCompressionError, read_pak_entry_bytes, read_pak_index
+
+    if not lr.pak_path:
+        raise FileNotFoundError(f"缺少 UE .locres 来源路径: {lr.internal_path}")
+
+    if not lr.encrypted and lr.compression in ("None", "Zlib", "Gzip"):
+        try:
+            arch = read_pak_index(lr.pak_path)
+            for ent in arch.entries:
+                if ent.path.lower() == lr.internal_path.lower():
+                    return read_pak_entry_bytes(lr.pak_path, arch, ent)
+        except (PakEncryptedError, PakUnsupportedCompressionError):
+            pass
+
+    from .ue_repak import ensure_repak_exe, repak_get_bytes
+
+    exe = repak_exe or ensure_repak_exe(log_cb=log_cb, progress_cb=progress_cb, cancel_event=cancel_event)
+    if not exe:
+        raise RuntimeError(f"无法读取 {lr.internal_path}（需 repak 工具，但当前未获取成功）")
+    return repak_get_bytes(lr.pak_path, lr.internal_path, aes_key=aes_key, repak_exe=exe)
+
+
+def extract_unreal(
+    game_dir: str,
+    add_fn: Callable[[str], None],
+    log_cb: Optional[Callable[[str], None]] = None,
+    aes_key: Optional[str] = None,
+    progress_cb: Optional[Callable[[float, str], None]] = None,
+    cancel_event: Optional[Any] = None,
+) -> Tuple[int, List[str]]:
+    from .ue_locres import parse_locres
+    from .ue_pak import inspect_unreal_project
+    from .ue_repak import ensure_repak_exe, repak_list
+
+    report = inspect_unreal_project(game_dir, aes_key=aes_key)
+    warnings = list(report.warnings)
+    if report.support_tier == "T4_SIGNED_OR_BLOCKED":
+        raise RuntimeError(report.summary)
+    if report.support_tier == "T3_NO_LOCRES":
+        raise RuntimeError(report.summary)
+    if report.support_tier == "T2_NEEDS_AES_KEY" and not (aes_key or "").strip():
+        raise RuntimeError(report.summary)
+
+    repak_exe: Optional[str] = None
+    # 若已提供 AES Key 且尚未列举加密 .pak 内部 .locres，先调用 repak 补全清单
+    if report.has_encrypted_index and not report.locres_files and (aes_key or "").strip():
+        repak_exe = ensure_repak_exe(log_cb=log_cb, progress_cb=progress_cb, cancel_event=cancel_event)
+        if repak_exe:
+            from .ue_pak import UnrealLocresRef, _extract_culture, _normalize_internal_path
+
+            for pak_fp in report.pak_files:
+                try:
+                    for ip in repak_list(pak_fp, aes_key=aes_key, repak_exe=repak_exe):
+                        ipn = _normalize_internal_path(ip)
+                        if ipn.lower().endswith(".locres"):
+                            report.locres_files.append(
+                                UnrealLocresRef(
+                                    source="pak",
+                                    internal_path=ipn,
+                                    culture=_extract_culture(ipn),
+                                    pak_path=pak_fp,
+                                    compression="AES",
+                                    encrypted=True,
+                                )
+                            )
+                except Exception as exc:
+                    warnings.append(f"AES 列举失败 ({os.path.basename(pak_fp)}): {exc}")
+
+    targets = _select_primary_ue_locres(report.locres_files)
+    if not targets:
+        raise RuntimeError("未能从 UE4/5 .pak 或松散目录中找到可提取的 .locres 本地化表。")
+
+    if log_cb:
+        log_cb(f"[UE] 预检结果：{report.summary}")
+    if not report.font_hooks:
+        warnings.append("未在 UE 目录/.pak 中检测到可覆盖的 DroidSansFallback.ttf 或 .ufont 字体挂点；回写中文后若显示方块，需在编辑器中挂载 CJK 复合字体。")
+    if report.has_iostore:
+        warnings.append("检测到 UE5 IoStore (.utoc/.ucas)；少数严格容器校验的游戏可能会忽略单独的 _P.pak。")
+
+    scanned = 0
+    for lr in targets:
+        try:
+            raw = _read_ue_locres_bytes(
+                lr, aes_key=aes_key, repak_exe=repak_exe,
+                log_cb=log_cb, progress_cb=progress_cb, cancel_event=cancel_event,
+            )
+            doc = parse_locres(raw)
+            for ns in doc.namespaces:
+                for ent in ns.entries:
+                    if ent.text and ent.text.strip():
+                        add_fn(ent.text)
+            scanned += 1
+        except Exception as exc:
+            warnings.append(f"解析 {lr.internal_path} 失败: {exc}")
+
+    if log_cb:
+        log_cb(f"[UE] 已扫描 {scanned} 个 .locres 本地化表")
+    return scanned, warnings
+
+
+def _looks_like_raw_ttf(data: bytes) -> bool:
+    return len(data) >= 16 and data[:4] in (b"\x00\x01\x00\x00", b"true")
+
+
+def install_unreal_patch(
+    game_root: str,
+    changed: Dict[str, str],
+    pick_chinese_font_fn: Callable[[], Optional[str]],
+    write_uninstall_bat_fn: Callable[..., Any],
+    log_cb: Optional[Callable[[str], None]] = None,
+    progress_cb: Optional[Callable[[float, str], None]] = None,
+    cancel_event: Optional[Any] = None,
+    aes_key: Optional[str] = None,
+) -> Tuple[str, str]:
+    from .font_manager import is_standalone_ttf, resolve_best_chinese_font
+    from .ue_locres import apply_locres_translations, build_locres, parse_locres
+    from .ue_pak import _PATCH_PAK_NAME, inspect_unreal_project, write_ue_patch_pak
+    from .ue_repak import ensure_repak_exe, repak_list
+
+    report = inspect_unreal_project(game_root, aes_key=aes_key)
+    if report.support_tier == "T4_SIGNED_OR_BLOCKED":
+        raise RuntimeError(report.summary)
+
+    repak_exe: Optional[str] = None
+    if report.has_encrypted_index and not report.locres_files and (aes_key or "").strip():
+        repak_exe = ensure_repak_exe(log_cb=log_cb, progress_cb=progress_cb, cancel_event=cancel_event)
+        if repak_exe:
+            from .ue_pak import UnrealFontHook, UnrealLocresRef, _extract_culture, _is_font_hook_path, _normalize_internal_path
+
+            for pak_fp in report.pak_files:
+                for ip in repak_list(pak_fp, aes_key=aes_key, repak_exe=repak_exe):
+                    ipn = _normalize_internal_path(ip)
+                    if ipn.lower().endswith(".locres"):
+                        report.locres_files.append(
+                            UnrealLocresRef(
+                                source="pak",
+                                internal_path=ipn,
+                                culture=_extract_culture(ipn),
+                                pak_path=pak_fp,
+                                compression="AES",
+                                encrypted=True,
+                            )
+                        )
+                    elif _is_font_hook_path(ipn):
+                        report.font_hooks.append(
+                            UnrealFontHook(source="pak", internal_path=ipn, pak_path=pak_fp)
+                        )
+
+    targets = _select_primary_ue_locres(report.locres_files)
+    if not targets:
+        raise RuntimeError(report.summary)
+
+    pak_payload: Dict[str, bytes] = {}
+    backups: List[Tuple[str, str]] = []
+    created_files: List[str] = []
+    total_hits = 0
+    patched_tables = 0
+
+    for lr in targets:
+        raw = _read_ue_locres_bytes(
+            lr, aes_key=aes_key, repak_exe=repak_exe,
+            log_cb=log_cb, progress_cb=progress_cb, cancel_event=cancel_event,
+        )
+        doc = parse_locres(raw)
+        hits = apply_locres_translations(doc, changed)
+        if hits <= 0:
+            continue
+        rebuilt = build_locres(doc)
+        total_hits += hits
+        patched_tables += 1
+        if lr.source == "loose" and lr.disk_path:
+            bak = lr.disk_path + ".zh_bak"
+            if not os.path.isfile(bak):
+                shutil.copy2(lr.disk_path, bak)
+            _atomic_write_bytes(lr.disk_path, rebuilt)
+            backups.append((os.path.relpath(bak, game_root), os.path.relpath(lr.disk_path, game_root)))
+        else:
+            pak_payload[lr.internal_path] = rebuilt
+
+    if total_hits == 0:
+        return "unreal", "未在 UE4/5 .locres 本地化表中匹配到可回写译文。"
+
+    # 若发现可替换字体挂点（DroidSansFallback.ttf 或原始 TTF 字节流 .ufont），写入完整静态中文字体
+    fonts_overridden = 0
+    if pak_payload and report.font_hooks:
+        resolved = resolve_best_chinese_font(
+            required_texts=changed.values(),
+            prefer_ttf_only=True,
+            allow_download=True,
+            log_cb=log_cb,
+            progress_cb=progress_cb,
+            cancel_event=cancel_event,
+        )
+        font_src: Optional[str] = resolved.path if resolved else None
+        if not font_src:
+            cand = pick_chinese_font_fn()
+            if cand and os.path.isfile(cand) and is_standalone_ttf(cand):
+                font_src = cand
+        if font_src and os.path.isfile(font_src) and is_standalone_ttf(font_src):
+            zh_ttf_bytes = _read_bytes(font_src)
+            for fh in report.font_hooks:
+                if fh.source != "pak" or not fh.pak_path:
+                    continue
+                low = fh.internal_path.lower()
+                if low.endswith("droidsansfallback.ttf"):
+                    pak_payload[fh.internal_path] = zh_ttf_bytes
+                    fonts_overridden += 1
+                elif low.endswith(".ufont"):
+                    try:
+                        orig_font = _read_ue_locres_bytes(
+                            UnrealLocresRef(
+                                source="pak", internal_path=fh.internal_path, culture="",
+                                pak_path=fh.pak_path, compression="None", encrypted=report.has_encrypted_index,
+                            ),
+                            aes_key=aes_key, repak_exe=repak_exe,
+                        )
+                        if _looks_like_raw_ttf(orig_font):
+                            pak_payload[fh.internal_path] = zh_ttf_bytes
+                            fonts_overridden += 1
+                    except Exception:
+                        continue
+
+    rm_empty: List[str] = []
+    if pak_payload:
+        paks_dir = report.paks_dir or os.path.join(report.project_subdir, "Content", "Paks")
+        mods_dir = os.path.join(paks_dir, "~mods")
+        out_pak = os.path.join(mods_dir, _PATCH_PAK_NAME)
+        write_ue_patch_pak(pak_payload, out_pak)
+        created_files.append(os.path.relpath(out_pak, game_root))
+        rm_empty.append(os.path.relpath(mods_dir, game_root))
+
+    _write_manifest(game_root, "unreal", created_files, backups)
+    uninst = os.path.join(game_root, "uninstall_zh_patch.bat")
+    write_uninstall_bat_fn(
+        uninst,
+        rel_deletes=created_files + ["zh_patch_manifest.json"],
+        rel_restore_pairs=backups,
+        rel_rm_empty_dirs=rm_empty,
+        done_msg="Unreal Engine Chinese patch removed cleanly.",
+    )
+    font_desc = f"，覆盖 {fonts_overridden} 个字体挂点" if fonts_overridden else ""
+    out_desc = f"输出 ~mods/{_PATCH_PAK_NAME}" if pak_payload else "回写松散 .locres"
+    return "unreal", f"已安装 UE4/5 无损补丁（{out_desc}，{patched_tables} 表 / {total_hits:,} 条译文{font_desc}，支持一键卸载）"

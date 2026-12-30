@@ -103,7 +103,7 @@ from .rpgm_save_editor import (
     set_save_variable,
 )
 from .server import LlamaServer, query_gpu_vram_mb
-from .ui_theme import apply_dark_theme, style_dark_text, style_dark_toplevel
+from .ui_theme import DARK_PALETTE, apply_dark_theme, style_dark_text, style_dark_toplevel
 from .win_to_apk import (
     WIN_TO_APK_EXPERIMENTAL_NOTICE,
     build_apk_from_win_game,
@@ -369,7 +369,7 @@ def freeze(widget, busy):
 class TranslatorApp:
     def __init__(self, root: tk.Tk):
         self.root = root
-        self.root.title("LocalGameTranslator  2.3.2    |    本地游戏翻译")
+        self.root.title("LocalGameTranslator  2.4.0    |    本地游戏翻译")
         _apply_app_icon(self.root)
         self.root.geometry("1020x640")
         self.root.minsize(820, 520)
@@ -600,7 +600,7 @@ class TranslatorApp:
         sidebar.pack(side="left", fill="y")
         ttk.Label(sidebar, text="游戏翻译", style="Brand.TLabel", font=(face, 14, "bold")).pack(anchor="w", padx=12)
         ttk.Label(sidebar, text="LocalGameTranslator", style="Rail.TLabel").pack(anchor="w", padx=12)
-        ttk.Label(sidebar, text="v2.3.2", style="Rail.TLabel").pack(anchor="w", padx=12, pady=(2, 20))
+        ttk.Label(sidebar, text="v2.4.0", style="Rail.TLabel").pack(anchor="w", padx=12, pady=(2, 20))
         self._main = main = ttk.Frame(self.root, padding=(20, 12, 20, 10))
         main.pack(side="left", fill="both", expand=True)
         self._header = header = row(main)
@@ -703,6 +703,7 @@ class TranslatorApp:
         help_btn.pack(side="bottom",fill="x")
         game, trans, apk, tools, env = self._pages
         self.game_dir_var = tk.StringVar()
+        self.ue_aes_key_var = tk.StringVar(value="")
         self.engine_hint_var = tk.StringVar(value="选择游戏所在文件夹，自动识别引擎和可用操作。")
         self.include_cheat_box_var = tk.BooleanVar(value=False)
         self.unity_auto_rt_var = tk.BooleanVar(value=True)
@@ -716,6 +717,11 @@ class TranslatorApp:
             hint_lbl.pack(anchor="w", pady=(5, 0))
             if page is game:
                 self._game_hint_lbl = hint_lbl
+                self._ue_aes_row = ttk.Frame(game)
+                ttk.Label(self._ue_aes_row, text="UE AES Key（仅内存）：", style="Sub.TLabel").pack(side="left", padx=(0, 6))
+                self._ue_aes_ent = ttk.Entry(self._ue_aes_row, textvariable=self.ue_aes_key_var, show="*", width=36)
+                self._ue_aes_ent.pack(side="left", fill="x", expand=True, padx=(0, 6))
+                ttk.Button(self._ue_aes_row, text="重新检测", command=lambda: self._inspect_selected_game(background=True)).pack(side="left")
                 self._generic_jump_row = ttk.Frame(game)
                 self.btn_jump_generic = ttk.Button(
                     self._generic_jump_row,
@@ -1101,15 +1107,34 @@ class TranslatorApp:
         btns.pack(side=tk.BOTTOM, fill=tk.X, pady=(12, 0))
 
         ttk.Label(frm, text="GitHub 仓库地址：", style="Section.TLabel").pack(anchor=tk.W, pady=(0, 6))
-        url_var = tk.StringVar(value=GITHUB_REPO_URL)
-        ent = ttk.Entry(frm, textvariable=url_var, state="readonly", width=52)
-        ent.pack(fill=tk.X, pady=(0, 6))
+        link_lbl = tk.Label(
+            frm,
+            text=GITHUB_REPO_URL,
+            bg=DARK_PALETTE["surface"],
+            fg=DARK_PALETTE["info"],
+            activeforeground=DARK_PALETTE["fg_title"],
+            font=("Microsoft YaHei UI", 10, "underline"),
+            cursor="hand2",
+            anchor="w",
+            padx=10,
+            pady=8,
+            relief="flat",
+            highlightthickness=1,
+            highlightbackground=DARK_PALETTE["border"],
+            highlightcolor=DARK_PALETTE["border"],
+        )
+        link_lbl.pack(fill=tk.X, pady=(0, 6))
 
         st_var = tk.StringVar(value="")
+        win._st_var = st_var
         ttk.Label(frm, textvariable=st_var, style="Sub.TLabel").pack(anchor=tk.W)
 
         def _open_repo():
             webbrowser.open(GITHUB_REPO_URL)
+
+        link_lbl.bind("<Button-1>", lambda _e: _open_repo())
+        link_lbl.bind("<Enter>", lambda _e: link_lbl.configure(fg=DARK_PALETTE["fg_title"]))
+        link_lbl.bind("<Leave>", lambda _e: link_lbl.configure(fg=DARK_PALETTE["info"]))
 
         def _copy_url():
             self.root.clipboard_clear()
@@ -1893,14 +1918,15 @@ class TranslatorApp:
         self._render_engine(self._detect(d))
 
     def _detect(self, d):
+        aes_key = (self.ue_aes_key_var.get() or "").strip() or None
         ext_eng, ext_root, ext_err = None, d, ""
         try:
-            ext_eng, ext_root = resolve_extractable_game_dir(d)
+            ext_eng, ext_root = resolve_extractable_game_dir(d, aes_key=aes_key)
         except Exception as e:
             ext_err = str(e)
         patch_eng, target, patch_root, patch_err = None, "", d, ""
         try:
-            patch_eng, target, patch_root = resolve_game_engine(d)
+            patch_eng, target, patch_root = resolve_game_engine(d, aes_key=aes_key)
         except Exception as e:
             patch_err = str(e)
 
@@ -1959,11 +1985,23 @@ class TranslatorApp:
         }
         fp_info: dict = {}
         fp_summary = ""
+        ue_rep = None
         try:
             fp_info = inspect_engine_fingerprint(resolved_dir)
             fp_summary = fp_info.get("summary") or ""
+            if fp_info.get("engine") == "unreal" or ext_eng == "unreal" or patch_eng == "unreal":
+                from .ue_pak import inspect_unreal_project
+                ue_rep = inspect_unreal_project(resolved_dir, aes_key=(self.ue_aes_key_var.get() or "").strip() or None)
         except Exception:
             fp_summary = ""
+        aes_row = getattr(self, "_ue_aes_row", None)
+        if aes_row is not None:
+            need_aes_ui = bool(ue_rep is not None and (ue_rep.support_tier == "T2_NEEDS_AES_KEY" or ue_rep.has_encrypted_index))
+            if need_aes_ui:
+                if not aes_row.winfo_manager():
+                    aes_row.pack(fill="x", pady=(6, 0), after=self._game_hint_lbl)
+            elif aes_row.winfo_manager():
+                aes_row.pack_forget()
         if ext_eng == "unity" or patch_eng == "unity":
             self._set_generic_jump_visible(False)
             try:
@@ -2009,7 +2047,7 @@ class TranslatorApp:
             self._set_generic_jump_visible(False)
             self._set_unity_controls_enabled(False)
             self.engine_hint_var.set(
-                f"已识别: {fp_summary or 'Unreal Engine 4/5'} — 已独立规划为未来更新方向（暂不支持自动汉化，详见 docs/UE_ROADMAP.md）"
+                f"已识别: {fp_summary or 'Unreal Engine 4/5'}"
             )
         else:
             self._set_unity_controls_enabled(False)
@@ -2167,10 +2205,12 @@ class TranslatorApp:
         self._set_busy(True, "extract")
         self._set_progress(0.0, "正在从游戏目录直接提取原文...")
 
+        aes_key = (self.ue_aes_key_var.get() or "").strip() or None
+
         def _worker():
             try:
                 t0 = time.time()
-                res = extract_from_game_dir(game_dir, log_cb=self._log)
+                res = extract_from_game_dir(game_dir, log_cb=self._log, aes_key=aes_key)
                 for w in res.warnings:
                     self._log(f"[WARN] {w}")
                 def _use_extracted(path=res.out_json_path):
@@ -2266,6 +2306,7 @@ class TranslatorApp:
         except Exception:
             fscale = 1.0
         want_collect_missing = bool(self.collect_missing_var.get())
+        aes_key = (self.ue_aes_key_var.get() or "").strip() or None
         restart = self._restart.get()
         self._restart.set(False)
         _, _, model_rel = check_ready()
@@ -2278,7 +2319,7 @@ class TranslatorApp:
                 cur_src = src_path
                 if oneclick_game_dir:
                     self._log(f"[全自动 1/3] 开始直接提取游戏原文: {oneclick_game_dir}")
-                    ext_res = extract_from_game_dir(oneclick_game_dir, log_cb=self._log)
+                    ext_res = extract_from_game_dir(oneclick_game_dir, log_cb=self._log, aes_key=aes_key)
                     for w in ext_res.warnings:
                         self._log(f"[WARN] {w}")
                     cur_src = ext_res.out_json_path
@@ -2552,6 +2593,7 @@ class TranslatorApp:
                         cancel_event=self.cancel_event,
                         font_scale=fscale,
                         collect_missing=want_collect_missing,
+                        aes_key=aes_key,
                     )
                     self._log(f"[全自动完成:{eng}] {pmsg}")
                     self._set_progress(100.0, f"全自动汉化完成！已翻译 {changed:,} 条并打好补丁，可直接启动游戏！")
@@ -2633,6 +2675,7 @@ class TranslatorApp:
         except Exception:
             fscale = 1.0
         want_collect_missing = bool(self.collect_missing_var.get())
+        aes_key = (self.ue_aes_key_var.get() or "").strip() or None
         self.cancel_event.clear()
         self._set_busy(True, "deploy")
         self._set_progress(0.0, "正在安装中文补丁 · " + os.path.basename(game_dir))
@@ -2652,6 +2695,7 @@ class TranslatorApp:
                     cancel_event=self.cancel_event,
                     font_scale=fscale,
                     collect_missing=want_collect_missing,
+                    aes_key=aes_key,
                 )
                 self._log(f"[安装补丁:{eng}] {msg}")
                 self._set_progress(100.0, f"补丁安装成功 ({eng})")

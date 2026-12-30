@@ -1834,6 +1834,13 @@ def inspect_engine_fingerprint(game_dir: str) -> Dict[str, str]:
         if is_ue:
             eng = "unreal"
             label = ue_lbl
+            try:
+                from .ue_pak import inspect_unreal_project
+                ue_rep = inspect_unreal_project(game_dir)
+                if ue_rep.summary:
+                    label = f"{ue_lbl} · {ue_rep.summary}"
+            except Exception:
+                pass
     arch_part = f" ({arch})" if arch else ""
     return {
         "engine": eng,
@@ -1843,7 +1850,7 @@ def inspect_engine_fingerprint(game_dir: str) -> Dict[str, str]:
     }
 
 
-def _detect_extractable_engine_exact(game_dir: str) -> str | None:
+def _detect_extractable_engine_exact(game_dir: str, aes_key: str | None = None) -> str | None:
     sub_game = os.path.join(game_dir, "game")
     if os.path.isdir(sub_game):
         try:
@@ -1880,11 +1887,15 @@ def _detect_extractable_engine_exact(game_dir: str) -> str | None:
         find_nscripter_root,
         find_pgmmv_root,
         find_rpgm_2k_root,
+        find_unreal_extractable_root,
         find_webgal_root,
     )
 
     if find_pgmmv_root(game_dir):
         return "pgmmv"
+
+    if find_unreal_extractable_root(game_dir, aes_key=aes_key):
+        return "unreal"
 
     if find_webgal_root(game_dir):
         return "webgal"
@@ -1984,17 +1995,17 @@ def _has_unextracted_archives(folder: str) -> List[str]:
         return []
 
 
-def resolve_extractable_game_dir(game_dir: str) -> Tuple[str, str]:
+def resolve_extractable_game_dir(game_dir: str, aes_key: str | None = None) -> Tuple[str, str]:
     game_dir = os.path.abspath(game_dir)
     if not os.path.isdir(game_dir):
         raise FileNotFoundError(f"游戏目录不存在: {game_dir}")
 
-    eng = _detect_extractable_engine_exact(game_dir)
+    eng = _detect_extractable_engine_exact(game_dir, aes_key=aes_key)
     if eng:
         return eng, game_dir
 
     for cand in _iter_nearby_game_dirs(game_dir):
-        eng = _detect_extractable_engine_exact(cand)
+        eng = _detect_extractable_engine_exact(cand, aes_key=aes_key)
         if eng:
             return eng, cand
 
@@ -2011,8 +2022,8 @@ def resolve_extractable_game_dir(game_dir: str) -> Tuple[str, str]:
     )
 
 
-def detect_extractable_engine(game_dir: str) -> str:
-    engine, _resolved = resolve_extractable_game_dir(game_dir)
+def detect_extractable_engine(game_dir: str, aes_key: str | None = None) -> str:
+    engine, _resolved = resolve_extractable_game_dir(game_dir, aes_key=aes_key)
     return engine
 
 
@@ -2020,9 +2031,12 @@ def extract_from_game_dir(
     game_dir: str,
     out_json_path: str | None = None,
     log_cb: Callable[[str], None] | None = None,
+    aes_key: str | None = None,
+    progress_cb: Callable[[float, str], None] | None = None,
+    cancel_event: Any | None = None,
 ) -> ExtractResult:
     orig_dir = os.path.abspath(game_dir)
-    engine, game_dir = resolve_extractable_game_dir(orig_dir)
+    engine, game_dir = resolve_extractable_game_dir(orig_dir, aes_key=aes_key)
     if log_cb and os.path.normcase(game_dir) != os.path.normcase(orig_dir):
         log_cb(f"[自动寻根] 已自动定位实际游戏目录: {game_dir}")
     stem_dir = (
@@ -2053,6 +2067,14 @@ def extract_from_game_dir(
         items, scanned, warnings = extract_godot(game_dir, log_cb=log_cb)
     elif engine == "srpg_studio":
         items, scanned, warnings = extract_srpg_studio(game_dir, log_cb=log_cb)
+    elif engine == "unreal":
+        from .extra_engines import extract_unreal
+        col_ext = _OrderedTextCollector()
+        scanned, warnings = extract_unreal(
+            game_dir, col_ext.add, log_cb=log_cb, aes_key=aes_key,
+            progress_cb=progress_cb, cancel_event=cancel_event,
+        )
+        items = col_ext.items
     elif engine in ("electron", "html5", "artemis", "webgal", "monogatari", "gamemaker", "rpgm_2k", "nscripter", "pgmmv"):
         from . import extra_engines as _ee
         col_ext = _OrderedTextCollector()

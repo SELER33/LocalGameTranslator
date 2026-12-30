@@ -656,6 +656,39 @@ class TestDesktopNavigation(unittest.TestCase):
         loaded = translator.load_checkpoint(ckpt)
         self.assertEqual(loaded, {"abc123": "你好"})
 
+    def test_source_dialog_shows_clickable_link_not_entry(self):
+        import gc
+        import tkinter as tk
+        from tkinter import ttk
+
+        app = self.app
+        before = set(self.root.winfo_children())
+        app._show_source_dialog()
+        gc.collect()
+        self.root.update()
+        after = [w for w in self.root.winfo_children() if w not in before and isinstance(w, tk.Toplevel)]
+        self.assertEqual(len(after), 1)
+        win = after[0]
+        try:
+            all_widgets = []
+
+            def _walk(node):
+                for ch in node.winfo_children():
+                    all_widgets.append(ch)
+                    _walk(ch)
+
+            _walk(win)
+            entries = [w for w in all_widgets if isinstance(w, (tk.Entry, ttk.Entry))]
+            self.assertEqual(entries, [])
+            link_labels = [
+                w for w in all_widgets
+                if isinstance(w, tk.Label) and w.cget("text") == gui.GITHUB_REPO_URL
+            ]
+            self.assertEqual(len(link_labels), 1)
+        finally:
+            if win.winfo_exists():
+                win.destroy()
+
 
 if __name__ == "__main__":
     unittest.main()

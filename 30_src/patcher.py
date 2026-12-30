@@ -1639,7 +1639,7 @@ def _detect_wolf_root_patch(game_dir: str) -> bool:
     return False
 
 
-def _detect_game_engine_exact(game_dir: str) -> Tuple[str, str] | None:
+def _detect_game_engine_exact(game_dir: str, aes_key: Optional[str] = None) -> Tuple[str, str] | None:
     sub_game = os.path.join(game_dir, "game")
     if os.path.isdir(sub_game):
         try:
@@ -1663,11 +1663,15 @@ def _detect_game_engine_exact(game_dir: str) -> Tuple[str, str] | None:
         find_nscripter_root,
         find_pgmmv_root,
         find_rpgm_2k_root,
+        find_unreal_extractable_root,
         find_webgal_root,
     )
 
     if find_pgmmv_root(game_dir):
         return ("pgmmv", game_dir)
+
+    if find_unreal_extractable_root(game_dir, aes_key=aes_key):
+        return ("unreal", game_dir)
 
     if find_electron_root(game_dir):
         return ("electron", game_dir)
@@ -1746,19 +1750,19 @@ def _detect_game_engine_exact(game_dir: str) -> Tuple[str, str] | None:
     return None
 
 
-def resolve_game_engine(game_dir: str) -> Tuple[str, str, str]:
+def resolve_game_engine(game_dir: str, aes_key: Optional[str] = None) -> Tuple[str, str, str]:
     from .extractor import _has_unextracted_archives, _iter_nearby_game_dirs
 
     game_dir = os.path.abspath(game_dir)
     if not os.path.isdir(game_dir):
         raise FileNotFoundError(f"游戏目录不存在: {game_dir}")
 
-    hit = _detect_game_engine_exact(game_dir)
+    hit = _detect_game_engine_exact(game_dir, aes_key=aes_key)
     if hit:
         return hit[0], hit[1], game_dir
 
     for cand in _iter_nearby_game_dirs(game_dir):
-        hit = _detect_game_engine_exact(cand)
+        hit = _detect_game_engine_exact(cand, aes_key=aes_key)
         if hit:
             return hit[0], hit[1], cand
 
@@ -2337,6 +2341,7 @@ def install_patch_to_game(
     cancel_event: Optional[Any] = None,
     font_scale: float = 1.0,
     collect_missing: bool = False,
+    aes_key: Optional[str] = None,
 ) -> Tuple[str, str]:
     with open(json_path, "r", encoding="utf-8") as f:
         raw = json.load(f)
@@ -2345,7 +2350,7 @@ def install_patch_to_game(
         raise RuntimeError(f"译文文件中没有可注入的已翻译条目: {json_path}")
 
     if forced_engine == "auto":
-        engine, target, resolved_root = resolve_game_engine(game_dir)
+        engine, target, resolved_root = resolve_game_engine(game_dir, aes_key=aes_key)
     elif forced_engine == "renpy":
         resolved_root = os.path.abspath(game_dir)
         sub_game = os.path.join(resolved_root, "game")
@@ -2354,9 +2359,9 @@ def install_patch_to_game(
     elif forced_engine in (
         "nwjs", "twine", "unity", "kirikiri", "rpgm_ruby", "wolf",
         "electron", "godot", "artemis", "webgal", "monogatari",
-        "gamemaker", "rpgm_2k", "nscripter", "pgmmv",
+        "gamemaker", "rpgm_2k", "nscripter", "pgmmv", "unreal",
     ):
-        det_eng, target, resolved_root = resolve_game_engine(game_dir)
+        det_eng, target, resolved_root = resolve_game_engine(game_dir, aes_key=aes_key)
         engine = forced_engine if forced_engine != "nwjs" or det_eng != "twine" else "twine"
     else:
         raise ValueError(f"不支持的引擎类型: {forced_engine}")
@@ -2654,6 +2659,14 @@ def install_patch_to_game(
         return install_pgmmv_patch(
             game_root, changed, pick_chinese_font, _write_uninstall_bat,
             log_cb=log_cb, progress_cb=progress_cb, cancel_event=cancel_event,
+        )
+
+    if engine == "unreal":
+        from .extra_engines import install_unreal_patch
+        return install_unreal_patch(
+            game_root, changed, pick_chinese_font, _write_uninstall_bat,
+            log_cb=log_cb, progress_cb=progress_cb, cancel_event=cancel_event,
+            aes_key=aes_key,
         )
 
     if engine == "kirikiri":
@@ -2982,6 +2995,24 @@ def apply_unity_inspector_to_game(
 
 
 def uninstall_patch_from_game(game_dir: str) -> Tuple[str, str]:
+    mf_direct = os.path.join(os.path.abspath(game_dir), "zh_patch_manifest.json")
+    is_unreal_manifest = False
+    if os.path.isfile(mf_direct):
+        try:
+            with open(mf_direct, "r", encoding="utf-8") as mf:
+                is_unreal_manifest = json.load(mf).get("engine") == "unreal"
+        except Exception:
+            is_unreal_manifest = False
+    if is_unreal_manifest:
+        from .extra_engines import uninstall_manifest_patch
+        game_abs = os.path.abspath(game_dir)
+        running_exes = find_running_game_exes(game_abs)
+        if running_exes:
+            raise RuntimeError(
+                f"检测到游戏主程序正在运行（{', '.join(running_exes)}），文件处于占用状态。\n"
+                "请先完全关闭游戏窗口，再点击「卸载补丁」。"
+            )
+        return uninstall_manifest_patch(game_abs, "unreal")
     try:
         engine, target, resolved_root = resolve_game_engine(game_dir)
     except Exception:
@@ -3087,7 +3118,7 @@ def uninstall_patch_from_game(game_dir: str) -> Tuple[str, str]:
             return ("rpgm_ruby", f"未在 {game_root} 中检测到已安装的 RGSS 补丁文件。")
         return ("rpgm_ruby", f"已安全移除 RGSS 补丁文件（清理 {len(removed)} 个文件）。")
 
-    if engine in ("electron", "godot", "artemis", "webgal", "monogatari", "gamemaker", "rpgm_2k", "nscripter", "pgmmv"):
+    if engine in ("electron", "godot", "artemis", "webgal", "monogatari", "gamemaker", "rpgm_2k", "nscripter", "pgmmv", "unreal"):
         from .extra_engines import uninstall_manifest_patch
         return uninstall_manifest_patch(game_root, engine)
 
@@ -3319,11 +3350,12 @@ def main():
         "--engine",
         choices=(
             "auto", "renpy", "nwjs", "twine", "unity", "kirikiri", "rpgm_ruby", "wolf",
-            "electron", "godot", "artemis", "webgal", "monogatari", "gamemaker", "rpgm_2k", "nscripter", "pgmmv", "all",
+            "electron", "godot", "artemis", "webgal", "monogatari", "gamemaker", "rpgm_2k", "nscripter", "pgmmv", "unreal", "all",
         ),
         default="auto",
         help="指定引擎（默认 auto）",
     )
+    ap.add_argument("--aes-key", default=None, help="可选：UE4/5 加密 .pak 的本地 AES-256 Key（仅内存使用，不保存）")
     args = ap.parse_args()
 
     if args.uninstall:
@@ -3337,7 +3369,7 @@ def main():
         sys.exit(1)
 
     if args.game_dir:
-        eng, msg = install_patch_to_game(json_path, args.game_dir, forced_engine=args.engine)
+        eng, msg = install_patch_to_game(json_path, args.game_dir, forced_engine=args.engine, aes_key=args.aes_key)
         print(f"[Patch:{eng}] {msg}", flush=True)
         return
 

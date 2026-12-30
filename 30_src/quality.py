@@ -134,9 +134,13 @@ def strip_leading_bracket_tags(text: str) -> Tuple[str, str, str]:
 
 REFUSAL_RE = re.compile(
     r"(?:"
-    r"抱歉[，,]?\s*我(?:无法|不能)|我无法(?:为您)?翻译|无法提供.*翻译|内容涉及.*(?:敏感|色情|暴力|不当)"
+    r"抱歉[，,]?\s*我(?:无法|不能)|我(?:无法|不能)(?:为您)?翻译|无法提供.*翻译|无法满足(?:该|此)?请求"
+    r"|内容涉及.*(?:敏感|色情|暴力|不当)|(?:色情|暴力|成人|敏感)内容.*(?:无法|不能)"
+    r"|违反.*(?:安全|内容)?(?:政策|规范|准则)"
     r"|作为(?:一个)?\s*(?:AI|人工智能|语言模型)"
-    r"|I(?:'m| am) sorry|I cannot translate|I can't translate|cannot fulfill this request"
+    r"|I(?:'m| am) sorry|I cannot translate|I can't translate|unable to translate|not able to translate"
+    r"|cannot fulfill this request|cannot assist with|can't assist with"
+    r"|violates? .*(?:policy|guidelines)|against my guidelines|explicit content|inappropriate content"
     r")",
     re.I,
 )

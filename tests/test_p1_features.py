@@ -56,7 +56,7 @@ class _MockOpenAIHandler(http.server.BaseHTTPRequestHandler):
         body = json.loads(self.rfile.read(length).decode("utf-8"))
         _MockOpenAIHandler.received_headers.append(dict(self.headers))
         _MockOpenAIHandler.received_payloads.append(body)
-        prompt = body["messages"][0]["content"]
+        prompt = body["messages"][-1]["content"]
         if "Hello, %s!" in prompt:
             out = "你好，%s！"
         elif "Open the ancient door." in prompt:
@@ -236,6 +236,8 @@ class TestP1Features(unittest.TestCase):
             self.assertEqual(last_hdr.get("Authorization"), "Bearer sk-test-token")
             self.assertNotIn("top_k", last_pay)
             self.assertNotIn("repeat_penalty", last_pay)
+            self.assertEqual(last_pay["messages"][0]["role"], "system")
+            self.assertEqual(last_pay["messages"][0]["content"], config_mod.DEFAULT_EXTERNAL_SYSTEM_PROMPT)
 
             # External-only batch run (also exercises outer style tag strip/re-wrap!)
             todo = [

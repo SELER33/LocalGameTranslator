@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import dataclasses
 import hashlib
 import json
 import os
@@ -18,8 +19,10 @@ import httpx
 
 from .config import (
     AppConfig,
+    DEFAULT_EXTERNAL_SYSTEM_PROMPT,
     INPUT_DIR,
     LOGS_DIR,
+    MODEL_DIR,
     OUTPUT_DIR,
     WORK_DIR,
     load_config,
@@ -43,6 +46,62 @@ from .server import LlamaServer, query_gpu_vram_mb
 
 BATCH_LINE_RE = re.compile(r"^\[(\d+)\]\s*(.*)$")
 _PASCAL_ENUM_RE = re.compile(r"^[A-Z][a-z]{1,14}(?:[A-Z][a-z]{1,14}){1,2}$")
+
+_PREFERRED_LOCAL_MODELS = (
+    "Hy-MT3-1.8B-Q8_0.gguf",
+    "Hy-MT3-1.8B-Q4_K_M.gguf",
+    "HY-MT1.5-1.8B-Q8_0.gguf",
+    "HY-MT1.5-1.8B-Q4_K_M.gguf",
+)
+
+_NEUTRAL_SENSITIVE_SYSTEM_PROMPT = (
+    "你是离线词典与虚构游戏脚本文本直译器。"
+    "请仅从语言学词汇对应角度，将以下文本忠实直译为目标语言，保留全部占位符与换行，"
+    "不要评论、不要改写、直接输出译文。"
+)
+
+_HTTP_CONTENT_FILTER_RE = re.compile(
+    r"(?:content_filter|content.?policy|content.?moderation|safety|moderation|sensitive|"
+    r"inappropriate|prohibited|blocked|risk.?control|data_inspection_failed|"
+    r"审核|敏感|违规|安全策略|内容过滤|风控)",
+    re.I,
+)
+
+
+class ExternalContentFilterError(RuntimeError):
+    """外部 API 因内容安全/敏感策略拦截请求。"""
+
+
+def _is_http_content_filter(status_code: int, body: str) -> bool:
+    return status_code in (400, 403, 422, 451) and bool(_HTTP_CONTENT_FILTER_RE.search(body or ""))
+
+
+def is_sensitive_failure(reason: str) -> bool:
+    r = (reason or "").strip().lower()
+    return (
+        r in ("refusal", "content_filter")
+        or r.startswith("content_filter:")
+        or "|ext:refusal" in r
+        or "|ext:content_filter" in r
+    )
+
+
+def resolve_available_local_model(cfg: AppConfig) -> Tuple[bool, str]:
+    if not os.path.isfile(cfg.llama_server_exe):
+        return False, ""
+    if cfg.model_path and os.path.isfile(cfg.model_abs_path):
+        return True, cfg.model_abs_path
+    if os.path.isdir(MODEL_DIR):
+        for fn in _PREFERRED_LOCAL_MODELS:
+            cand = os.path.join(MODEL_DIR, fn)
+            if os.path.isfile(cand) and os.path.getsize(cand) > 50 * 1024 * 1024:
+                return True, cand
+        for fn in sorted(os.listdir(MODEL_DIR)):
+            if fn.lower().endswith(".gguf"):
+                cand = os.path.join(MODEL_DIR, fn)
+                if os.path.isfile(cand) and os.path.getsize(cand) > 50 * 1024 * 1024:
+                    return True, cand
+    return False, ""
 _HYPHEN_WRAP_RE = re.compile(r"^-([A-Z][A-Za-z]{2,22})-$")
 _PASCAL_COLON_RE = re.compile(r"^([A-Z][a-z]{1,14}(?:[A-Z][a-z]{1,14}){1,2})(:)$")
 
@@ -279,14 +338,24 @@ async def call_llm(
     is_external: bool = False,
     api_key: str = "",
     model_name: str = "local",
+    system_prompt: str | None = None,
 ) -> Tuple[str, int]:
     headers: Dict[str, str] = {}
     if is_external:
         if api_key:
             headers["Authorization"] = f"Bearer {api_key}"
+        sys_msg = (
+            system_prompt
+            if system_prompt is not None
+            else (cfg.external_api_system_prompt or "")
+        ).strip()
+        messages: List[Dict[str, str]] = []
+        if sys_msg:
+            messages.append({"role": "system", "content": sys_msg})
+        messages.append({"role": "user", "content": prompt})
         payload = {
             "model": model_name or "gpt-4o-mini",
-            "messages": [{"role": "user", "content": prompt}],
+            "messages": messages,
             "temperature": cfg.retry_temperature if is_retry else cfg.temperature,
             "max_tokens": max_tokens,
             "stream": False,
@@ -314,9 +383,20 @@ async def call_llm(
             "stream": False,
         }
     resp = await client.post(url, json=payload, headers=headers or None)
+    if is_external and resp.status_code >= 400 and _is_http_content_filter(resp.status_code, resp.text):
+        raise ExternalContentFilterError(f"HTTP {resp.status_code}")
     resp.raise_for_status()
     data = resp.json()
-    content = (data.get("choices") or [{}])[0].get("message", {}).get("content", "")
+    choice = (data.get("choices") or [{}])[0]
+    content = (choice.get("message") or {}).get("content") or ""
+    if is_external:
+        finish_reason = str(choice.get("finish_reason") or "").strip().lower()
+        if finish_reason in ("content_filter", "safety", "prohibited_content", "blocklist"):
+            if not content.strip():
+                raise ExternalContentFilterError(f"finish_reason:{finish_reason}")
+            v_ok, v_reason = validate_translation(prompt, content, primary_lang="en")
+            if not v_ok and v_reason == "refusal":
+                raise ExternalContentFilterError(f"finish_reason:{finish_reason}")
     usage = data.get("usage") or {}
     comp_toks = int(usage.get("completion_tokens") or 0)
     return content, comp_toks
@@ -334,6 +414,7 @@ async def translate_one(
     is_external: bool = False,
     api_key: str = "",
     model_name: str = "local",
+    system_prompt: str | None = None,
 ) -> Tuple[str, bool, str, int]:
     outer_pre, outer_inner, outer_suf = strip_outer_style_tags(src)
     if (outer_pre or outer_suf) and outer_inner.strip():
@@ -341,6 +422,7 @@ async def translate_one(
             client, api_url, outer_inner, primary_lang, glossary, cfg,
             context_lines=context_lines, speaker=speaker,
             is_external=is_external, api_key=api_key, model_name=model_name,
+            system_prompt=system_prompt,
         )
         return (outer_pre + inner_zh + outer_suf if ok else src), ok, reason, toks
 
@@ -350,6 +432,7 @@ async def translate_one(
             client, api_url, b_inner, primary_lang, glossary, cfg,
             context_lines=context_lines, speaker=speaker,
             is_external=is_external, api_key=api_key, model_name=model_name,
+            system_prompt=system_prompt,
         )
         if ok:
             joined = b_pre + inner_zh + b_suf
@@ -365,6 +448,7 @@ async def translate_one(
                 client, api_url, inner_spaced, primary_lang, glossary, cfg,
                 context_lines=context_lines, speaker=speaker,
                 is_external=is_external, api_key=api_key, model_name=model_name,
+                system_prompt=system_prompt,
             )
             if ok and zh.strip() and zh.strip() != inner_spaced:
                 return f"-{zh.strip()}-", True, reason, toks
@@ -375,6 +459,7 @@ async def translate_one(
                 client, api_url, label_spaced, primary_lang, glossary, cfg,
                 context_lines=context_lines, speaker=speaker,
                 is_external=is_external, api_key=api_key, model_name=model_name,
+                system_prompt=system_prompt,
             )
             if ok and zh.strip() and zh.strip() != label_spaced:
                 return zh, True, reason, toks
@@ -386,6 +471,7 @@ async def translate_one(
                 client, api_url, spaced, primary_lang, glossary, cfg,
                 context_lines=context_lines, speaker=speaker,
                 is_external=is_external, api_key=api_key, model_name=model_name,
+                system_prompt=system_prompt,
             )
             if ok and zh.strip() and zh.strip() != spaced:
                 return zh, True, reason, toks
@@ -402,15 +488,21 @@ async def translate_one(
     try:
         raw, toks = await call_llm(
             client, api_url, prompt, max_toks, cfg,
-            is_retry=False, is_external=is_external, api_key=api_key, model_name=model_name,
+            is_retry=False, is_external=is_external, api_key=api_key,
+            model_name=model_name, system_prompt=system_prompt,
         )
         total_toks += toks
         cand = clean_output(raw, src)
         ok, reason = validate_translation(src, cand, primary_lang)
         if ok:
             return cand, True, "ok", total_toks
+    except ExternalContentFilterError:
+        cand, reason = "", "content_filter"
     except Exception as e:
         cand, reason = "", f"http_err:{type(e).__name__}"
+
+    if is_external and cfg.external_sensitive_local_fallback and is_sensitive_failure(reason):
+        return src, False, reason, total_toks
 
     if "\n" in src and reason in ("truncated", "too_long", "repeat_loop", "empty"):
         parts = src.split("\n")
@@ -425,7 +517,8 @@ async def translate_one(
             try:
                 p_raw, p_toks = await call_llm(
                     client, api_url, p_prompt, p_max, cfg,
-                    is_retry=False, is_external=is_external, api_key=api_key, model_name=model_name,
+                    is_retry=False, is_external=is_external, api_key=api_key,
+                    model_name=model_name, system_prompt=system_prompt,
                 )
                 total_toks += p_toks
                 p_cand = clean_output(p_raw, part)
@@ -449,7 +542,8 @@ async def translate_one(
         try:
             m_raw, m_toks = await call_llm(
                 client, api_url, m_prompt, max_toks, cfg,
-                is_retry=True, is_external=is_external, api_key=api_key, model_name=model_name,
+                is_retry=True, is_external=is_external, api_key=api_key,
+                model_name=model_name, system_prompt=system_prompt,
             )
             total_toks += m_toks
             m_cand = clean_output(m_raw, masked)
@@ -468,7 +562,8 @@ async def translate_one(
             try:
                 l_raw, l_toks = await call_llm(
                     client, api_url, l_prompt, max_toks, cfg,
-                    is_retry=True, is_external=is_external, api_key=api_key, model_name=model_name,
+                    is_retry=True, is_external=is_external, api_key=api_key,
+                    model_name=model_name, system_prompt=system_prompt,
                 )
                 total_toks += l_toks
                 l_cand = l_pre + clean_output(l_raw, l_body)
@@ -479,11 +574,12 @@ async def translate_one(
                 pass
 
     tgt_name = TARGET_DISPLAY_ZH.get(cfg.target_lang.lower(), "简体中文")
-    plain_prompt = f"将以下文本翻译为{tgt_name}，注意只需要输出翻译后的结果，不要额外解释：\n{src}"
+    plain_prompt = f"将以下文本忠实直译为{tgt_name}，保留原意与格式，只需要输出翻译后的结果，不要额外解释：\n{src}"
     try:
         r_raw, r_toks = await call_llm(
             client, api_url, plain_prompt, max_toks, cfg,
-            is_retry=True, is_external=is_external, api_key=api_key, model_name=model_name,
+            is_retry=True, is_external=is_external, api_key=api_key,
+            model_name=model_name, system_prompt=system_prompt,
         )
         total_toks += r_toks
         r_cand = clean_output(r_raw, src)
@@ -493,10 +589,12 @@ async def translate_one(
         reason = r_reason
         if r_cand and not cand:
             cand = r_cand
+    except ExternalContentFilterError:
+        reason = "content_filter"
     except Exception as e:
         reason = f"retry_err:{type(e).__name__}"
 
-    if reason.startswith("missing_placeholder") or reason in ("empty", "refusal", "repeat_loop", "too_long") or reason.startswith(("http_err", "retry_err")):
+    if reason.startswith("missing_placeholder") or reason in ("empty", "refusal", "content_filter", "repeat_loop", "too_long") or reason.startswith(("http_err", "retry_err")):
         return src, False, reason, total_toks
     return (cand or src), False, reason, total_toks
 
@@ -531,7 +629,7 @@ async def translate_micro_batch(
     tgt_name = TARGET_DISPLAY_ZH.get(cfg.target_lang.lower(), "简体中文")
     body = "\n".join(f"[{j + 1}] {src}" for j, (_, src) in enumerate(batch))
     prompt = (
-        f"将以下文本逐行翻译为{tgt_name}，保留每行开头的[1][2]编号，"
+        f"将以下文本逐行忠实直译为{tgt_name}，保留原意、格式与每行开头的[1][2]编号，"
         f"不要合并行，不要额外解释：\n{body}"
     )
     total_chars = sum(len(src) for _, src in batch)
@@ -842,6 +940,247 @@ async def refine_failed_with_external_api(
     return refined, remaining, ok_cnt[0]
 
 
+def _split_sensitive_chunks(text: str) -> List[str]:
+    parts = re.split(r"([。！？!?\n]+|\.(?=\s|$))", text)
+    text_cnt = sum(1 for i, p in enumerate(parts) if i % 2 == 0 and p.strip())
+    if text_cnt >= 2:
+        return parts
+    parts = re.split(r"([，,、；;：:…]+)", text)
+    text_cnt = sum(1 for i, p in enumerate(parts) if i % 2 == 0 and p.strip())
+    return parts if text_cnt >= 2 else [text]
+
+
+async def retry_sensitive_with_external_api(
+    sens_items: List[Tuple[str, str, str]],
+    primary_lang: str,
+    glossary: Glossary,
+    cfg: AppConfig,
+    ckpt_path: str | None = None,
+    context_map: Dict[str, Tuple[List[str], str | None]] | None = None,
+    log_cb: Callable[[str], None] | None = None,
+    cancel_event: threading.Event | None = None,
+) -> Tuple[Dict[str, str], List[Tuple[str, str, str]], int]:
+    chat_url = normalize_openai_chat_url(cfg.external_api_base_url)
+    model_name = (cfg.external_api_model or "").strip()
+    api_key = resolve_external_api_key(cfg)
+    if not sens_items or not chat_url or not model_name:
+        return {}, sens_items, 0
+
+    attempts = max(1, min(5, int(cfg.external_sensitive_retry_attempts or 3)))
+    tgt_name = TARGET_DISPLAY_ZH.get(cfg.target_lang.lower(), "简体中文")
+    conc = max(1, min(8, int(cfg.external_api_concurrency or 4), len(sens_items)))
+
+    def emit(m: str):
+        if log_cb:
+            log_cb(m)
+        else:
+            _safe_print(m)
+
+    recovered: Dict[str, str] = {}
+    remaining: List[Tuple[str, str, str]] = []
+    ok_cnt = [0]
+    queue: asyncio.Queue[Tuple[str, str, str] | None] = asyncio.Queue()
+    for item in sens_items:
+        queue.put_nowait(item)
+    for _ in range(conc):
+        queue.put_nowait(None)
+
+    timeout = httpx.Timeout(connect=10.0, read=max(30.0, float(cfg.external_api_timeout)), write=10.0, pool=15.0)
+    async with httpx.AsyncClient(timeout=timeout) as client:
+        async def _attempt_once(src: str, round_idx: int, ctx_lines, spk) -> Tuple[str, bool, str]:
+            max_toks = estimate_max_tokens(src, cfg.min_max_tokens, cfg.cap_max_tokens)
+            if round_idx == 1:
+                prompt = glossary.build_prompt(src, cfg.target_lang, context_lines=ctx_lines, speaker=spk)
+                try:
+                    raw, _ = await call_llm(
+                        client, chat_url, prompt, max_toks, cfg,
+                        is_retry=True, is_external=True, api_key=api_key,
+                        model_name=model_name, system_prompt=_NEUTRAL_SENSITIVE_SYSTEM_PROMPT,
+                    )
+                    cand = clean_output(raw, src)
+                    v_ok, v_reason = validate_translation(src, cand, primary_lang)
+                    return cand, v_ok, v_reason
+                except ExternalContentFilterError:
+                    return src, False, "content_filter"
+                except Exception as exc:
+                    return src, False, f"retry_err:{type(exc).__name__}"
+
+            if round_idx == 2:
+                parts = _split_sensitive_chunks(src)
+                if len(parts) < 2:
+                    return src, False, "skip_unsplit"
+                out_parts: List[str] = []
+                for idx_p, part in enumerate(parts):
+                    if idx_p % 2 == 1 or not part.strip():
+                        out_parts.append(part)
+                        continue
+                    c_prompt = f"将以下文本忠实直译为{tgt_name}，保留原意与格式，只需要输出翻译后的结果，不要额外解释：\n{part}"
+                    c_max = estimate_max_tokens(part, cfg.min_max_tokens, cfg.cap_max_tokens)
+                    try:
+                        raw, _ = await call_llm(
+                            client, chat_url, c_prompt, c_max, cfg,
+                            is_retry=True, is_external=True, api_key=api_key,
+                            model_name=model_name, system_prompt=_NEUTRAL_SENSITIVE_SYSTEM_PROMPT,
+                        )
+                        c_cand = clean_output(raw, part)
+                        c_ok, c_reason = validate_translation(part, c_cand, primary_lang)
+                        if not c_ok:
+                            return src, False, c_reason
+                        out_parts.append(c_cand)
+                    except ExternalContentFilterError:
+                        return src, False, "content_filter"
+                    except Exception as exc:
+                        return src, False, f"retry_err:{type(exc).__name__}"
+                joined = "".join(out_parts)
+                v_ok, v_reason = validate_translation(src, joined, primary_lang)
+                return joined, v_ok, v_reason
+
+            masked, phs = mask_placeholders(src)
+            bump_cfg = dataclasses.replace(cfg, retry_temperature=min(0.65, float(cfg.retry_temperature or 0.25) + 0.1 * (round_idx - 2)))
+            u_prompt = f"将以下文本忠实直译为{tgt_name}，保留原意与格式，只需要输出翻译后的结果，不要额外解释：\n{masked}"
+            try:
+                raw, _ = await call_llm(
+                    client, chat_url, u_prompt, max_toks, bump_cfg,
+                    is_retry=True, is_external=True, api_key=api_key,
+                    model_name=model_name, system_prompt="",
+                )
+                cand = clean_output(raw, masked)
+                if phs:
+                    restored, u_ok = unmask_placeholders(cand, phs)
+                    if not u_ok:
+                        return src, False, "missing_placeholder"
+                    cand = restored
+                v_ok, v_reason = validate_translation(src, cand, primary_lang)
+                return cand, v_ok, v_reason
+            except ExternalContentFilterError:
+                return src, False, "content_filter"
+            except Exception as exc:
+                return src, False, f"retry_err:{type(exc).__name__}"
+
+        async def worker():
+            while True:
+                item = await queue.get()
+                if item is None:
+                    queue.task_done()
+                    return
+                src, prev_zh, prev_reason = item
+                if cancel_event and cancel_event.is_set():
+                    remaining.append(item)
+                    queue.task_done()
+                    continue
+                h = text_hash(src)
+                ctx_lines, spk = (context_map.get(h) if context_map else None) or (None, None)
+                solved = False
+                last_reason = prev_reason
+                for r_idx in range(1, attempts + 1):
+                    if cancel_event and cancel_event.is_set():
+                        break
+                    cand, ok, r_reason = await _attempt_once(src, r_idx, ctx_lines, spk)
+                    if ok:
+                        recovered[h] = cand
+                        ok_cnt[0] += 1
+                        solved = True
+                        break
+                    if r_reason != "skip_unsplit":
+                        last_reason = r_reason
+                if not solved:
+                    remaining.append((src, prev_zh, f"{prev_reason}|sens_retry:{last_reason}"))
+                queue.task_done()
+
+        await asyncio.gather(*(asyncio.create_task(worker()) for _ in range(conc)))
+
+    if ckpt_path and recovered:
+        with open(ckpt_path, "a", encoding="utf-8") as fp:
+            for h, v in recovered.items():
+                fp.write(json.dumps({"h": h, "v": v}, ensure_ascii=False) + "\n")
+
+    emit(f"[敏感句自动重试] 完成：成功恢复 {ok_cnt[0]}/{len(sens_items)} 条，剩余待复核 {len(remaining)} 条。")
+    return recovered, remaining, ok_cnt[0]
+
+
+def handle_external_sensitive_failures(
+    failed_reviews: List[Tuple[str, str, str]],
+    primary_lang: str,
+    glossary: Glossary,
+    cfg: AppConfig,
+    ckpt_path: str | None = None,
+    context_map: Dict[str, Tuple[List[str], str | None]] | None = None,
+    log_cb: Callable[[str], None] | None = None,
+    cancel_event: threading.Event | None = None,
+) -> Tuple[Dict[str, str], List[Tuple[str, str, str]], Dict[str, int]]:
+    stats = {"sensitive_total": 0, "local_ok": 0, "ext_retry_ok": 0}
+    if not failed_reviews or not cfg.external_sensitive_local_fallback:
+        return {}, failed_reviews, stats
+    sens_items = [it for it in failed_reviews if is_sensitive_failure(it[2])]
+    if not sens_items:
+        return {}, failed_reviews, stats
+    other_items = [it for it in failed_reviews if not is_sensitive_failure(it[2])]
+    stats["sensitive_total"] = len(sens_items)
+
+    def emit(m: str):
+        if log_cb:
+            log_cb(m)
+        else:
+            _safe_print(m)
+
+    local_ready, local_model_path = resolve_available_local_model(cfg)
+    if local_ready:
+        emit(
+            f"[敏感句本地接管] 检测到 {len(sens_items)} 条敏感/拒答句，"
+            f"已检测到本地模型 ({os.path.basename(local_model_path)})，启动本地无审查模型接管翻译..."
+        )
+        local_cfg = dataclasses.replace(cfg, model_path=local_model_path)
+        todo_sens = [(text_hash(src), src) for src, _zh, _r in sens_items]
+        try:
+            with LlamaServer(local_cfg) as srv:
+                if cancel_event and cancel_event.is_set():
+                    return {}, failed_reviews, stats
+                eff = srv.effective_parallel()
+                conc = local_cfg.concurrency if local_cfg.concurrency > 0 else eff
+                conc = max(1, min(conc, eff, len(todo_sens)))
+                res_map, rem_sens, _st = asyncio.run(
+                    run_batch_async(
+                        srv.base_url,
+                        todo_sens,
+                        primary_lang,
+                        glossary,
+                        local_cfg,
+                        ckpt_path,
+                        conc,
+                        context_map=context_map,
+                        log_cb=log_cb,
+                        cancel_event=cancel_event,
+                    )
+                )
+            rem_src = {src for src, _z, _r in rem_sens}
+            recovered = {h: res_map[h] for h, src in todo_sens if src not in rem_src and h in res_map}
+            stats["local_ok"] = len(recovered)
+            emit(f"[敏感句本地接管] 完成：本地成功接管 {len(recovered)}/{len(sens_items)} 条，剩余 {len(rem_sens)} 条。")
+            return recovered, other_items + rem_sens, stats
+        except Exception as exc:
+            emit(f"[WARN] 本地模型启动失败 ({type(exc).__name__}: {exc})，自动回退外部多策略重试。")
+
+    attempts = max(1, min(5, int(cfg.external_sensitive_retry_attempts or 3)))
+    emit(
+        f"[敏感句自动重试] 检测到 {len(sens_items)} 条敏感/拒答句，"
+        f"未检测到可用本地模型，自动启用多策略重试（最多 {attempts} 轮）..."
+    )
+    recovered, rem_sens, retry_ok = asyncio.run(
+        retry_sensitive_with_external_api(
+            sens_items,
+            primary_lang,
+            glossary,
+            cfg,
+            ckpt_path=ckpt_path,
+            context_map=context_map,
+            log_cb=log_cb,
+            cancel_event=cancel_event,
+        )
+    )
+    stats["ext_retry_ok"] = retry_ok
+    return recovered, other_items + rem_sens, stats
+
+
 def print_scan_summary(scan: ScanResult, src_path: str):
     p_name = LANG_DISPLAY_ZH.get(scan.primary_lang, scan.primary_lang)
     print("=" * 64, flush=True)
@@ -1075,6 +1414,7 @@ def main():
     }
     failed_reviews: List[Tuple[str, str, str]] = []
     ext_refined_ok = 0
+    sens_stats = {"sensitive_total": 0, "local_ok": 0, "ext_retry_ok": 0}
 
     if todo_items:
         if cfg.api_mode == "external":
@@ -1099,6 +1439,17 @@ def main():
                 )
             )
             done_map.update(new_res)
+            if failed_reviews:
+                sens_rec, failed_reviews, sens_stats = handle_external_sensitive_failures(
+                    failed_reviews,
+                    scan.primary_lang,
+                    glossary,
+                    cfg,
+                    ckpt_path=ckpt_path,
+                    context_map=context_map,
+                )
+                done_map.update(sens_rec)
+                run_stats["failed"] = len(failed_reviews)
         else:
             with LlamaServer(cfg) as srv:
                 eff = srv.effective_parallel()
@@ -1187,6 +1538,8 @@ def main():
         "context_mode": cfg.context_mode,
         "api_mode": cfg.api_mode,
         "external_refined_ok": ext_refined_ok,
+        "sensitive_local_ok": sens_stats["local_ok"],
+        "sensitive_retry_ok": sens_stats["ext_retry_ok"],
         "translated_total": changed,
         "translated_this_run": run_stats["done"],
         "micro_batch_aligned": f"{run_stats['batch_aligned']}/{run_stats['batch_total']}",

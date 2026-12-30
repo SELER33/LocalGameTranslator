@@ -133,6 +133,7 @@ def auto_retranslate_entries(
 
     from .server import LlamaServer
     from .translator import (
+        handle_external_sensitive_failures,
         refine_failed_with_external_api,
         resolve_external_api_key,
         run_batch_async,
@@ -186,6 +187,16 @@ def auto_retranslate_entries(
                 model_name=run_cfg.external_api_model,
             )
         )
+        if failed_reviews and not (cancel_event and cancel_event.is_set()):
+            sens_rec, failed_reviews, _sens_stats = handle_external_sensitive_failures(
+                failed_reviews,
+                primary_lang,
+                gl,
+                run_cfg,
+                log_cb=log_cb,
+                cancel_event=cancel_event,
+            )
+            res_map.update(sens_rec)
     else:
         if not os.path.isfile(run_cfg.llama_server_exe) or not os.path.isfile(run_cfg.model_abs_path):
             raise FileNotFoundError(

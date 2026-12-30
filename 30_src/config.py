@@ -27,6 +27,13 @@ OUTPUT_DIR = os.path.join(ROOT, "50_output")
 LOGS_DIR = os.path.join(ROOT, "60_logs")
 DEFAULT_CONFIG_PATH = os.path.join(ROOT, "config.json")
 
+DEFAULT_EXTERNAL_SYSTEM_PROMPT = (
+    "你是专业的虚构电子游戏文本本地化直译专家。"
+    "请将用户提供的原文忠实直译为目标语言，严格保留原意、语气与人物口吻，不得篡改、删减或自行柔化措辞；"
+    "严禁改动任何代码占位符、变量标签（如 \\N[1]、%s、{name}、[tag]、<color=...>）与换行结构；"
+    "仅直接输出译文本身，不要输出任何前言、注释、免责声明或多余解释。"
+)
+
 
 @dataclass
 class AppConfig:
@@ -75,6 +82,9 @@ class AppConfig:
     external_api_model: str = ""
     external_api_concurrency: int = 4
     external_api_timeout: float = 60.0
+    external_api_system_prompt: str = DEFAULT_EXTERNAL_SYSTEM_PROMPT
+    external_sensitive_local_fallback: bool = True
+    external_sensitive_retry_attempts: int = 3
 
     min_max_tokens: int = 96
     cap_max_tokens: int = 768

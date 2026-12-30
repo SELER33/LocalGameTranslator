@@ -27,6 +27,7 @@ from .apk_patcher import (
     patch_apk_with_json,
 )
 from .config import (
+    DEFAULT_EXTERNAL_SYSTEM_PROMPT,
     INPUT_DIR,
     LLAMA_DIR,
     LOGS_DIR,
@@ -110,11 +111,13 @@ from .win_to_apk import (
 )
 from .translator import (
     build_context_map,
+    handle_external_sensitive_failures,
     load_checkpoint,
     load_speaker_metadata,
     pick_default_input,
     read_checkpoint_model,
     refine_failed_with_external_api,
+    resolve_available_local_model,
     resolve_external_api_key,
     run_batch_async,
     sha256_file_short,
@@ -366,7 +369,7 @@ def freeze(widget, busy):
 class TranslatorApp:
     def __init__(self, root: tk.Tk):
         self.root = root
-        self.root.title("LocalGameTranslator  2.2.2    |    本地游戏翻译")
+        self.root.title("LocalGameTranslator  2.2.3    |    本地游戏翻译")
         _apply_app_icon(self.root)
         self.root.geometry("1020x640")
         self.root.minsize(820, 520)
@@ -597,7 +600,7 @@ class TranslatorApp:
         sidebar.pack(side="left", fill="y")
         ttk.Label(sidebar, text="游戏翻译", style="Brand.TLabel", font=(face, 14, "bold")).pack(anchor="w", padx=12)
         ttk.Label(sidebar, text="LocalGameTranslator", style="Rail.TLabel").pack(anchor="w", padx=12)
-        ttk.Label(sidebar, text="v2.2.2", style="Rail.TLabel").pack(anchor="w", padx=12, pady=(2, 20))
+        ttk.Label(sidebar, text="v2.2.3", style="Rail.TLabel").pack(anchor="w", padx=12, pady=(2, 20))
         self._main = main = ttk.Frame(self.root, padding=(20, 12, 20, 10))
         main.pack(side="left", fill="both", expand=True)
         self._header = header = row(main)
@@ -1231,23 +1234,64 @@ class TranslatorApp:
         ttk.Entry(r_key, textvariable=key_var, show="*").pack(side=tk.LEFT, fill=tk.X, expand=True)
 
         conc_var = tk.StringVar(value=str(cfg.external_api_concurrency or 4))
+        retry_var = tk.StringVar(value=str(cfg.external_sensitive_retry_attempts or 3))
         r_conc = ttk.Frame(frm)
         r_conc.pack(fill=tk.X, pady=4)
         ttk.Label(r_conc, text="外部并发数:", width=12).pack(side=tk.LEFT)
-        ttk.Spinbox(r_conc, from_=1, to=16, textvariable=conc_var, width=8).pack(side=tk.LEFT)
+        ttk.Spinbox(r_conc, from_=1, to=16, textvariable=conc_var, width=6).pack(side=tk.LEFT)
+        ttk.Label(r_conc, text="   敏感重试轮数:").pack(side=tk.LEFT)
+        ttk.Spinbox(r_conc, from_=1, to=5, textvariable=retry_var, width=5).pack(side=tk.LEFT, padx=(4, 0))
         ttk.Label(r_conc, text="  示例: http://127.0.0.1:11434/v1  |  qwen2.5:7b", style="Sub.TLabel").pack(side=tk.LEFT)
+
+        sens_local_var = tk.BooleanVar(value=bool(cfg.external_sensitive_local_fallback))
+        ttk.Checkbutton(
+            frm,
+            text="敏感/拒答句优先使用本地模型翻译（未下载本地模型时自动多次重试）",
+            variable=sens_local_var,
+        ).pack(anchor=tk.W, pady=(8, 2))
+        local_ok, local_path = resolve_available_local_model(cfg)
+        local_status_txt = (
+            f"本地接管状态：已检测到本地模型（{os.path.basename(local_path)}），触发拒答时将自动切本地翻译"
+            if local_ok
+            else "本地接管状态：未检测到本地模型/引擎，触发拒答时将自动多策略重试"
+        )
+        ttk.Label(frm, text=local_status_txt, style="Sub.TLabel").pack(anchor=tk.W, pady=(0, 8))
+
+        p_hdr = ttk.Frame(frm)
+        p_hdr.pack(fill=tk.X, pady=(2, 2))
+        ttk.Label(p_hdr, text="外部 API 提示词 (System Prompt，可自定义编辑；留空则仅发送用户句):").pack(side=tk.LEFT)
+        prompt_box = tk.Text(
+            frm,
+            height=5,
+            wrap=tk.WORD,
+            font=(self._ui_font, 10) if hasattr(self, "_ui_font") else None,
+        )
+        prompt_box.pack(fill=tk.BOTH, expand=True, pady=(0, 6))
+        style_dark_text(prompt_box)
+        init_prompt = (
+            cfg.external_api_system_prompt
+            if cfg.external_api_system_prompt is not None
+            else DEFAULT_EXTERNAL_SYSTEM_PROMPT
+        )
+        prompt_box.insert("1.0", init_prompt)
+
+        def _reset_prompt():
+            prompt_box.delete("1.0", tk.END)
+            prompt_box.insert("1.0", DEFAULT_EXTERNAL_SYSTEM_PROMPT)
+
+        ttk.Button(p_hdr, text="恢复默认提示词", command=_reset_prompt).pack(side=tk.RIGHT)
 
         test_lbl_var = tk.StringVar(value="")
 
         def _refit_api(*_args):
             try:
                 if win.winfo_exists():
-                    self._fit_dialog_window(win, min_w=640, min_h=380, grow_only=True)
+                    self._fit_dialog_window(win, min_w=700, min_h=560, grow_only=True)
             except Exception:
                 pass
 
         test_lbl_var.trace_add("write", _refit_api)
-        ttk.Label(frm, textvariable=test_lbl_var, style="Sub.TLabel").pack(anchor=tk.W, pady=(8, 4))
+        ttk.Label(frm, textvariable=test_lbl_var, style="Sub.TLabel").pack(anchor=tk.W, pady=(6, 4))
 
         def _test_conn():
             test_lbl_var.set("正在测试外部 API 连通性...")
@@ -1264,15 +1308,24 @@ class TranslatorApp:
             cfg.external_api_base_url = url_var.get().strip()
             cfg.external_api_model = model_var.get().strip()
             cfg.external_api_key = key_var.get().strip()
+            cfg.external_api_system_prompt = prompt_box.get("1.0", "end-1c").strip()
+            cfg.external_sensitive_local_fallback = bool(sens_local_var.get())
             try:
                 cfg.external_api_concurrency = max(1, min(16, int(conc_var.get())))
             except ValueError:
                 cfg.external_api_concurrency = 4
+            try:
+                cfg.external_sensitive_retry_attempts = max(1, min(5, int(retry_var.get())))
+            except ValueError:
+                cfg.external_sensitive_retry_attempts = 3
             save_config(cfg)
             self.cfg = cfg
             self.api_mode_lbl_var.set(self._format_api_mode_label())
             self._refresh_ready_badge(*check_ready())
-            self._log(f"[API设置] 已保存推理通道: mode={cfg.api_mode}, model={cfg.external_api_model or '(本地)'}")
+            self._log(
+                f"[API设置] 已保存推理通道: mode={cfg.api_mode}, model={cfg.external_api_model or '(本地)'}, "
+                f"敏感本地接管={'开' if cfg.external_sensitive_local_fallback else '关'}"
+            )
             win.destroy()
 
         btns = ttk.Frame(frm)
@@ -1280,7 +1333,7 @@ class TranslatorApp:
         ttk.Button(btns, text="测试连通性", command=_test_conn).pack(side=tk.LEFT)
         ttk.Button(btns, text="保存设置", style="Primary.TButton", command=_save_api).pack(side=tk.RIGHT)
         ttk.Button(btns, text="取消", command=win.destroy).pack(side=tk.RIGHT, padx=(0, 6))
-        self._fit_dialog_window(win, min_w=640, min_h=380)
+        self._fit_dialog_window(win, min_w=700, min_h=560)
 
     def _on_manage_base_click(self):
         if not self.is_busy:
@@ -2332,6 +2385,19 @@ class TranslatorApp:
                             )
                         )
                         done_map.update(new_res)
+                        if failed_reviews and not self.cancel_event.is_set():
+                            sens_rec, failed_reviews, _sens_stats = handle_external_sensitive_failures(
+                                failed_reviews,
+                                scan.primary_lang,
+                                glossary,
+                                cfg,
+                                ckpt_path=ckpt_path,
+                                context_map=context_map,
+                                log_cb=self._log,
+                                cancel_event=self.cancel_event,
+                            )
+                            done_map.update(sens_rec)
+                            run_stats["failed"] = len(failed_reviews)
                     else:
                         with LlamaServer(cfg) as srv:
                             eff = srv.effective_parallel()

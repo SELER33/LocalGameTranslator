@@ -47,7 +47,7 @@ class TestGuiDialogLayout(unittest.TestCase):
             gui_src = f.read()
         self.assertNotIn("win.resizable(False, False)", gui_src)
         self.assertIn("self._fit_dialog_window(win, min_w=720, min_h=520)", gui_src)
-        self.assertIn("self._fit_dialog_window(win, min_w=640, min_h=380)", gui_src)
+        self.assertIn("self._fit_dialog_window(win, min_w=700, min_h=560)", gui_src)
 
     def test_app_icon_asset_and_apply(self):
         import struct

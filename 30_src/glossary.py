@@ -147,6 +147,6 @@ class Glossary:
             prefix = "\n".join(sections) + "\n"
             return (
                 f"{prefix}"
-                f"将以下文本翻译为{tgt_name}，注意只需要输出翻译后的结果，不要额外解释：\n{text}"
+                f"将以下文本忠实直译为{tgt_name}，保留原意与格式，只需要输出翻译后的结果，不要额外解释：\n{text}"
             )
-        return f"将以下文本翻译为{tgt_name}，注意只需要输出翻译后的结果，不要额外解释：\n{text}"
+        return f"将以下文本忠实直译为{tgt_name}，保留原意与格式，只需要输出翻译后的结果，不要额外解释：\n{text}"

@@ -1,3 +1,5 @@
-- 优化本地极简提示词：在保持 HY-MT 原生极简指令结构的前提下明确要求「忠实直译、保留原意与格式」（同步覆盖单条翻译、重试兜底与短句微批），实测可进一步减少 `\N[1]` 等控制符丢失。
-- 升级外部 API 提示词为可编辑 System Prompt：内置中性的游戏本地化直译默认提示词，并在「外部 API / 混合模式」设置窗口新增多行提示词编辑框与「恢复默认提示词」按钮（留空则仅发送用户句；本地模式始终仅发单轮用户消息）。
-- 新增外部 API 敏感/拒答句接管开关与自动多策略重试：扩展中英文拒答与 HTTP 400/403/422/451 及 `content_filter`/`safety` 风控拦截识别；开启开关后，在外部全量翻译（主界面/命令行/译文校对）触发拒答时优先自动调用已就绪的本地无审查模型接管翻译，若未检测到本地模型则自动按多轮渐进策略（中性词典直译 → 分句拆分拼接 → 无 System 单轮脱敏重试，支持 `1–5` 轮可调）重试敏感句。
+- 新增 **Electron（`resources/app.asar` / `resources/app/`）与通用 HTML5（Construct 3 / Phaser / PixiJS）** 全流程支持：纯 Python 解析并无损重打包 `app.asar`（自动重算 SHA-256 `integrity` 分块并备份原包），复用运行时中文补丁注入与一键无损卸载。
+- 补齐 **Godot 3 / 4** 全流程无损汉化闭环：提取侧新增 `.gd` 脚本字面量与二进制 `.translation` 支持；补丁侧自动生成 `lgt_zh/lgt_zh_patch.po`、`override.cfg` 与中文字体回退，零改动原 `.pck`/`.exe`。
+- 补强已有日系引擎的归档直读与无损外挂补丁：**Kirikiri `.xp3`** 支持标准封包直读提取与生成无损外挂 `patch.xp3`；**RPG Maker XP / VX / VX Ace** 支持 `.rgssad` / `.rgss2a` / `.rgss3a` 归档直读提取；**Wolf RPG** 新增 `.wolf`（DXArchive）文件头探测与提示。
+- 新增 **Artemis Engine（`.pfs` `pf2`/`pf6`/`pf8` + `.ast` 剧本，支持生成增量 `root.pfs.000`）**、**WebGAL**、**Monogatari**、**GameMaker Studio 1.4 / 2（`data.win` 安全 `STRG` 扩容回写 + `TXTR`/`AUDO` 指针修正与 CJK 位图字库检测）**、**RPG Maker 2000 / 2003（纯 Python LCF 解析 + EasyRPG `Language/zh_CN/` 无损 `.po` 语言包）** 与 **NScripter / ONScripter（`nscript.dat` XOR `0x84` 及明文脚本）** 完整提取、无损补丁与一键卸载支持。
+- 独立规划 **Unreal Engine 4 / 5** 为未来专项更新方向：当前仅在 GUI 提供指纹识别提示，完整分期规划见 `docs/UE_ROADMAP.md`；同时补全仅提取引擎（如 SRPG Studio）的明确状态文案。

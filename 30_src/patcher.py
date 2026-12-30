@@ -1569,6 +1569,9 @@ def _detect_kirikiri_ks_dir_patch(game_dir: str) -> str | None:
                 if has_marker or rel == "scenario":
                     return cand
                 break
+    for fn in sorted(top_entries):
+        if fn.lower().endswith(".xp3") and os.path.isfile(os.path.join(game_dir, fn)):
+            return os.path.join(game_dir, fn)
     return None
 
 
@@ -1593,6 +1596,12 @@ def _detect_rpgm_ruby_data_patch(game_dir: str) -> str | None:
             for ext_name in (".rvdata2", ".rvdata", ".rxdata"):
                 if os.path.isfile(os.path.join(cand, "System" + ext_name)):
                     return cand
+    try:
+        for fn in sorted(os.listdir(game_dir)):
+            if fn.lower().endswith((".rgss3a", ".rgss2a", ".rgssad")) and os.path.isfile(os.path.join(game_dir, fn)):
+                return os.path.join(game_dir, fn)
+    except OSError:
+        pass
     return None
 
 
@@ -1625,6 +1634,25 @@ def _detect_game_engine_exact(game_dir: str) -> Tuple[str, str] | None:
             pass
     if os.path.basename(game_dir).lower() == "game" and os.path.isdir(os.path.join(os.path.dirname(game_dir), "renpy")):
         return ("renpy", game_dir)
+
+    from .extra_engines import (
+        find_artemis_root,
+        find_electron_root,
+        find_gamemaker_data_file,
+        find_monogatari_root,
+        find_nscripter_root,
+        find_rpgm_2k_root,
+        find_webgal_root,
+    )
+
+    if find_electron_root(game_dir):
+        return ("electron", game_dir)
+
+    if find_webgal_root(game_dir):
+        return ("webgal", game_dir)
+
+    if find_monogatari_root(game_dir):
+        return ("monogatari", game_dir)
 
     pkg_path = os.path.join(game_dir, "package.json")
     has_pkg = os.path.isfile(pkg_path)
@@ -1673,6 +1701,23 @@ def _detect_game_engine_exact(game_dir: str) -> Tuple[str, str] | None:
 
     if _detect_wolf_root_patch(game_dir):
         return ("wolf", game_dir)
+
+    from .extractor import _find_godot_pck
+    if _find_godot_pck(game_dir):
+        return ("godot", game_dir)
+
+    gm_fp = find_gamemaker_data_file(game_dir)
+    if gm_fp:
+        return ("gamemaker", gm_fp)
+
+    if find_artemis_root(game_dir):
+        return ("artemis", game_dir)
+
+    if find_rpgm_2k_root(game_dir):
+        return ("rpgm_2k", game_dir)
+
+    if find_nscripter_root(game_dir):
+        return ("nscripter", game_dir)
 
     return None
 
@@ -2282,7 +2327,11 @@ def install_patch_to_game(
         sub_game = os.path.join(resolved_root, "game")
         target = sub_game if os.path.isdir(sub_game) else resolved_root
         engine = "renpy"
-    elif forced_engine in ("nwjs", "twine", "unity", "kirikiri", "rpgm_ruby", "wolf"):
+    elif forced_engine in (
+        "nwjs", "twine", "unity", "kirikiri", "rpgm_ruby", "wolf",
+        "electron", "godot", "artemis", "webgal", "monogatari",
+        "gamemaker", "rpgm_2k", "nscripter",
+    ):
         det_eng, target, resolved_root = resolve_game_engine(game_dir)
         engine = forced_engine if forced_engine != "nwjs" or det_eng != "twine" else "twine"
     else:
@@ -2531,32 +2580,106 @@ def install_patch_to_game(
             f"已安装 Unity 中文补丁到 {game_root}（词典 {len(changed):,} 条{rt_desc}）{note_str}，支持一键无损卸载。",
         )
 
+    if engine == "electron":
+        from .extra_engines import install_electron_patch
+        return install_electron_patch(
+            game_root, changed, NWJS_PATCH_JS, PATCH_TAG_START, PATCH_TAG_END,
+            _write_uninstall_bat, font_scale=font_scale, collect_missing=collect_missing,
+        )
+
+    if engine == "godot":
+        from .extra_engines import install_godot_patch
+        return install_godot_patch(game_root, changed, pick_chinese_font, _write_uninstall_bat)
+
+    if engine == "artemis":
+        from .extra_engines import install_artemis_patch
+        return install_artemis_patch(game_root, changed, _write_uninstall_bat)
+
+    if engine == "webgal":
+        from .extra_engines import install_webgal_patch
+        return install_webgal_patch(game_root, changed, _write_uninstall_bat)
+
+    if engine == "monogatari":
+        from .extra_engines import install_monogatari_patch
+        return install_monogatari_patch(game_root, changed, _write_uninstall_bat)
+
+    if engine == "gamemaker":
+        from .extra_engines import install_gamemaker_patch
+        return install_gamemaker_patch(game_root, changed, _write_uninstall_bat)
+
+    if engine == "rpgm_2k":
+        from .extra_engines import install_rpgm_2k_patch
+        return install_rpgm_2k_patch(game_root, changed, _write_uninstall_bat)
+
+    if engine == "nscripter":
+        from .extra_engines import install_nscripter_patch
+        return install_nscripter_patch(game_root, changed, _write_uninstall_bat)
+
     if engine == "kirikiri":
         ks_dir = target
         patched_files = 0
         total_hits = 0
         backups: List[Tuple[str, str]] = []
-        for root, _, files in os.walk(ks_dir):
-            for fn in sorted(files):
-                if not fn.lower().endswith(".ks"):
+        created_k: List[str] = []
+        if os.path.isdir(ks_dir):
+            for root, _, files in os.walk(ks_dir):
+                for fn in sorted(files):
+                    if not fn.lower().endswith(".ks"):
+                        continue
+                    full = os.path.join(root, fn)
+                    bak = full + ".zh_bak"
+                    src_read = bak if os.path.isfile(bak) else full
+                    content, orig_enc = _read_text_for_patch(src_read)
+                    new_content, hits = _patch_kirikiri_ks_text(content, changed)
+                    if hits > 0 and new_content != content:
+                        if not os.path.isfile(bak):
+                            shutil.copy2(full, bak)
+                        write_enc = "utf-16" if orig_enc in ("utf-16", "cp932") else orig_enc
+                        with open(full, "w", encoding=write_enc, newline="") as wf:
+                            wf.write(new_content)
+                        patched_files += 1
+                        total_hits += hits
+                        backups.append((os.path.relpath(bak, game_root), os.path.relpath(full, game_root)))
+        else:
+            from .archive_readers import build_xp3_archive, iter_xp3_entries
+            xp3_overrides: Dict[str, bytes] = {}
+            xp3_files = [
+                os.path.join(game_root, fn)
+                for fn in sorted(os.listdir(game_root))
+                if fn.lower().endswith(".xp3") and os.path.isfile(os.path.join(game_root, fn)) and fn.lower() != "patch.xp3"
+            ]
+            for xp3_p in xp3_files:
+                try:
+                    ents, _enc_skip = iter_xp3_entries(xp3_p, exts=(".ks",))
+                    for rel, blob in ents:
+                        try:
+                            txt = blob.decode("utf-16") if blob.startswith((b"\xff\xfe", b"\xfe\xff")) else blob.decode("utf-8-sig")
+                        except UnicodeDecodeError:
+                            txt = blob.decode("cp932", errors="replace")
+                        new_txt, hits = _patch_kirikiri_ks_text(txt, changed)
+                        if hits > 0 and new_txt != txt:
+                            xp3_overrides[rel] = new_txt.encode("utf-16")
+                            total_hits += hits
+                except Exception:
                     continue
-                full = os.path.join(root, fn)
-                bak = full + ".zh_bak"
-                src_read = bak if os.path.isfile(bak) else full
-                content, orig_enc = _read_text_for_patch(src_read)
-                new_content, hits = _patch_kirikiri_ks_text(content, changed)
-                if hits > 0 and new_content != content:
-                    if not os.path.isfile(bak):
-                        shutil.copy2(full, bak)
-                    write_enc = "utf-16" if orig_enc in ("utf-16", "cp932") else orig_enc
-                    with open(full, "w", encoding=write_enc, newline="") as wf:
-                        wf.write(new_content)
-                    patched_files += 1
-                    total_hits += hits
-                    backups.append((os.path.relpath(bak, game_root), os.path.relpath(full, game_root)))
+            if xp3_overrides:
+                patch_xp3 = os.path.join(game_root, "patch.xp3")
+                build_xp3_archive(xp3_overrides, patch_xp3)
+                created_k.append("patch.xp3")
+                patched_files = len(xp3_overrides)
         manifest_path = os.path.join(game_root, "zh_patch_manifest.json")
         with open(manifest_path, "w", encoding="utf-8") as mf:
-            json.dump({"engine": "kirikiri", "backups": backups}, mf, ensure_ascii=False, indent=2)
+            json.dump({"engine": "kirikiri", "backups": backups, "created_files": created_k}, mf, ensure_ascii=False, indent=2)
+        if created_k:
+            _write_uninstall_bat(
+                os.path.join(game_root, "uninstall_zh_patch.bat"),
+                rel_deletes=created_k + ["zh_patch_manifest.json"],
+                done_msg="Kirikiri patch.xp3 removed.",
+            )
+            return (
+                "kirikiri",
+                f"已生成无损 Kirikiri 外挂补丁 patch.xp3（回填 {patched_files} 个剧本 / {total_hits:,} 处，未改动原 .xp3）。",
+            )
         return (
             "kirikiri",
             f"已无损回写 Kirikiri 剧本 {patched_files} 个（命中 {total_hits:,} 处，原文件均备份为 .zh_bak，可用本工具「卸载补丁」一键还原）。",
@@ -2923,6 +3046,10 @@ def uninstall_patch_from_game(game_dir: str) -> Tuple[str, str]:
             return ("rpgm_ruby", f"未在 {game_root} 中检测到已安装的 RGSS 补丁文件。")
         return ("rpgm_ruby", f"已安全移除 RGSS 补丁文件（清理 {len(removed)} 个文件）。")
 
+    if engine in ("electron", "godot", "artemis", "webgal", "monogatari", "gamemaker", "rpgm_2k", "nscripter"):
+        from .extra_engines import uninstall_manifest_patch
+        return uninstall_manifest_patch(game_root, engine)
+
     if engine in ("kirikiri", "wolf"):
         restored = 0
         manifest_path = _safe_join_within(game_root, "zh_patch_manifest.json")
@@ -2937,6 +3064,10 @@ def uninstall_patch_from_game(game_dir: str) -> Tuple[str, str]:
                         if bak_abs and dst_abs and os.path.isfile(bak_abs):
                             os.replace(bak_abs, dst_abs)
                             restored += 1
+                for rel in mf_obj.get("created_files") or []:
+                    full = _safe_join_within(game_root, str(rel))
+                    if full:
+                        _safe_rm(full)
             except Exception:
                 pass
             _safe_rm(manifest_path)
@@ -3145,7 +3276,10 @@ def main():
     ap.add_argument("--uninstall", default=None, help="安全卸载指定游戏目录中的中文补丁（纯 Python 执行）")
     ap.add_argument(
         "--engine",
-        choices=("auto", "renpy", "nwjs", "twine", "unity", "kirikiri", "rpgm_ruby", "wolf", "all"),
+        choices=(
+            "auto", "renpy", "nwjs", "twine", "unity", "kirikiri", "rpgm_ruby", "wolf",
+            "electron", "godot", "artemis", "webgal", "monogatari", "gamemaker", "rpgm_2k", "nscripter", "all",
+        ),
         default="auto",
         help="指定引擎（默认 auto）",
     )

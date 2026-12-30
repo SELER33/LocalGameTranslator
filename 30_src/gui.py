@@ -369,7 +369,7 @@ def freeze(widget, busy):
 class TranslatorApp:
     def __init__(self, root: tk.Tk):
         self.root = root
-        self.root.title("LocalGameTranslator  2.2.3    |    本地游戏翻译")
+        self.root.title("LocalGameTranslator  2.3.0    |    本地游戏翻译")
         _apply_app_icon(self.root)
         self.root.geometry("1020x640")
         self.root.minsize(820, 520)
@@ -600,7 +600,7 @@ class TranslatorApp:
         sidebar.pack(side="left", fill="y")
         ttk.Label(sidebar, text="游戏翻译", style="Brand.TLabel", font=(face, 14, "bold")).pack(anchor="w", padx=12)
         ttk.Label(sidebar, text="LocalGameTranslator", style="Rail.TLabel").pack(anchor="w", padx=12)
-        ttk.Label(sidebar, text="v2.2.3", style="Rail.TLabel").pack(anchor="w", padx=12, pady=(2, 20))
+        ttk.Label(sidebar, text="v2.3.0", style="Rail.TLabel").pack(anchor="w", padx=12, pady=(2, 20))
         self._main = main = ttk.Frame(self.root, padding=(20, 12, 20, 10))
         main.pack(side="left", fill="both", expand=True)
         self._header = header = row(main)
@@ -1946,7 +1946,17 @@ class TranslatorApp:
             "unity": "Unity (BepInEx + XUnity)",
             "godot": "Godot (.pck)",
             "srpg_studio": "SRPG Studio",
+            "electron": "Electron (ASAR/HTML5)",
+            "html5": "HTML5 (Construct/Phaser/PixiJS)",
+            "artemis": "Artemis Engine (.pfs/.ast)",
+            "webgal": "WebGAL",
+            "monogatari": "Monogatari",
+            "gamemaker": "GameMaker Studio (data.win)",
+            "rpgm_2k": "RPG Maker 2000/2003 (EasyRPG)",
+            "nscripter": "NScripter / ONScripter",
+            "unreal": "Unreal Engine 4/5",
         }
+        fp_info: dict = {}
         fp_summary = ""
         try:
             fp_info = inspect_engine_fingerprint(resolved_dir)
@@ -1987,6 +1997,18 @@ class TranslatorApp:
             rel = os.path.relpath(target, resolved_dir) if os.path.isfile(target) else os.path.basename(target)
             self.engine_hint_var.set(
                 f"已识别: {eng_labels.get(patch_eng, patch_eng.upper())} ({rel}){auto_note} — 支持无损打补丁（兼容导入 MTool JSON 翻译）"
+            )
+        elif ext_eng:
+            self._set_generic_jump_visible(False)
+            self._set_unity_controls_enabled(False)
+            self.engine_hint_var.set(
+                f"已识别: {fp_summary or eng_labels.get(ext_eng, ext_eng)}{auto_note} — 仅支持原文提取，暂不支持自动回填打补丁"
+            )
+        elif fp_info.get("engine") == "unreal":
+            self._set_generic_jump_visible(False)
+            self._set_unity_controls_enabled(False)
+            self.engine_hint_var.set(
+                f"已识别: {fp_summary or 'Unreal Engine 4/5'} — 已独立规划为未来更新方向（暂不支持自动汉化，详见 docs/UE_ROADMAP.md）"
             )
         else:
             self._set_unity_controls_enabled(False)

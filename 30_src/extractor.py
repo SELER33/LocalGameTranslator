@@ -889,7 +889,38 @@ def _find_kirikiri_ks_dir(game_dir: str) -> str | None:
                 break
         if has_ks and (has_krkr_marker or rel == "scenario"):
             return cand
+    for fn in sorted(top_entries):
+        if fn.lower().endswith(".xp3") and os.path.isfile(os.path.join(game_dir, fn)):
+            return os.path.join(game_dir, fn)
     return None
+
+
+def _extract_kirikiri_ks_blob(text: str, col: _OrderedTextCollector) -> None:
+    cur_speaker: str | None = None
+    for raw_line in text.splitlines():
+        s = raw_line.strip()
+        if not s or s.startswith(";") or s.startswith("*"):
+            continue
+        for m in _KAG_ATTR_TEXT_RE.finditer(s):
+            col.add(m.group(1))
+        if s.startswith("@"):
+            mn = re.search(r'\bname\s*=\s*"?([^"\s]+)"?', s, re.I)
+            if mn and re.match(r"^@(?:nm|name|chara_text|speaker)\b", s, re.I):
+                cur_speaker = mn.group(1).strip()
+                col.add(cur_speaker)
+            continue
+        clean = _KAG_TAG_RE.sub("", s).strip()
+        if not clean:
+            continue
+        ms = _KAG_SPEAKER_RE.match(clean)
+        if ms:
+            cur_speaker = ms.group(1).strip()
+            col.add(cur_speaker)
+            rest = ms.group(2).strip()
+            if rest:
+                col.add(rest, speaker=cur_speaker)
+        else:
+            col.add(clean, speaker=cur_speaker)
 
 
 def extract_kirikiri(
@@ -897,51 +928,49 @@ def extract_kirikiri(
     log_cb: Callable[[str], None] | None = None,
     speakers_out: Dict[str, str] | None = None,
 ) -> Tuple[Dict[str, str], int, List[str]]:
-    ks_dir = _find_kirikiri_ks_dir(game_dir)
-    if not ks_dir:
-        raise RuntimeError("未找到已解包的 Kirikiri .ks 剧本目录（若仅有 .xp3 归档，请先解包或导入 MTool JSON）。")
+    ks_target = _find_kirikiri_ks_dir(game_dir)
+    if not ks_target:
+        raise RuntimeError("未找到 Kirikiri .ks 剧本目录或 .xp3 归档。")
     col = _OrderedTextCollector()
     warnings: List[str] = []
     scanned = 0
 
-    for root, _, files in os.walk(ks_dir):
-        for fn in sorted(files):
-            if not fn.lower().endswith(".ks"):
-                continue
-            scanned += 1
-            full = os.path.join(root, fn)
-            try:
-                text = _read_text_auto_encoding(full)
-                cur_speaker: str | None = None
-                for raw_line in text.splitlines():
-                    s = raw_line.strip()
-                    if not s or s.startswith(";") or s.startswith("*"):
-                        continue
-                    for m in _KAG_ATTR_TEXT_RE.finditer(s):
-                        col.add(m.group(1))
-                    if s.startswith("@"):
-                        mn = re.search(r'\bname\s*=\s*"?([^"\s]+)"?', s, re.I)
-                        if mn and re.match(r"^@(?:nm|name|chara_text|speaker)\b", s, re.I):
-                            cur_speaker = mn.group(1).strip()
-                            col.add(cur_speaker)
-                        continue
-                    clean = _KAG_TAG_RE.sub("", s).strip()
-                    if not clean:
-                        continue
-                    ms = _KAG_SPEAKER_RE.match(clean)
-                    if ms:
-                        cur_speaker = ms.group(1).strip()
-                        col.add(cur_speaker)
-                        rest = ms.group(2).strip()
-                        if rest:
-                            col.add(rest, speaker=cur_speaker)
-                    else:
-                        col.add(clean, speaker=cur_speaker)
-            except Exception as e:
-                warnings.append(f"读取 {fn} 失败: {e}")
+    if os.path.isdir(ks_target):
+        for root, _, files in os.walk(ks_target):
+            for fn in sorted(files):
+                if not fn.lower().endswith(".ks"):
+                    continue
+                scanned += 1
+                full = os.path.join(root, fn)
+                try:
+                    text = _read_text_auto_encoding(full)
+                    _extract_kirikiri_ks_blob(text, col)
+                except Exception as e:
+                    warnings.append(f"读取 {fn} 失败: {e}")
+
+    from .archive_readers import iter_xp3_entries
+    xp3_files = [
+        os.path.join(game_dir, fn)
+        for fn in sorted(os.listdir(game_dir))
+        if fn.lower().endswith(".xp3") and os.path.isfile(os.path.join(game_dir, fn))
+    ]
+    for xp3_p in xp3_files:
+        try:
+            ents, enc_skip = iter_xp3_entries(xp3_p, exts=(".ks",))
+            for _rel, blob in ents:
+                try:
+                    txt = blob.decode("utf-16") if blob.startswith((b"\xff\xfe", b"\xfe\xff")) else blob.decode("utf-8-sig")
+                except UnicodeDecodeError:
+                    txt = blob.decode("cp932", errors="replace")
+                _extract_kirikiri_ks_blob(txt, col)
+                scanned += 1
+            if enc_skip:
+                warnings.append(f"{os.path.basename(xp3_p)} 中跳过 {enc_skip} 个加密条目（需外部解包密钥）")
+        except Exception as exc:
+            warnings.append(f"解析 {os.path.basename(xp3_p)} 失败: {exc}")
 
     if log_cb:
-        log_cb(f"[提取:Kirikiri] 扫描 {scanned} 个 .ks 剧本，共提取 {len(col.items):,} 条原文。")
+        log_cb(f"[提取:Kirikiri] 扫描 {scanned} 个 .ks 剧本（含 .xp3 直读），共提取 {len(col.items):,} 条原文。")
     if speakers_out is not None:
         speakers_out.update(col.speakers)
     return col.items, scanned, warnings
@@ -1183,6 +1212,19 @@ def _ruby_str(val: Any) -> str | None:
     return None
 
 
+def _find_rpgm_ruby_archive(game_dir: str) -> Tuple[str, str] | None:
+    ext_map = {".rgss3a": ".rvdata2", ".rgss2a": ".rvdata", ".rgssad": ".rxdata"}
+    try:
+        for fn in sorted(os.listdir(game_dir)):
+            low = fn.lower()
+            for arc_ext, data_ext in ext_map.items():
+                if low.endswith(arc_ext) and os.path.isfile(os.path.join(game_dir, fn)):
+                    return (os.path.join(game_dir, fn), data_ext)
+    except OSError:
+        pass
+    return None
+
+
 def _find_rpgm_ruby_data_dir(game_dir: str) -> Tuple[str, str] | None:
     for rel in ("Data", "data"):
         cand = os.path.join(game_dir, rel)
@@ -1191,7 +1233,7 @@ def _find_rpgm_ruby_data_dir(game_dir: str) -> Tuple[str, str] | None:
         for ext_name in (".rvdata2", ".rvdata", ".rxdata"):
             if os.path.isfile(os.path.join(cand, "System" + ext_name)):
                 return (cand, ext_name)
-    return None
+    return _find_rpgm_ruby_archive(game_dir)
 
 
 _RUBY_SAFE_IVARS = {
@@ -1286,24 +1328,40 @@ def extract_rpgm_ruby(
     scanned = 0
 
     if log_cb:
-        log_cb(f"[提取:RPG Maker Ruby ({ext_name})] 扫描数据目录: {data_dir}")
+        log_cb(f"[提取:RPG Maker Ruby ({ext_name})] 扫描数据来源: {data_dir}")
 
     skip_names = {"scripts" + ext_name, "tilesets" + ext_name, "animations" + ext_name}
-    for fn in sorted(os.listdir(data_dir)):
-        low = fn.lower()
-        if not low.endswith(ext_name) or low in skip_names:
-            continue
-        full = os.path.join(data_dir, fn)
-        if not os.path.isfile(full):
-            continue
-        scanned += 1
+    if os.path.isfile(data_dir):
+        from .archive_readers import iter_rgss_archive_entries
         try:
-            with open(full, "rb") as f:
-                blob = f.read()
-            obj = _RubyMarshalReader(blob).load()
-            _extract_ruby_rpgm_obj(obj, col)
+            for rel, blob in iter_rgss_archive_entries(data_dir, exts=(ext_name,)):
+                low = os.path.basename(rel).lower()
+                if low in skip_names:
+                    continue
+                scanned += 1
+                try:
+                    obj = _RubyMarshalReader(blob).load()
+                    _extract_ruby_rpgm_obj(obj, col)
+                except Exception as e:
+                    warnings.append(f"解析归档条目 {rel} 失败: {e}")
         except Exception as e:
-            warnings.append(f"解析 {fn} 失败: {e}")
+            warnings.append(f"读取 RGSS 归档失败: {e}")
+    else:
+        for fn in sorted(os.listdir(data_dir)):
+            low = fn.lower()
+            if not low.endswith(ext_name) or low in skip_names:
+                continue
+            full = os.path.join(data_dir, fn)
+            if not os.path.isfile(full):
+                continue
+            scanned += 1
+            try:
+                with open(full, "rb") as f:
+                    blob = f.read()
+                obj = _RubyMarshalReader(blob).load()
+                _extract_ruby_rpgm_obj(obj, col)
+            except Exception as e:
+                warnings.append(f"解析 {fn} 失败: {e}")
 
     if log_cb:
         log_cb(f"[提取:RPG Maker Ruby] 扫描 {scanned} 个 {ext_name} 文件，共提取 {len(col.items):,} 条纯净原文。")
@@ -1398,8 +1456,16 @@ def extract_wolf(
 
     if not col.items:
         data_dir = os.path.join(game_dir, "Data")
-        if os.path.isdir(data_dir) and any(fn.lower().endswith(".wolf") for fn in os.listdir(data_dir)):
-            warnings.append("检测到加密封包 Data/*.wolf，请先使用 WolfDec 解包或导入 MTool 导出的 JSON。")
+        if os.path.isdir(data_dir):
+            from .archive_readers import iter_wolf_archive_entries
+            for fn in sorted(os.listdir(data_dir)):
+                if fn.lower().endswith(".wolf"):
+                    ents, w_msg = iter_wolf_archive_entries(os.path.join(data_dir, fn))
+                    for _rel, blob in ents:
+                        _scan_wolf_binary_strings(blob, col)
+                        scanned += 1
+                    if w_msg:
+                        warnings.append(w_msg)
 
     if log_cb:
         log_cb(f"[提取:Wolf RPG] 扫描 {scanned} 个数据文件，共提取 {len(col.items):,} 条原文。")
@@ -1610,28 +1676,37 @@ def extract_godot(
             ver, entries = _parse_godot_pck_entries(pck_path, pck_off)
             emit(f"[Godot] 识别 Pack v{ver}（{len(entries)} 条目）: {os.path.basename(pck_path)}")
             with open(pck_path, "rb") as f:
+                from .extra_engines import extract_godot_extra_blob
                 for name, abs_off, size in entries:
                     low = name.lower()
-                    if not low.endswith((".po", ".csv", ".tsv", ".tscn", ".tres", ".godot")):
+                    if not low.endswith((".po", ".csv", ".tsv", ".tscn", ".tres", ".godot", ".gd", ".translation")):
                         continue
                     if size <= 0 or size > max_file_bytes:
                         continue
                     f.seek(abs_off)
                     blob = f.read(size)
-                    _extract_godot_text_blob(name, blob, col)
+                    if low.endswith((".gd", ".translation")):
+                        extract_godot_extra_blob(name, blob, col.add)
+                    else:
+                        _extract_godot_text_blob(name, blob, col)
                     scanned += 1
         except Exception as exc:
             warnings.append(f"Godot PCK 解析失败: {exc}")
     for root, _, files in os.walk(game_dir):
+        from .extra_engines import extract_godot_extra_blob
         for fn in files:
             low = fn.lower()
-            if not low.endswith((".po", ".csv", ".tsv", ".tscn", ".tres", "project.godot")):
+            if not low.endswith((".po", ".csv", ".tsv", ".tscn", ".tres", "project.godot", ".gd", ".translation")):
                 continue
             fp = os.path.join(root, fn)
             try:
                 if os.path.getsize(fp) <= max_file_bytes:
                     with open(fp, "rb") as f:
-                        _extract_godot_text_blob(fn, f.read(), col)
+                        blob = f.read()
+                    if low.endswith((".gd", ".translation")):
+                        extract_godot_extra_blob(fn, blob, col.add)
+                    else:
+                        _extract_godot_text_blob(fn, blob, col)
                     scanned += 1
             except OSError:
                 continue
@@ -1733,8 +1808,30 @@ def inspect_engine_fingerprint(game_dir: str) -> Dict[str, str]:
             label = "Godot"
     elif eng == "srpg_studio":
         label = "SRPG Studio"
+    elif eng == "electron":
+        label = "Electron (ASAR/HTML5)"
+    elif eng == "html5":
+        label = "HTML5 (Construct/Phaser/PixiJS)"
+    elif eng == "artemis":
+        label = "Artemis Engine (.pfs/.ast)"
+    elif eng == "webgal":
+        label = "WebGAL"
+    elif eng == "monogatari":
+        label = "Monogatari"
+    elif eng == "gamemaker":
+        label = "GameMaker Studio (data.win)"
+    elif eng == "rpgm_2k":
+        label = "RPG Maker 2000/2003 (EasyRPG)"
+    elif eng == "nscripter":
+        label = "NScripter / ONScripter"
     elif eng == "unity":
         label = "Unity IL2CPP" if os.path.isfile(os.path.join(game_dir, "GameAssembly.dll")) else "Unity Mono"
+    elif not eng:
+        from .extra_engines import detect_unreal_engine
+        is_ue, ue_lbl = detect_unreal_engine(game_dir)
+        if is_ue:
+            eng = "unreal"
+            label = ue_lbl
     arch_part = f" ({arch})" if arch else ""
     return {
         "engine": eng,
@@ -1772,6 +1869,26 @@ def _detect_extractable_engine_exact(game_dir: str) -> str | None:
     if _find_twine_html(game_dir):
         return "twine"
 
+    from .extra_engines import (
+        find_artemis_root,
+        find_electron_root,
+        find_gamemaker_data_file,
+        find_html5_game_root,
+        find_monogatari_root,
+        find_nscripter_root,
+        find_rpgm_2k_root,
+        find_webgal_root,
+    )
+
+    if find_webgal_root(game_dir):
+        return "webgal"
+
+    if find_monogatari_root(game_dir):
+        return "monogatari"
+
+    if find_electron_root(game_dir):
+        return "electron"
+
     if _find_wolf_root(game_dir):
         return "wolf"
 
@@ -1783,6 +1900,21 @@ def _detect_extractable_engine_exact(game_dir: str) -> str | None:
 
     if _find_srpg_studio_root(game_dir):
         return "srpg_studio"
+
+    if find_gamemaker_data_file(game_dir):
+        return "gamemaker"
+
+    if find_artemis_root(game_dir):
+        return "artemis"
+
+    if find_rpgm_2k_root(game_dir):
+        return "rpgm_2k"
+
+    if find_nscripter_root(game_dir):
+        return "nscripter"
+
+    if find_html5_game_root(game_dir):
+        return "html5"
 
     return None
 
@@ -1915,6 +2047,12 @@ def extract_from_game_dir(
         items, scanned, warnings = extract_godot(game_dir, log_cb=log_cb)
     elif engine == "srpg_studio":
         items, scanned, warnings = extract_srpg_studio(game_dir, log_cb=log_cb)
+    elif engine in ("electron", "html5", "artemis", "webgal", "monogatari", "gamemaker", "rpgm_2k", "nscripter"):
+        from . import extra_engines as _ee
+        col_ext = _OrderedTextCollector()
+        ext_fn = getattr(_ee, f"extract_{engine}")
+        scanned, warnings = ext_fn(game_dir, col_ext.add, log_cb=log_cb)
+        items = col_ext.items
     else:
         raise RuntimeError(f"不支持的引擎: {engine}")
 

@@ -107,7 +107,7 @@
 
 ## 安全与开源透明
 
-- **实验性 Win 版转 APK（仅第一梯队 HTML5 系）**：支持将 **独立 Twine / RPG Maker MV & MZ（NW.js）/ TyranoBuilder / 通用 HTML5** 打包为独立 APK（可选同步注入 `.zh.json` 译文，若 PC 游戏目录已安装中文补丁 `zh_patch.json` / `zh_patch_data.js` 则**自动检测并内嵌到 APK**；内置增强版折叠虚拟手柄：支持箭头 / WASD 十字方向键切换、确定 / 取消 / Z / X、冲刺（Shift）与快进（Ctrl）锁定开关、空格 / Tab 及可展开 22 键扩展栏与透明度调节；自动改写唯一包名、大小写索引、Web 模式存档垫片与 v1/v2 双签名）。暂不支持 Unity/Wolf/Kirikiri/RPGM XP-VX-Ace；**Ren'Py 游戏强烈建议上传官方安卓 APK 到电脑使用「注入到 APK...」**。
+- **实验性 Win 版转 APK（HTML5 系）**：支持将 **独立 Twine / RPG Maker MV & MZ（NW.js）/ TyranoBuilder / 通用 HTML5** 打包为独立 APK（可选同步注入 `.zh.json` 译文，若 PC 游戏目录已安装中文补丁 `zh_patch.json` / `zh_patch_data.js` 则**自动检测并内嵌到 APK**；内置增强版折叠虚拟手柄：支持箭头 / WASD 十字方向键切换、确定 / 取消 / Z / X、冲刺（Shift）与快进（Ctrl）锁定开关、空格 / Tab 及可展开 22 键扩展栏与透明度调节；自动改写唯一包名、大小写索引、Web 模式存档垫片与 v1/v2 双签名）。暂不支持 Unity/Wolf/Kirikiri/RPGM XP-VX-Ace；**Ren'Py 游戏强烈建议上传官方安卓 APK 到电脑使用「注入到 APK...」**。
   - **译文选择**　自动继承按网页目录 JSON、游戏目录 JSON、网页目录 JS、游戏目录 JS 的顺序选择首份有效补丁。也可从下拉框选取其他候选或浏览文件。清空后转为“不含译文”。自动模式发现的补丁全部无效时会停止并提示。
   - **手柄 1.2.0**　点“键”展开手柄。方向区支持滑动换向，长按“更多”可将右侧六个普通按钮改为字母或数字，也可恢复默认。按键映射、方向模式和透明度随当前应用保存。
   - **离线和更新**　可选择本地壳模板。转换结果会列出实际壳版本、包名和译文数量。旧壳可能缺少新版手柄。重新打包请保留原游戏路径、应用名及签名密钥，先备份存档。打包成功后仍需在手机上检查首屏、按键和存读档。
@@ -135,7 +135,7 @@ python -m unittest discover -s tests -v
 
 :: 从源码重现单文件 EXE（Nuitka 原生编译，无 UPX）
 pip install nuitka zstandard ordered-set
-python build_exe.py --version 2.4.2
+python build_exe.py --version 2.5.0
 ```
 
 ## 许可协议

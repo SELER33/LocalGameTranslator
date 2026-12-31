@@ -1,5 +1,6 @@
-- 新增 **Unreal Engine 4 / 5 第三期（3A + 3B）资产直读支持**（`30_src/ue_uasset.py`）：对无游戏 `.locres` 的未加密 UE `.pak` 自动升级识别为 **`T3_UASSET_PATCHABLE`**，保持纯 Python 零外部依赖。
-- **3A（`FText → Game.locres + Game.locmeta`）**：只读扫描 `.uasset / .umap / .uexp` 中的 `FText(HistoryType=Base + 32 位 GUID Key)` 三元组（自动过滤单字符、版本号、占位文本与内部标识符），按精确 UE `FCrc::StrCrc32` 合成 `Game.locmeta` 与 `<culture>/Game.locres`（同步写入 `zh-Hans/Game.locres`），零改写原资产。
-- **3B（`DialogueWave` 独白/字幕精准补丁）**：对单导出对象 `DialogueWave` 的 `SpokenText` 精准替换为 UTF-16LE 中文 `StrProperty`，同步更新 `PropertySize`、`SerialSize` 与 `BulkDataStartOffset`，并自动归一化分卷 `mount_point` 写入同一 `~mods/lgt_zh_patch_P.pak`（同步覆盖原 `.ufont` 字体挂点，支持一键无损卸载）。
-- **Nuitka 构建提速与版本号抽离**（`30_src/version.py`、`build_exe.py`）：抽离 `APP_VERSION` 避免发版击穿 `gui.c` 缓存；解除 16 线程硬上限、显式 `--lto=no`、裁剪 6 个未用重型子模块（`numpy.testing/f2py/ma/polynomial`、`pytest`、`unittest`），并新增本地调试用 `--fast` 参数（正式 Release 不启用）。
-- 补齐 8 项合成单元测试（UE 第三期全链路 + 构建脚本与屏蔽子模块校验，共 `184` 项离线单元测试全部通过，并通过真实 `repak v0.2.3` V4 互操作校验）。
+- 新增 **JoiPlay 手机直玩导出与局域网扫码直传**（`30_src/joiplay_export.py`、`30_src/pure_qr.py`）：
+  - 支持 **Ren'Py（细分 7.x / 8.0–8.3 / 8.4+）、RPG Maker XP / VX / VX Ace / MV / MZ、TyranoBuilder、Twine / HTML5** 兼容体检，自动提示所需手机端插件并拦截不兼容引擎，突破单 APK 2 GB 体积上限。
+  - 一键导出精简手机直玩包（UTF-8 标准 ZIP64 或文件夹，原 PC 目录严格只读）：自动剔除桌面端冗余运行库、合入中文补丁与 `LXGWNeoXiHeiPlus.ttf` 防缺字字体（Ren'Py 自动改写为相对路径），并附带导入说明与 JoiPlay 官方渠道引导（绝不内置或镜像第三方 APK）。
+  - 内置纯 Python 局域网临时直传服务与零依赖二维码生成：随机令牌路径、支持 HTTP `Range` 断点续传，关闭弹窗自动停服。
+- 新增 **开源轻度图片压缩与持久化缓存**（`30_src/img_compress.py`）：通过 **33Turbo** 按需缓存并双重 SHA-256 强校验 Apache-2.0 / MIT 许可的 **`rimage v0.14.0`**（支持 PNG / JPG / WebP 同格式压缩，不改扩展名与尺寸，提供「轻度高画质 / 严格无损」两档，离线时 PNG 自动回退纯 Python 无损优化）；按源图 SHA-256 持久化缓存压缩结果与 `.keep` 标记，多次导出直接命中缓存零重复计算。
+- 统一规范界面、命令行与文档中的引擎支持表述，补齐 JoiPlay 导出、二维码、图片压缩缓存及 CI 离线隔离（`LGT_NO_RIMAGE_DOWNLOAD=1`），共 `191` 项离线单元测试全部通过。

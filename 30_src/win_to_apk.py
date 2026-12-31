@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""第一梯队 Windows HTML5 游戏一键转独立 Android APK 模块（实验性，纯 Python 零 Java/SDK 依赖）。"""
+"""Windows HTML5 游戏一键转独立 Android APK 模块（实验性，纯 Python 零 Java/SDK 依赖）。"""
 from __future__ import annotations
 
 import base64
@@ -114,7 +114,7 @@ ANDROID_WEBVIEW_SHIM_JS = r"""
 
 WIN_TO_APK_EXPERIMENTAL_NOTICE = (
     "【实验性功能提示 — Win 版转 APK】\n\n"
-    "本功能目前为【实验性功能】，仅支持第一梯队 HTML5 系 Windows 游戏：\n"
+    "本功能目前为【实验性功能】，目前仅支持以下 HTML5 系 Windows 游戏：\n"
     "  • 独立 Twine HTML\n"
     "  • RPG Maker MV / MZ（NW.js）\n"
     "  • TyranoBuilder\n"
@@ -369,7 +369,7 @@ def patch_axml_strings(axml_bytes: bytes, replacements: Dict[str, str]) -> bytes
     return bytes(out)
 
 
-# 2. 第一梯队 Win 游戏检测与资源统计
+# 2. 支持的 Win HTML5 游戏检测与资源统计
 def _should_skip_file(rel_posix: str) -> bool:
     parts = [p for p in rel_posix.split("/") if p]
     if not parts:
@@ -583,7 +583,7 @@ def inspect_win_game_for_apk(game_dir: str) -> WinToApkInspectResult:
         else (" | 已发现补丁但没有有效译文" if errors else " | 未发现补丁，自动模式将输出原文 APK")
     )
     summary = (
-        f"[实验性] 识别为第一梯队：{label_map.get(sub_engine, sub_engine)} | "
+        f"[实验性] 已识别支持引擎：{label_map.get(sub_engine, sub_engine)} | "
         f"资源 {file_count:,} 个文件（约 {size_mb:.1f} MB）{patch_note}"
     )
     return WinToApkInspectResult(
@@ -1141,7 +1141,7 @@ def build_apk_from_win_game(
 
         size_mb = os.path.getsize(abs_out) / (1024 * 1024)
         summary = (
-            f"已将第一梯队游戏打包为独立 APK（实验性），已写入 v1/v2 签名并通过 v2 验签。\n"
+            f"已将 Windows HTML5 游戏打包为独立 APK（实验性），已写入 v1/v2 签名并通过 v2 验签。\n"
             f"引擎：{info.sub_engine} | 包名：{pkg_name}\n"
             f"应用名：{final_name} | 译文：{len(changed_dict) if changed_dict else 0:,} 条\n"
             f"模式：{'指定文件' if json_path else ('自动继承' if auto_detect_patch else '不含译文')} ｜ 来源：{source or '无'}（读取 {stats['total']}，过滤 {stats['skipped']}）\n"

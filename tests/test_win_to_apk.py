@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""第一梯队 Windows HTML5 游戏转 APK（实验性）单元测试。"""
+"""Windows HTML5 游戏转 APK（实验性）单元测试。"""
 from __future__ import annotations
 
 import hashlib

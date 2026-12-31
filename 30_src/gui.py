@@ -105,6 +105,14 @@ from .rpgm_save_editor import (
 )
 from .server import LlamaServer, query_gpu_vram_mb
 from .ui_theme import DARK_PALETTE, apply_dark_theme, style_dark_text, style_dark_toplevel
+from .joiplay_export import (
+    JOIPLAY_OFFICIAL_HOME,
+    JOIPLAY_OFFICIAL_PATREON,
+    LanShareServer,
+    export_for_joiplay,
+    inspect_joiplay_game,
+)
+from .pure_qr import draw_qr_on_canvas
 from .win_to_apk import (
     WIN_TO_APK_EXPERIMENTAL_NOTICE,
     build_apk_from_win_game,
@@ -819,6 +827,7 @@ class TranslatorApp:
         self.btn_patch_apk = action(modes, "注入到 APK", self._open_apk_patch_dialog, "Primary")
         self.btn_win_to_apk = action(modes, "Win 版转 APK (实验性)...", self._open_win_to_apk_dialog)
         self._tip(self.btn_win_to_apk, lambda: WIN_TO_APK_EXPERIMENTAL_NOTICE)
+        self.btn_joiplay_export = action(modes, "JoiPlay 手机直玩...", self._open_joiplay_export_dialog)
         self._android = row(apk, 8)
         self._android_forms = {}
 
@@ -2798,7 +2807,7 @@ class TranslatorApp:
     def _android_form(self, mode):
         for key, panel in self._android_forms.items():
             panel.pack_forget()
-        for i, button in enumerate((self.btn_patch_apk, self.btn_win_to_apk)):
+        for i, button in enumerate((self.btn_patch_apk, self.btn_win_to_apk, self.btn_joiplay_export)):
             button.configure(style="Primary.TButton" if mode == i else "TButton")
         if mode in self._android_forms:
             self._android_forms[mode].pack(fill="x")
@@ -3116,7 +3125,7 @@ class TranslatorApp:
 
         self._apk_status(frm)
         game_var = tk.StringVar(value=self.game_dir_var.get().strip())
-        info_var = tk.StringVar(value="请选择第一梯队 Windows 游戏根目录")
+        info_var = tk.StringVar(value="请选择支持的 HTML5 系 Windows 游戏根目录")
         json_var = tk.StringVar(value="")
         name_var = tk.StringVar(value="")
         icon_var = tk.StringVar(value="")
@@ -3192,7 +3201,7 @@ class TranslatorApp:
         ttk.Entry(row1, textvariable=game_var).pack(side=tk.LEFT, fill=tk.X, expand=True, padx=6)
 
         def _browse_game():
-            d = filedialog.askdirectory(parent=self.root, title="选择第一梯队 Windows 游戏根目录")
+            d = filedialog.askdirectory(parent=self.root, title="选择支持的 HTML5 系 Windows 游戏根目录")
             if d:
                 game_var.set(d)
 
@@ -3460,6 +3469,359 @@ class TranslatorApp:
         ttk.Button(btns, text="定位输出", command=lambda: _open_path(os.path.dirname(out_var.get()) or OUTPUT_DIR)).pack(side=tk.RIGHT, padx=6)
         if game_var.get().strip():
             _game_changed()
+
+    def _show_joiplay_official_dialog(self):
+        win = tk.Toplevel(self.root)
+        win.title("获取 JoiPlay（官方渠道）")
+        win.transient(self.root)
+        win.grab_set()
+        style_dark_toplevel(win)
+        frm = ttk.Frame(win, padding=16)
+        frm.pack(fill=tk.BOTH, expand=True)
+        ttk.Label(
+            frm,
+            text=(
+                "本工具不内置、不镜像任何 JoiPlay 或插件 APK。\n"
+                "请直接前往官方页面免费获取最新公开版本，并按提示安装对应引擎插件："
+            ),
+            wraplength=460,
+            justify=tk.LEFT,
+        ).pack(anchor="w", pady=(0, 10))
+        for label, url in (
+            ("JoiPlay 官方主页", JOIPLAY_OFFICIAL_HOME),
+            ("JoiPlay Patreon 官方发布页", JOIPLAY_OFFICIAL_PATREON),
+        ):
+            row = ttk.Frame(frm)
+            row.pack(fill=tk.X, pady=3)
+            ttk.Label(row, text=f"{label}：", width=22).pack(side=tk.LEFT)
+            lnk = tk.Label(
+                row,
+                text=url,
+                bg=DARK_PALETTE["bg"],
+                fg=DARK_PALETTE["primary_hover"],
+                cursor="hand2",
+                anchor="w",
+            )
+            lnk.pack(side=tk.LEFT, fill=tk.X, expand=True)
+            lnk.bind("<Button-1>", lambda _e, u=url: webbrowser.open(u))
+        ttk.Button(frm, text="关闭", command=win.destroy).pack(anchor="e", pady=(14, 0))
+        self._fit_dialog_window(win, min_w=500, min_h=220)
+
+    def _open_lan_qr_dialog(self, zip_path: str, title: str, plugins, entry_hint: str):
+        if not zip_path or not os.path.isfile(zip_path):
+            messagebox.showwarning("提示", "请先导出 UTF-8 ZIP 手机直玩包，再开启局域网扫码传输。", parent=self.root)
+            return
+        try:
+            srv = LanShareServer(
+                zip_path,
+                title=title,
+                required_plugins=plugins,
+                entry_hint=entry_hint,
+            )
+            share_url = srv.start()
+        except Exception as exc:
+            messagebox.showerror("启动传输失败", str(exc), parent=self.root)
+            return
+
+        win = tk.Toplevel(self.root)
+        win.title("局域网扫码传手机（关闭窗口即停止服务）")
+        win.transient(self.root)
+        style_dark_toplevel(win)
+        frm = ttk.Frame(win, padding=16)
+        frm.pack(fill=tk.BOTH, expand=True)
+
+        ttk.Label(frm, text=f"手机与电脑连接同一 Wi-Fi 后，扫码即可下载：{os.path.basename(zip_path)}", wraplength=420).pack(anchor="w")
+        canvas = tk.Canvas(frm, bg="#FFFFFF", highlightthickness=0)
+        canvas.pack(pady=12)
+        try:
+            draw_qr_on_canvas(canvas, share_url, scale=5, border=4, fg="#111111", bg="#FFFFFF")
+        except Exception as exc:
+            ttk.Label(frm, text=f"二维码生成失败：{exc}", style="Warn.TLabel").pack()
+
+        url_lbl = ttk.Label(frm, text=share_url, style="Sub.TLabel", wraplength=440)
+        url_lbl.pack(anchor="w", pady=(0, 8))
+        st_var = tk.StringVar(value=f"文件大小：{os.path.getsize(zip_path) / (1024 * 1024):.1f} MB · 支持断点续传 · 仅当前随机路径有效")
+        ttk.Label(frm, textvariable=st_var, style="Sub.TLabel").pack(anchor="w", pady=(0, 10))
+
+        def _copy_url():
+            self.root.clipboard_clear()
+            self.root.clipboard_append(share_url)
+            st_var.set("已复制局域网下载链接到剪贴板。")
+
+        def _close():
+            srv.stop()
+            try:
+                win.destroy()
+            except tk.TclError:
+                pass
+
+        btns = ttk.Frame(frm)
+        btns.pack(fill=tk.X)
+        ttk.Button(btns, text="复制链接", style="Secondary.TButton", command=_copy_url).pack(side=tk.LEFT)
+        ttk.Button(btns, text="停止并关闭", style="Danger.TButton", command=_close).pack(side=tk.RIGHT)
+        win.protocol("WM_DELETE_WINDOW", _close)
+        self._fit_dialog_window(win, min_w=420, min_h=440)
+
+    def _open_joiplay_export_dialog(self):
+        if self.is_busy:
+            return
+        win = self._android_form(2)
+        if win is None:
+            return
+        cancel = threading.Event()
+
+        wrap_w = min(660, max(500, win.winfo_screenwidth() - 180))
+        frm = ttk.Frame(win, padding=0)
+        frm.pack(fill=tk.BOTH, expand=True)
+
+        btns = ttk.Frame(frm)
+        btns.pack(side=tk.BOTTOM, fill=tk.X, pady=(10, 0))
+
+        game_var = tk.StringVar(value=(self.game_dir_var.get() or "").strip())
+        zh_var = tk.StringVar(value="")
+        out_var = tk.StringVar(value="")
+        mode_var = tk.StringVar(value="UTF-8 ZIP 包")
+        strip_var = tk.BooleanVar(value=True)
+        compress_var = tk.BooleanVar(value=True)
+        profile_var = tk.StringVar(value="轻度高画质")
+        font_var = tk.BooleanVar(value=True)
+        info_var = tk.StringVar(value="支持 Ren'Py 7/8、RPG Maker XP/VX/VXA/MV/MZ、Tyrano、Twine/HTML5（可超 2 GB）")
+        plugin_var = tk.StringVar(value="手机端需自行安装官方 JoiPlay 与对应引擎插件（本工具不内置 APK）。")
+        warn_var = tk.StringVar(value="")
+        st_var = tk.StringVar(value="就绪（原 PC 游戏目录仅只读，绝不改动）")
+        prog_var = tk.DoubleVar(value=0.0)
+        dlg_state = {"busy": False, "last_zip": "", "title": "", "plugins": [], "entry_hint": ""}
+
+        ttk.Label(
+            frm,
+            text=(
+                "将 PC 版游戏瘦身打包为 JoiPlay 手机直玩包（自动剔除桌面运行库、合入中文补丁与防缺字字体，"
+                "支持缓存复用轻度图片压缩及局域网扫码直传）。"
+            ),
+            style="Sub.TLabel",
+            wraplength=wrap_w,
+        ).pack(anchor="w", pady=(0, 8))
+
+        g_row = ttk.Frame(frm)
+        g_row.pack(fill=tk.X, pady=3)
+        ttk.Label(g_row, text="游戏目录", width=10).pack(side=tk.LEFT)
+        ttk.Entry(g_row, textvariable=game_var).pack(side=tk.LEFT, fill=tk.X, expand=True, padx=(0, 6))
+
+        def _browse_game():
+            d = filedialog.askdirectory(title="选择要导出至 JoiPlay 的 PC 游戏根目录", parent=self.root)
+            if d:
+                game_var.set(d)
+                _inspect_now()
+
+        ttk.Button(g_row, text="浏览...", command=_browse_game).pack(side=tk.LEFT)
+
+        ttk.Label(frm, textvariable=info_var, wraplength=wrap_w).pack(anchor="w", pady=(4, 1))
+        ttk.Label(frm, textvariable=plugin_var, style="Sub.TLabel", wraplength=wrap_w).pack(anchor="w", pady=(0, 2))
+        ttk.Label(frm, textvariable=warn_var, style="Warn.TLabel", wraplength=wrap_w).pack(anchor="w", pady=(0, 4))
+
+        z_row = ttk.Frame(frm)
+        z_row.pack(fill=tk.X, pady=3)
+        ttk.Label(z_row, text="中文译文", width=10).pack(side=tk.LEFT)
+        ttk.Entry(z_row, textvariable=zh_var).pack(side=tk.LEFT, fill=tk.X, expand=True, padx=(0, 6))
+
+        def _browse_zh():
+            p = filedialog.askopenfilename(
+                title="选择可选的 .zh.json 译文文件（留空则保留游戏已有补丁）",
+                filetypes=[("译文 JSON", "*.json"), ("所有文件", "*.*")],
+                parent=self.root,
+            )
+            if p:
+                zh_var.set(p)
+
+        ttk.Button(z_row, text="选择...", command=_browse_zh).pack(side=tk.LEFT)
+        ttk.Button(z_row, text="清空", command=lambda: zh_var.set("")).pack(side=tk.LEFT, padx=(4, 0))
+
+        opt_row1 = ttk.Frame(frm)
+        opt_row1.pack(fill=tk.X, pady=(6, 2))
+        ttk.Label(opt_row1, text="输出格式", width=10).pack(side=tk.LEFT)
+        mode_cb = ttk.Combobox(opt_row1, textvariable=mode_var, values=("UTF-8 ZIP 包", "导出文件夹"), state="readonly", width=14)
+        mode_cb.pack(side=tk.LEFT, padx=(0, 14))
+        ttk.Checkbutton(opt_row1, text="剔除桌面冗余运行库", variable=strip_var).pack(side=tk.LEFT, padx=(0, 12))
+        ttk.Checkbutton(opt_row1, text="附带防缺字中文字体", variable=font_var).pack(side=tk.LEFT)
+
+        opt_row2 = ttk.Frame(frm)
+        opt_row2.pack(fill=tk.X, pady=(2, 4))
+        ttk.Label(opt_row2, text="图片优化", width=10).pack(side=tk.LEFT)
+        ttk.Checkbutton(opt_row2, text="轻度图片压缩（缓存复用防重复耗时）", variable=compress_var).pack(side=tk.LEFT, padx=(0, 10))
+        prof_cb = ttk.Combobox(opt_row2, textvariable=profile_var, values=("轻度高画质", "严格无损"), state="readonly", width=12)
+        prof_cb.pack(side=tk.LEFT)
+
+        o_row = ttk.Frame(frm)
+        o_row.pack(fill=tk.X, pady=3)
+        ttk.Label(o_row, text="导出路径", width=10).pack(side=tk.LEFT)
+        ttk.Entry(o_row, textvariable=out_var).pack(side=tk.LEFT, fill=tk.X, expand=True, padx=(0, 6))
+
+        def _refresh_default_out():
+            gdir = game_var.get().strip()
+            if not gdir:
+                return
+            name = os.path.basename(os.path.normpath(gdir)) or "game"
+            if mode_var.get() == "UTF-8 ZIP 包":
+                out_var.set(os.path.join(OUTPUT_DIR, f"{name}_JoiPlay.zip"))
+            else:
+                out_var.set(os.path.join(OUTPUT_DIR, f"{name}_JoiPlay"))
+
+        def _browse_out():
+            if mode_var.get() == "UTF-8 ZIP 包":
+                p = filedialog.asksaveasfilename(
+                    title="保存 JoiPlay 手机直玩 ZIP 包",
+                    defaultextension=".zip",
+                    initialfile=os.path.basename(out_var.get() or "game_JoiPlay.zip"),
+                    filetypes=[("UTF-8 ZIP 压缩包", "*.zip")],
+                    parent=self.root,
+                )
+            else:
+                p = filedialog.askdirectory(title="选择 JoiPlay 导出文件夹", parent=self.root)
+            if p:
+                out_var.set(p)
+
+        ttk.Button(o_row, text="浏览...", command=_browse_out).pack(side=tk.LEFT)
+        mode_cb.bind("<<ComboboxSelected>>", lambda _e: _refresh_default_out())
+
+        pbar = ttk.Progressbar(frm, variable=prog_var, maximum=100.0)
+        pbar.pack(fill=tk.X, pady=(6, 2))
+        ttk.Label(frm, textvariable=st_var, style="Sub.TLabel").pack(anchor="w")
+
+        def _inspect_now(*_args):
+            gdir = game_var.get().strip()
+            if not gdir or not os.path.isdir(gdir):
+                info_var.set("请选择有效的 PC 游戏目录。")
+                warn_var.set("")
+                return
+            rep = inspect_joiplay_game(gdir)
+            info_var.set(rep.summary)
+            if rep.required_plugins:
+                plugin_var.set("手机端需安装：" + " + ".join(rep.required_plugins) + f" · 入口：{rep.entry_hint}")
+            else:
+                plugin_var.set("当前引擎不兼容 JoiPlay。")
+            warn_var.set("；".join(rep.warnings))
+            dlg_state["title"] = os.path.basename(os.path.normpath(gdir))
+            dlg_state["plugins"] = list(rep.required_plugins)
+            dlg_state["entry_hint"] = rep.entry_hint
+            if not out_var.get().strip():
+                _refresh_default_out()
+            if not zh_var.get().strip():
+                cand = find_matching_translated_json(gdir, OUTPUT_DIR) if os.path.isdir(OUTPUT_DIR) else ""
+                if cand:
+                    zh_var.set(cand)
+
+        def _safe_ui(fn):
+            try:
+                if win.winfo_exists():
+                    win.after(0, fn)
+            except tk.TclError:
+                pass
+
+        def _unlock():
+            dlg_state["busy"] = False
+            self._set_busy(False)
+            btn_export.configure(state="normal")
+            btn_qr.configure(state="normal" if (dlg_state["last_zip"] and os.path.isfile(dlg_state["last_zip"])) else "disabled")
+            btn_stop.configure(state="disabled")
+
+        def _start_export():
+            if dlg_state["busy"]:
+                return
+            gdir = game_var.get().strip()
+            if not gdir or not os.path.isdir(gdir):
+                messagebox.showwarning("提示", "请先选择有效的 PC 游戏目录。", parent=self.root)
+                return
+            out_mode = "zip" if mode_var.get() == "UTF-8 ZIP 包" else "dir"
+            dst = out_var.get().strip()
+            if not dst:
+                _refresh_default_out()
+                dst = out_var.get().strip()
+            zh_p = zh_var.get().strip()
+            prof = "lossless" if profile_var.get() == "严格无损" else "mild"
+
+            cancel.clear()
+            dlg_state["busy"] = True
+            self._set_busy(True, "joiplay")
+            btn_export.configure(state="disabled")
+            btn_qr.configure(state="disabled")
+            btn_stop.configure(state="normal")
+            prog_var.set(0.0)
+            st_var.set("正在导出 JoiPlay 手机直玩包…")
+
+            def _worker():
+                try:
+                    res = export_for_joiplay(
+                        gdir,
+                        dst,
+                        output_mode=out_mode,
+                        zh_json_path=zh_p,
+                        strip_desktop_runtime=bool(strip_var.get()),
+                        compress_images=bool(compress_var.get()),
+                        compress_profile=prof,
+                        bundle_chinese_font=bool(font_var.get()),
+                        log_cb=self._log,
+                        progress_cb=lambda pct, msg: _safe_ui(lambda p=pct, m=msg: (prog_var.set(p), st_var.set(m))),
+                        cancel_event=cancel,
+                    )
+
+                    def _ok():
+                        if res.output_mode == "zip":
+                            dlg_state["last_zip"] = res.out_path
+                        dlg_state["plugins"] = res.required_plugins
+                        dlg_state["entry_hint"] = res.entry_hint
+                        _unlock()
+                        prog_var.set(100.0)
+                        sz_mb = res.final_bytes / (1024 * 1024)
+                        saved_img = res.image_stats.saved_bytes / (1024 * 1024)
+                        st_var.set(
+                            f"完成：{os.path.basename(res.out_path)}（{sz_mb:.1f} MB，"
+                            f"图片省 {saved_img:.1f} MB / 缓存命中 {res.image_stats.cache_hits}）"
+                        )
+                        self._log(f"[JoiPlay] 导出完成：{res.out_path}（{sz_mb:.1f} MB，文件 {res.files_written} 个）")
+
+                    _safe_ui(_ok)
+                except Exception as exc:
+                    err_s = str(exc) or type(exc).__name__
+                    self._log(f"[JoiPlay 导出失败] {err_s}")
+
+                    def _err():
+                        _unlock()
+                        if cancel.is_set():
+                            st_var.set("已取消")
+                            return
+                        st_var.set(f"失败：{err_s.splitlines()[0]}")
+                        messagebox.showerror("JoiPlay 导出失败", err_s, parent=self.root)
+
+                    _safe_ui(_err)
+
+            threading.Thread(target=_worker, daemon=True).start()
+
+        def _cancel():
+            if dlg_state["busy"]:
+                cancel.set()
+                st_var.set("正在取消，等待当前批次结束…")
+
+        btn_export = ttk.Button(btns, text="导出手机直玩包", style="Primary.TButton", command=_start_export)
+        btn_export.pack(side=tk.LEFT)
+        btn_qr = ttk.Button(
+            btns,
+            text="局域网扫码传手机",
+            style="Secondary.TButton",
+            state="disabled",
+            command=lambda: self._open_lan_qr_dialog(
+                dlg_state["last_zip"],
+                dlg_state["title"] or os.path.basename(dlg_state["last_zip"]),
+                dlg_state["plugins"],
+                dlg_state["entry_hint"],
+            ),
+        )
+        btn_qr.pack(side=tk.LEFT, padx=(8, 0))
+        ttk.Button(btns, text="获取 JoiPlay（官方）", command=self._show_joiplay_official_dialog).pack(side=tk.LEFT, padx=(8, 0))
+        btn_stop = ttk.Button(btns, text="取消任务", command=_cancel, state="disabled")
+        btn_stop.pack(side=tk.RIGHT)
+        ttk.Button(btns, text="定位输出", command=lambda: _open_path(os.path.dirname(out_var.get()) or OUTPUT_DIR)).pack(side=tk.RIGHT, padx=6)
+        if game_var.get().strip():
+            _inspect_now()
 
 
     def _open_rpgm_save_editor_dialog(self):

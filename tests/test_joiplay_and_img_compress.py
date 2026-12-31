@@ -409,6 +409,46 @@ class TestJoiPlayExport(unittest.TestCase):
         finally:
             srv.stop()
 
+    def test_lan_ipv4_ranking_prefers_real_wlan_over_tun_vmware_tailscale(self):
+        zh_ipconfig = (
+            "未知适配器 ProxyTun:\n"
+            "   IPv4 地址 . . . . . . . . . . . . : 198.18.0.1\n"
+            "   默认网关. . . . . . . . . . . . . : 198.18.0.2\n"
+            "\n"
+            "未知适配器 Tailscale:\n"
+            "   自动配置 IPv4 地址  . . . . . . . : 169.254.83.107\n"
+            "   默认网关. . . . . . . . . . . . . : \n"
+            "\n"
+            "无线局域网适配器 WLAN:\n"
+            "   IPv4 地址 . . . . . . . . . . . . : 192.168.0.210(首选)\n"
+            "   默认网关. . . . . . . . . . . . . : 192.168.0.1\n"
+            "\n"
+            "以太网适配器 VMware Network Adapter VMnet1:\n"
+            "   IPv4 地址 . . . . . . . . . . . . : 192.168.116.1\n"
+            "   默认网关. . . . . . . . . . . . . : \n"
+        )
+        parsed = joiplay_export._parse_windows_ipconfig(zh_ipconfig)
+        self.assertEqual(len(parsed), 4)
+        ranked = sorted(parsed, key=lambda x: -joiplay_export._score_lan_ipv4(x[1], x[0], x[2]))
+        self.assertEqual(ranked[0][1], "192.168.0.210")
+
+        en_ipconfig = (
+            "Ethernet adapter vEthernet (WSL):\n"
+            "   IPv4 Address. . . . . . . . . . . : 172.24.16.1\n"
+            "   Default Gateway . . . . . . . . . : \n"
+            "\n"
+            "Unknown adapter WireGuard:\n"
+            "   IPv4 Address. . . . . . . . . . . : 100.64.0.5\n"
+            "   Default Gateway . . . . . . . . . : \n"
+            "\n"
+            "Ethernet adapter Ethernet:\n"
+            "   IPv4 Address. . . . . . . . . . . : 10.0.0.18\n"
+            "   Default Gateway . . . . . . . . . : 10.0.0.1\n"
+        )
+        parsed_en = joiplay_export._parse_windows_ipconfig(en_ipconfig)
+        ranked_en = sorted(parsed_en, key=lambda x: -joiplay_export._score_lan_ipv4(x[1], x[0], x[2]))
+        self.assertEqual(ranked_en[0][1], "10.0.0.18")
+
 
 if __name__ == "__main__":
     unittest.main()

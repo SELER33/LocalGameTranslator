@@ -111,6 +111,7 @@ from .joiplay_export import (
     LanShareServer,
     export_for_joiplay,
     inspect_joiplay_game,
+    list_lan_ipv4_candidates,
 )
 from .pure_qr import draw_qr_on_canvas
 from .win_to_apk import (
@@ -3511,6 +3512,7 @@ class TranslatorApp:
         if not zip_path or not os.path.isfile(zip_path):
             messagebox.showwarning("提示", "请先导出 UTF-8 ZIP 手机直玩包，再开启局域网扫码传输。", parent=self.root)
             return
+        candidates = list_lan_ipv4_candidates()
         try:
             srv = LanShareServer(
                 zip_path,
@@ -3518,6 +3520,7 @@ class TranslatorApp:
                 required_plugins=plugins,
                 entry_hint=entry_hint,
             )
+            srv.lan_ip = candidates[0][0]
             share_url = srv.start()
         except Exception as exc:
             messagebox.showerror("启动传输失败", str(exc), parent=self.root)
@@ -3530,22 +3533,55 @@ class TranslatorApp:
         frm = ttk.Frame(win, padding=16)
         frm.pack(fill=tk.BOTH, expand=True)
 
-        ttk.Label(frm, text=f"手机与电脑连接同一 Wi-Fi 后，扫码即可下载：{os.path.basename(zip_path)}", wraplength=420).pack(anchor="w")
+        ttk.Label(frm, text=f"手机与电脑连接同一 Wi-Fi 后，扫码即可下载：{os.path.basename(zip_path)}", wraplength=440).pack(anchor="w")
+
+        ip_options = [f"{ip}  ({lbl})" for ip, lbl in candidates]
+        ip_var = tk.StringVar(value=ip_options[0])
+        ip_row = ttk.Frame(frm)
+        ip_row.pack(fill=tk.X, pady=(8, 0))
+        ttk.Label(ip_row, text="网卡地址", width=8).pack(side=tk.LEFT)
+        ip_cb = ttk.Combobox(ip_row, textvariable=ip_var, values=ip_options, state="readonly")
+        ip_cb.pack(side=tk.LEFT, fill=tk.X, expand=True)
+
         canvas = tk.Canvas(frm, bg="#FFFFFF", highlightthickness=0)
         canvas.pack(pady=12)
-        try:
-            draw_qr_on_canvas(canvas, share_url, scale=5, border=4, fg="#111111", bg="#FFFFFF")
-        except Exception as exc:
-            ttk.Label(frm, text=f"二维码生成失败：{exc}", style="Warn.TLabel").pack()
+        url_var = tk.StringVar(value=share_url)
+        qr_err_var = tk.StringVar(value="")
 
-        url_lbl = ttk.Label(frm, text=share_url, style="Sub.TLabel", wraplength=440)
-        url_lbl.pack(anchor="w", pady=(0, 8))
+        def _render_qr(url_text: str):
+            try:
+                draw_qr_on_canvas(canvas, url_text, scale=5, border=4, fg="#111111", bg="#FFFFFF")
+                qr_err_var.set("")
+            except Exception as exc:
+                qr_err_var.set(f"二维码生成失败：{exc}")
+
+        _render_qr(share_url)
+        ttk.Label(frm, textvariable=qr_err_var, style="Warn.TLabel").pack(anchor="w")
+
+        ttk.Label(frm, textvariable=url_var, style="Sub.TLabel", wraplength=440).pack(anchor="w", pady=(0, 4))
         st_var = tk.StringVar(value=f"文件大小：{os.path.getsize(zip_path) / (1024 * 1024):.1f} MB · 支持断点续传 · 仅当前随机路径有效")
-        ttk.Label(frm, textvariable=st_var, style="Sub.TLabel").pack(anchor="w", pady=(0, 10))
+        ttk.Label(frm, textvariable=st_var, style="Sub.TLabel").pack(anchor="w", pady=(0, 4))
+        ttk.Label(
+            frm,
+            text="提示：请确保手机与电脑在同一局域网；若仍拒绝连接，请切换上方网卡 IP，并在 Windows 防火墙允许本程序入站访问。",
+            style="Sub.TLabel",
+            wraplength=440,
+        ).pack(anchor="w", pady=(0, 10))
+
+        def _on_ip_change(_event=None):
+            idx = ip_cb.current()
+            if 0 <= idx < len(candidates):
+                srv.lan_ip = candidates[idx][0]
+                new_url = srv.url
+                url_var.set(new_url)
+                _render_qr(new_url)
+                st_var.set(f"已切换网卡地址：{srv.lan_ip}（请重新扫码或复制链接）")
+
+        ip_cb.bind("<<ComboboxSelected>>", _on_ip_change)
 
         def _copy_url():
             self.root.clipboard_clear()
-            self.root.clipboard_append(share_url)
+            self.root.clipboard_append(url_var.get())
             st_var.set("已复制局域网下载链接到剪贴板。")
 
         def _close():
@@ -3560,7 +3596,7 @@ class TranslatorApp:
         ttk.Button(btns, text="复制链接", style="Secondary.TButton", command=_copy_url).pack(side=tk.LEFT)
         ttk.Button(btns, text="停止并关闭", style="Danger.TButton", command=_close).pack(side=tk.RIGHT)
         win.protocol("WM_DELETE_WINDOW", _close)
-        self._fit_dialog_window(win, min_w=420, min_h=440)
+        self._fit_dialog_window(win, min_w=460, min_h=500)
 
     def _open_joiplay_export_dialog(self):
         if self.is_busy:

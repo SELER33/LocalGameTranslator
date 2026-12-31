@@ -4,12 +4,15 @@ from __future__ import annotations
 
 import hashlib
 import html
+import ipaddress
 import json
 import os
 import re
 import secrets
 import shutil
 import socket
+import subprocess
+import sys
 import threading
 import time
 import zipfile
@@ -750,22 +753,158 @@ def export_for_joiplay(
     )
 
 
-def _detect_lan_ipv4() -> str:
+_IPV4_RE = re.compile(r"\b(\d{1,3}(?:\.\d{1,3}){3})\b")
+_FAKE_IP_NET = ipaddress.IPv4Network("198.18.0.0/15")
+_APIPA_NET = ipaddress.IPv4Network("169.254.0.0/16")
+_CGNAT_NET = ipaddress.IPv4Network("100.64.0.0/10")
+_RFC1918_192 = ipaddress.IPv4Network("192.168.0.0/16")
+_RFC1918_10 = ipaddress.IPv4Network("10.0.0.0/8")
+_RFC1918_172 = ipaddress.IPv4Network("172.16.0.0/12")
+_VIRTUAL_ADAPTER_KEYS = (
+    "vmware", "vmnet", "virtualbox", "vbox", "vethernet", "hyper-v",
+    "wsl", "docker", "tailscale", "zerotier", "wireguard", "wintun",
+    "clash", "mihomo", "sing-box", "sstap", "tap-", "tun", "vpn",
+    "bluetooth", "蓝牙", "loopback", "npcap",
+    "未知适配器", "unknown adapter", "本地连接*", "local area connection*",
+)
+
+
+def _parse_windows_ipconfig(text: str) -> List[Tuple[str, str, bool]]:
+    """解析中英文 ipconfig 输出为 [(网卡名, IPv4, 是否有默认网关), ...]。"""
+    results: List[Tuple[str, str, bool]] = []
+    cur_name = ""
+    cur_ips: List[str] = []
+    cur_has_gw = False
+    in_gw = False
+
+    def _flush() -> None:
+        if cur_name and cur_ips:
+            for ip in cur_ips:
+                results.append((cur_name, ip, cur_has_gw))
+
+    for raw_line in text.splitlines():
+        line = raw_line.rstrip()
+        if not line:
+            in_gw = False
+            continue
+        if not line[0].isspace() and line.endswith(":"):
+            _flush()
+            cur_name = line[:-1].strip()
+            cur_ips = []
+            cur_has_gw = False
+            in_gw = False
+            continue
+        if not cur_name:
+            continue
+        low = line.lower()
+        if "ipv4" in low and ":" in line:
+            in_gw = False
+            after = line.split(":", 1)[1]
+            m = _IPV4_RE.search(after)
+            if m:
+                cur_ips.append(m.group(1))
+        elif ("默认网关" in line or "default gateway" in low) and ":" in line:
+            in_gw = True
+            after = line.split(":", 1)[1].strip()
+            if _IPV4_RE.search(after) or ":" in after:
+                cur_has_gw = True
+        elif in_gw and line.startswith("   ") and ":" not in line[:10]:
+            if _IPV4_RE.search(line) or "::" in line:
+                cur_has_gw = True
+        else:
+            in_gw = False
+    _flush()
+    return results
+
+
+def _score_lan_ipv4(ip: str, adapter_name: str = "", has_gateway: bool = False) -> int:
+    """对候选 IPv4 打分：优先真实物理局域网（Wi-Fi/以太网 + 有默认网关），压低代理 TUN/虚拟机/Tailscale。"""
+    try:
+        addr = ipaddress.IPv4Address(ip)
+    except ipaddress.AddressValueError:
+        return -10000
+    if addr.is_loopback or addr.is_unspecified or addr.is_multicast:
+        return -10000
+
+    score = 0
+    if addr in _FAKE_IP_NET or addr in _APIPA_NET:
+        score -= 1000
+    elif addr in _CGNAT_NET:
+        score -= 800
+    elif addr in _RFC1918_192:
+        score += 120
+        if ip.endswith(".1"):
+            score -= 20
+    elif addr in _RFC1918_10:
+        score += 90
+    elif addr in _RFC1918_172:
+        score += 80
+
+    if has_gateway:
+        score += 200
+
+    low_name = (adapter_name or "").lower()
+    if any(k in low_name for k in _VIRTUAL_ADAPTER_KEYS):
+        score -= 500
+    elif any(k in low_name for k in ("wlan", "wi-fi", "wifi", "无线局域网")):
+        score += 100
+    elif any(k in low_name for k in ("ethernet", "以太网")):
+        score += 90
+    return score
+
+
+def list_lan_ipv4_candidates() -> List[Tuple[str, str]]:
+    """枚举并按优先级排序本机可用局域网 IPv4 地址：[(ip, 网卡标签), ...]。"""
+    best_by_ip: Dict[str, Tuple[int, str]] = {}
+
+    def _register(ip: str, label: str, has_gw: bool) -> None:
+        sc = _score_lan_ipv4(ip, label, has_gw)
+        if sc <= -10000:
+            return
+        prev = best_by_ip.get(ip)
+        if prev is None or sc > prev[0]:
+            best_by_ip[ip] = (sc, label or "网络适配器")
+
+    if sys.platform == "win32":
+        try:
+            kwargs: dict = {}
+            kwargs["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)
+            si = subprocess.STARTUPINFO()
+            si.dwFlags |= subprocess.STARTF_USESHOWWINDOW
+            si.wShowWindow = 0
+            kwargs["startupinfo"] = si
+            proc = subprocess.run(["ipconfig"], capture_output=True, timeout=5, **kwargs)
+            txt = proc.stdout.decode("gbk", errors="replace") if proc.stdout else ""
+            for ad_name, ip, has_gw in _parse_windows_ipconfig(txt):
+                _register(ip, ad_name, has_gw)
+        except Exception:
+            pass
+
     try:
         with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
             s.connect(("10.255.255.255", 1))
             ip = s.getsockname()[0]
-            if ip and not ip.startswith("127."):
-                return ip
+            if ip and not ip.startswith("127.") and ip not in best_by_ip:
+                _register(ip, "默认路由", False)
     except OSError:
         pass
+
     try:
-        ip = socket.gethostbyname(socket.gethostname())
-        if ip:
-            return ip
+        _host, _aliases, addrs = socket.gethostbyname_ex(socket.gethostname())
+        for ip in addrs:
+            if ip and not ip.startswith("127.") and ip not in best_by_ip:
+                _register(ip, "本机网卡", False)
     except OSError:
         pass
-    return "127.0.0.1"
+
+    if not best_by_ip:
+        return [("127.0.0.1", "本地回环")]
+    ordered = sorted(best_by_ip.items(), key=lambda kv: (-kv[1][0], kv[0]))
+    return [(ip, meta[1]) for ip, meta in ordered]
+
+
+def _detect_lan_ipv4() -> str:
+    return list_lan_ipv4_candidates()[0][0]
 
 
 class LanShareServer:

@@ -214,6 +214,11 @@ class TestJoiPlayExport(unittest.TestCase):
             f.write(b"Y" * 4096)
         with open(os.path.join(g, "Demo.exe"), "wb") as f:
             f.write(b"MZ" * 2048)
+        os.makedirs(os.path.join(g, "game", "cache"), exist_ok=True)
+        with open(os.path.join(g, "game", "cache", "bytecode-39.rpyb"), "wb") as f:
+            f.write(b"CACHE" * 16)
+        with open(os.path.join(g, "game", "z_zh_patch.rpyc"), "wb") as f:
+            f.write(b"OLD_RPYC")
         return g
 
     def test_inspect_supported_and_unsupported_engines(self):
@@ -309,9 +314,11 @@ class TestJoiPlayExport(unittest.TestCase):
 
         with zipfile.ZipFile(out_zip, "r") as zf:
             names = zf.namelist()
-            self.assertNotIn("Demo.exe", names)
+            self.assertIn("Demo.exe", names)  # 保留根目录 .exe 供 JoiPlay 添加入口
             self.assertFalse(any("py3-windows" in n for n in names))
             self.assertFalse(any("py3-linux" in n for n in names))
+            self.assertFalse(any(n.startswith("game/cache/") for n in names))
+            self.assertNotIn("game/z_zh_patch.rpyc", names)
             self.assertIn("game/fonts/lgt_zh_font.ttf", names)
             self.assertIn("game/zh_patch.json", names)
             self.assertIn("game/z_zh_patch.rpy", names)
@@ -328,6 +335,44 @@ class TestJoiPlayExport(unittest.TestCase):
         # 原 PC 目录未被改动
         self.assertFalse(os.path.exists(os.path.join(g, "game", "zh_patch.json")))
         self.assertFalse(os.path.exists(os.path.join(g, "game", "fonts", "lgt_zh_font.ttf")))
+
+    def test_inspect_and_export_nested_double_wrapped_renpy_dir(self):
+        outer = os.path.join(self.tmp, "OuterWrap")
+        inner = os.path.join(outer, "InnerGame")
+        os.makedirs(os.path.join(inner, "renpy"))
+        os.makedirs(os.path.join(inner, "game"))
+        os.makedirs(os.path.join(inner, "lib", "py3-windows-x86_64"))
+        with open(os.path.join(inner, "renpy", "vc_version.py"), "w", encoding="utf-8") as f:
+            f.write("version_tuple = (8, 3, 4, 0)\n")
+        with open(os.path.join(inner, "game", "script.rpy"), "w", encoding="utf-8") as f:
+            f.write('label start:\n    "Hi"\n')
+        with open(os.path.join(inner, "InnerGame.exe"), "wb") as f:
+            f.write(b"MZ" * 1024)
+
+        rep_outer = joiplay_export.inspect_joiplay_game(outer)
+        self.assertTrue(rep_outer.supported)
+        self.assertEqual(rep_outer.engine, "renpy")
+        self.assertEqual(os.path.normcase(rep_outer.game_dir), os.path.normcase(os.path.abspath(inner)))
+
+        rep_sub = joiplay_export.inspect_joiplay_game(os.path.join(inner, "game"))
+        self.assertTrue(rep_sub.supported)
+        self.assertEqual(os.path.normcase(rep_sub.game_dir), os.path.normcase(os.path.abspath(inner)))
+
+        out_zip = os.path.join(self.tmp, "nested_out.zip")
+        joiplay_export.export_for_joiplay(
+            outer,
+            out_zip,
+            output_mode="zip",
+            strip_desktop_runtime=True,
+            compress_images=False,
+            bundle_chinese_font=False,
+            allow_tool_download=False,
+        )
+        with zipfile.ZipFile(out_zip, "r") as zf:
+            names = zf.namelist()
+            self.assertIn("game/script.rpy", names)
+            self.assertIn("InnerGame.exe", names)
+            self.assertFalse(any(n.startswith("InnerGame/") for n in names))
 
     def test_lan_share_server_html_range_and_token_isolation(self):
         zp = os.path.join(self.tmp, "share.zip")

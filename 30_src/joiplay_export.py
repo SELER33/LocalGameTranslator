@@ -200,9 +200,9 @@ def _is_stripped_rel(rel: str, engine: str) -> bool:
             plat = parts[1]
             if any(plat.startswith(p) for p in ("py2-windows", "py3-windows", "py2-linux", "py3-linux", "py2-darwin", "py3-darwin", "py2-mac", "py3-mac", "windows-", "linux-", "darwin-", "mac-")):
                 return True
-        if len(parts) == 1 and base.endswith((".sh", ".exe", ".dll")):
+        if len(parts) == 1 and base.endswith((".sh", ".dll")):
             return True
-        if low.startswith(("update/", "log.txt", "traceback.txt", "errors.txt")):
+        if low.startswith(("update/", "game/cache/", "log.txt", "traceback.txt", "errors.txt")):
             return True
     elif engine in ("rpgm_mv", "rpgm_mz"):
         if parts[0] in _NWJS_RUNTIME_DIRS:
@@ -308,6 +308,20 @@ def inspect_joiplay_game(game_dir: str) -> JoiPlayInspectReport:
         )
 
     engine, label, plugins, entry_hint, supported = _detect_joiplay_engine(base)
+    if not supported:
+        from .extractor import _iter_nearby_game_dirs
+
+        fallback_hit = None
+        for cand in _iter_nearby_game_dirs(base):
+            c_eng, c_lbl, c_plugins, c_hint, c_ok = _detect_joiplay_engine(cand)
+            if c_ok:
+                base = cand
+                engine, label, plugins, entry_hint, supported = c_eng, c_lbl, c_plugins, c_hint, c_ok
+                break
+            if fallback_hit is None and c_lbl and c_lbl != "未识别或暂不支持的引擎":
+                fallback_hit = (cand, c_eng, c_lbl, c_plugins, c_hint, c_ok)
+        if not supported and label == "未识别或暂不支持的引擎" and fallback_hit is not None:
+            base, engine, label, plugins, entry_hint, supported = fallback_hit
     rep = JoiPlayInspectReport(
         game_dir=base,
         supported=supported,
@@ -545,7 +559,7 @@ def export_for_joiplay(
     if output_mode not in ("zip", "dir"):
         raise ValueError(f"不支持的导出模式: {output_mode}")
 
-    base = os.path.abspath(game_dir)
+    base = os.path.abspath(report.game_dir)
     engine = report.engine
     zh_map: Dict[str, str] = {}
     if zh_json_path and os.path.isfile(zh_json_path):
@@ -673,6 +687,9 @@ def export_for_joiplay(
 
     # 剔除将被 memory_entries 覆盖的原始路径，避免重复项
     mem_lower = {k.replace("\\", "/").lower() for k in memory_entries}
+    if engine == "renpy" and "game/z_zh_patch.rpy" in mem_lower:
+        # 剔除旧的 PC 端编译字节码，确保 JoiPlay 重新编译最新补丁脚本
+        mem_lower.add("game/z_zh_patch.rpyc")
     final_file_entries = [
         (rel, file_source_map[rel])
         for rel, _orig in collected_files

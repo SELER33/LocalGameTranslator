@@ -1,6 +1,3 @@
-- 新增 **JoiPlay 手机直玩导出与局域网扫码直传**（`30_src/joiplay_export.py`、`30_src/pure_qr.py`）：
-  - 支持 **Ren'Py（细分 7.x / 8.0–8.3 / 8.4+）、RPG Maker XP / VX / VX Ace / MV / MZ、TyranoBuilder、Twine / HTML5** 兼容体检，自动提示所需手机端插件并拦截不兼容引擎，突破单 APK 2 GB 体积上限。
-  - 一键导出精简手机直玩包（UTF-8 标准 ZIP64 或文件夹，原 PC 目录严格只读）：自动剔除桌面端冗余运行库、合入中文补丁与 `LXGWNeoXiHeiPlus.ttf` 防缺字字体（Ren'Py 自动改写为相对路径），并附带导入说明与 JoiPlay 官方渠道引导（绝不内置或镜像第三方 APK）。
-  - 内置纯 Python 局域网临时直传服务与零依赖二维码生成：随机令牌路径、支持 HTTP `Range` 断点续传，关闭弹窗自动停服。
-- 新增 **开源轻度图片压缩与持久化缓存**（`30_src/img_compress.py`）：通过 **33Turbo** 按需缓存并双重 SHA-256 强校验 Apache-2.0 / MIT 许可的 **`rimage v0.14.0`**（支持 PNG / JPG / WebP 同格式压缩，不改扩展名与尺寸，提供「轻度高画质 / 严格无损」两档，离线时 PNG 自动回退纯 Python 无损优化）；按源图 SHA-256 持久化缓存压缩结果与 `.keep` 标记，多次导出直接命中缓存零重复计算。
-- 统一规范界面、命令行与文档中的引擎支持表述，补齐 JoiPlay 导出、二维码、图片压缩缓存及 CI 离线隔离（`LGT_NO_RIMAGE_DOWNLOAD=1`），共 `191` 项离线单元测试全部通过。
+- 修复 **JoiPlay 导出器识别双层嵌套目录失败** 问题（`30_src/joiplay_export.py`）：`inspect_joiplay_game()` 复用邻近目录探测逻辑，自动穿透同名双层解压目录（或从 `game/` / `www/` 子目录回溯至游戏根目录），并以真实内层根目录导出，避免压缩包内额外嵌套。
+- 优化 **Ren'Py 导出至 JoiPlay 的启动与补丁兼容性**：保留根目录 `.exe` 入口供 JoiPlay 选包识别；自动剔除 PC 端 `game/cache/` 缓存，并在更新或归一化 `game/z_zh_patch.rpy` 字体路径时同步移除旧的 `game/z_zh_patch.rpyc`，避免加载过期字节码。
+- 补齐嵌套目录与子目录回溯导出回归测试（共 `192` 项离线单元测试全部通过）。

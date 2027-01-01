@@ -4,16 +4,19 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import collections
 import dataclasses
+import gc
 import hashlib
 import json
 import os
 import random
 import re
+import shutil
 import sys
 import threading
 import time
-from typing import Callable, Dict, List, Tuple
+from typing import Callable, Dict, List, Set, Tuple
 
 import httpx
 
@@ -179,10 +182,11 @@ def write_checkpoint_header(path: str, model_name: str) -> None:
         f.write(json.dumps({"_meta": {"model": model_name}}, ensure_ascii=False) + "\n")
 
 
-def load_checkpoint(path: str) -> Dict[str, str]:
+def load_checkpoint_with_stats(path: str) -> Tuple[Dict[str, str], int]:
     done: Dict[str, str] = {}
+    valid_lines = 0
     if not os.path.isfile(path):
-        return done
+        return done, valid_lines
     with open(path, "r", encoding="utf-8") as f:
         for line in f:
             line = line.strip()
@@ -193,10 +197,216 @@ def load_checkpoint(path: str) -> Dict[str, str]:
                 h = rec.get("h")
                 v = rec.get("v")
                 if isinstance(h, str) and isinstance(v, str):
+                    valid_lines += 1
                     done[h] = v
             except Exception:
                 continue
+    return done, valid_lines
+
+
+def load_checkpoint(path: str) -> Dict[str, str]:
+    done, _ = load_checkpoint_with_stats(path)
     return done
+
+
+def compact_checkpoint(path: str, done_map: Dict[str, str], model_name: str = "") -> bool:
+    if not path:
+        return False
+    parent = os.path.dirname(path)
+    if parent:
+        os.makedirs(parent, exist_ok=True)
+    tmp_path = path + ".compact.tmp"
+    try:
+        with open(tmp_path, "w", encoding="utf-8") as f:
+            if model_name:
+                f.write(json.dumps({"_meta": {"model": model_name}}, ensure_ascii=False) + "\n")
+            for h, v in done_map.items():
+                if isinstance(h, str) and isinstance(v, str):
+                    f.write(json.dumps({"h": h, "v": v}, ensure_ascii=False) + "\n")
+            f.flush()
+            try:
+                os.fsync(f.fileno())
+            except OSError:
+                pass
+        os.replace(tmp_path, path)
+        return True
+    except OSError:
+        try:
+            if os.path.isfile(tmp_path):
+                os.remove(tmp_path)
+        except OSError:
+            pass
+        return False
+
+
+def seed_done_map_from_json(
+    json_path: str,
+    done_map: Dict[str, str],
+    valid_hashes: Set[str] | None = None,
+    ckpt_path: str | None = None,
+) -> int:
+    if not json_path or not os.path.isfile(json_path):
+        return 0
+    try:
+        with open(json_path, "r", encoding="utf-8-sig") as f:
+            obj = json.load(f)
+    except Exception:
+        return 0
+    if not isinstance(obj, dict):
+        return 0
+    added_pairs: List[Tuple[str, str]] = []
+    for k, v in obj.items():
+        if not isinstance(k, str) or not isinstance(v, str):
+            continue
+        if not v.strip() or v == k:
+            continue
+        h = text_hash(k)
+        if valid_hashes is not None and h not in valid_hashes:
+            continue
+        if h not in done_map:
+            done_map[h] = v
+            added_pairs.append((h, v))
+    if ckpt_path and added_pairs:
+        parent = os.path.dirname(ckpt_path)
+        if parent:
+            os.makedirs(parent, exist_ok=True)
+        try:
+            with open(ckpt_path, "a", encoding="utf-8") as fp:
+                for h, v in added_pairs:
+                    fp.write(json.dumps({"h": h, "v": v}, ensure_ascii=False) + "\n")
+                fp.flush()
+                try:
+                    os.fsync(fp.fileno())
+                except OSError:
+                    pass
+        except OSError:
+            pass
+    return len(added_pairs)
+
+
+def find_compatible_previous_outputs(
+    out_dir: str,
+    logs_dir: str,
+    stem_prefix: str,
+    exclude_path: str,
+    active_model: str,
+) -> List[str]:
+    if not out_dir or not os.path.isdir(out_dir) or not stem_prefix or not active_model:
+        return []
+    excl_norm = os.path.normcase(os.path.abspath(exclude_path)) if exclude_path else ""
+    prefix_low = (stem_prefix + "_").lower()
+    active_low = active_model.strip().lower()
+    candidates: List[Tuple[float, str]] = []
+    try:
+        names = os.listdir(out_dir)
+    except OSError:
+        return []
+    for fn in names:
+        low = fn.lower()
+        if not low.endswith(".zh.json") or not low.startswith(prefix_low):
+            continue
+        full = os.path.abspath(os.path.join(out_dir, fn))
+        if excl_norm and os.path.normcase(full) == excl_norm:
+            continue
+        if not os.path.isfile(full):
+            continue
+        base_stem = fn[:-len(".zh.json")]
+        rep_path = os.path.join(logs_dir, f"{base_stem}_report.json") if logs_dir else ""
+        if not rep_path or not os.path.isfile(rep_path):
+            continue
+        try:
+            with open(rep_path, "r", encoding="utf-8") as rf:
+                rep = json.load(rf)
+        except Exception:
+            continue
+        rep_model = str(rep.get("model") or "").strip().lower()
+        if rep_model and rep_model == active_low:
+            try:
+                mtime = os.path.getmtime(full)
+            except OSError:
+                mtime = 0.0
+            candidates.append((mtime, full))
+    candidates.sort(key=lambda it: it[0], reverse=True)
+    return [p for _, p in candidates]
+
+
+def write_dict_json_streaming(
+    out_path: str,
+    keys: List[str],
+    data: Dict[str, str],
+    translate_set: Set[int],
+    done_map: Dict[str, str],
+    glossary: Glossary,
+    backup_existing: bool = False,
+) -> int:
+    parent = os.path.dirname(out_path)
+    if parent:
+        os.makedirs(parent, exist_ok=True)
+    tmp_out = out_path + ".tmp"
+    changed = 0
+    total = len(keys)
+    with open(tmp_out, "w", encoding="utf-8") as f:
+        if total == 0:
+            f.write("{}")
+        else:
+            f.write("{\n")
+            for i, k in enumerate(keys):
+                if i not in translate_set:
+                    v = data[k]
+                else:
+                    ex = glossary.match_exact(k)
+                    if ex is not None:
+                        v = ex
+                    else:
+                        v = done_map.get(text_hash(k), data[k])
+                    if v != k:
+                        changed += 1
+                comma = ",\n" if i + 1 < total else "\n"
+                f.write(f"  {json.dumps(k, ensure_ascii=False)}: {json.dumps(v, ensure_ascii=False)}{comma}")
+            f.write("}")
+        f.flush()
+        try:
+            os.fsync(f.fileno())
+        except OSError:
+            pass
+    if backup_existing and os.path.isfile(out_path):
+        try:
+            if os.path.getsize(out_path) <= 128 * 1024 * 1024:
+                shutil.copy2(out_path, out_path + ".last.bak")
+        except OSError:
+            pass
+    os.replace(tmp_out, out_path)
+    return changed
+
+
+def sample_translated_pairs(
+    keys: List[str],
+    data: Dict[str, str],
+    translate_set: Set[int],
+    done_map: Dict[str, str],
+    glossary: Glossary,
+    k: int = 60,
+    seed: int = 7,
+) -> List[Tuple[str, str]]:
+    if k <= 0:
+        return []
+    rng = random.Random(seed)
+    reservoir: List[Tuple[str, str]] = []
+    seen = 0
+    for i in sorted(translate_set):
+        src = keys[i]
+        ex = glossary.match_exact(src)
+        v = ex if ex is not None else done_map.get(text_hash(src), data[src])
+        if v == src:
+            continue
+        seen += 1
+        if len(reservoir) < k:
+            reservoir.append((src, v))
+        else:
+            j = rng.randrange(seen)
+            if j < k:
+                reservoir[j] = (src, v)
+    return reservoir
 
 
 def mask_placeholders(s: str) -> Tuple[str, List[str]]:
@@ -299,17 +509,65 @@ def load_speaker_metadata(src_json_path: str) -> Dict[str, str]:
     return out
 
 
+class LazyContextMap:
+    """低内存延迟切片上下文映射：仅存整数位置与可选说话人，按需切片前文。"""
+
+    def __init__(
+        self,
+        keys: List[str],
+        to_translate_indices: List[int],
+        window_size: int,
+        positions: Dict[str, Tuple[int, str | None]],
+    ):
+        self._keys = keys
+        self._indices = to_translate_indices
+        self._window = max(0, min(5, int(window_size)))
+        self._positions = positions
+
+    def __len__(self) -> int:
+        return len(self._positions)
+
+    def __contains__(self, key: object) -> bool:
+        return key in self._positions
+
+    def __getitem__(self, h: str) -> Tuple[List[str], str | None]:
+        pos, spk = self._positions[h]
+        if self._window <= 0 or pos <= 0:
+            return [], spk
+        start = max(0, pos - self._window)
+        prev_lines = [self._keys[self._indices[j]].strip() for j in range(start, pos)]
+        return [ln for ln in prev_lines if ln], spk
+
+    def get(self, h: str, default=None):
+        if h not in self._positions:
+            return default
+        return self[h]
+
+
 def build_context_map(
     keys: List[str],
     to_translate_indices: List[int],
     speaker_meta: Dict[str, str] | None = None,
     window_size: int = 2,
-) -> Dict[str, Tuple[List[str], str | None]]:
+):
     w = max(0, min(5, int(window_size)))
     s_meta = speaker_meta or {}
+    if len(to_translate_indices) > 10_000:
+        positions: Dict[str, Tuple[int, str | None]] = {}
+        last_speaker: str | None = None
+        for pos, idx in enumerate(to_translate_indices):
+            src = keys[idx]
+            spk = s_meta.get(src) or extract_speaker_hint(src)
+            if spk:
+                last_speaker = spk
+            h = text_hash(src)
+            if h not in positions:
+                positions[h] = (pos, spk or last_speaker)
+        return LazyContextMap(keys, to_translate_indices, w, positions)
+
     ctx_map: Dict[str, Tuple[List[str], str | None]] = {}
     recent: List[str] = []
-    last_speaker: str | None = None
+    last_speaker = None
 
     for idx in to_translate_indices:
         src = keys[idx]
@@ -326,6 +584,141 @@ def build_context_map(
             if len(recent) > max(w, 2) + 2:
                 recent = recent[-(max(w, 2) + 2) :]
     return ctx_map
+
+
+_TRANSIENT_ERR_TOKENS = (
+    "Timeout",
+    "ConnectError",
+    "ConnectTimeout",
+    "ReadTimeout",
+    "PoolTimeout",
+    "RemoteProtocolError",
+    "ReadError",
+    "WriteError",
+    ":429",
+    ":500",
+    ":502",
+    ":503",
+    ":504",
+    ":529",
+)
+
+
+def _is_transient_transport_error(reason: str) -> Tuple[bool, bool]:
+    r = reason or ""
+    if not r:
+        return False, False
+    is_rate_limit = (":429" in r) or (":529" in r)
+    if is_rate_limit:
+        return True, True
+    for tok in _TRANSIENT_ERR_TOKENS:
+        if tok in r:
+            return True, False
+    return False, False
+
+
+class _KVTokenBudgetGate:
+    """无死锁 KV 显存令牌预算门控：避免并发长句同时打爆显存。"""
+
+    def __init__(self, max_tokens: int, max_long_concurrent: int = 0):
+        self._max_tokens = max(512, int(max_tokens))
+        self._max_long = max(0, int(max_long_concurrent))
+        self._inflight_tokens = 0
+        self._inflight_long = 0
+        self._cond = asyncio.Condition()
+
+    def reconfigure(self, max_tokens: int, max_long_concurrent: int = 0) -> None:
+        self._max_tokens = max(512, int(max_tokens))
+        self._max_long = max(0, int(max_long_concurrent))
+
+    async def acquire(
+        self,
+        est_tokens: int,
+        is_long: bool = False,
+        cancel_event: threading.Event | None = None,
+    ) -> Tuple[bool, int]:
+        need = max(64, int(est_tokens))
+        async with self._cond:
+            while True:
+                if cancel_event is not None and cancel_event.is_set():
+                    return False, 0
+                tok_ok = (self._inflight_tokens == 0) or (self._inflight_tokens + need <= self._max_tokens)
+                long_ok = (not is_long) or (self._max_long <= 0) or (self._inflight_long == 0) or (self._inflight_long < self._max_long)
+                if tok_ok and long_ok:
+                    self._inflight_tokens += need
+                    if is_long:
+                        self._inflight_long += 1
+                    return True, need
+                try:
+                    await asyncio.wait_for(self._cond.wait(), timeout=0.5)
+                except asyncio.TimeoutError:
+                    pass
+
+    async def release(self, need: int, is_long: bool = False) -> None:
+        async with self._cond:
+            self._inflight_tokens = max(0, self._inflight_tokens - max(0, int(need)))
+            if is_long:
+                self._inflight_long = max(0, self._inflight_long - 1)
+            self._cond.notify_all()
+
+
+class _AdaptiveConcurrencyGate:
+    """AIMD 自适应并发门控：遇到瞬时抖动/限流自动减半并退避，持续稳定后逐步恢复。"""
+
+    def __init__(self, max_concurrency: int):
+        self._max = max(1, int(max_concurrency))
+        self._limit = self._max
+        self._inflight = 0
+        self._success_streak = 0
+        self._consec_err = 0
+        self._cond = asyncio.Condition()
+
+    @property
+    def current_limit(self) -> int:
+        return self._limit
+
+    def set_max_concurrency(self, new_max: int) -> None:
+        nm = max(1, int(new_max))
+        self._max = nm
+        if self._limit > nm:
+            self._limit = nm
+
+    async def acquire(self, cancel_event: threading.Event | None = None) -> bool:
+        async with self._cond:
+            while True:
+                if cancel_event is not None and cancel_event.is_set():
+                    return False
+                if self._inflight < self._limit:
+                    self._inflight += 1
+                    return True
+                try:
+                    await asyncio.wait_for(self._cond.wait(), timeout=0.5)
+                except asyncio.TimeoutError:
+                    pass
+
+    async def release(self) -> None:
+        async with self._cond:
+            self._inflight = max(0, self._inflight - 1)
+            self._cond.notify_all()
+
+    async def record_success(self) -> None:
+        async with self._cond:
+            self._consec_err = 0
+            self._success_streak += 1
+            if self._limit < self._max and self._success_streak >= 16:
+                self._limit += 1
+                self._success_streak = 0
+                self._cond.notify_all()
+
+    async def record_transient_error(self, is_rate_limit: bool = False) -> Tuple[int, int, float]:
+        async with self._cond:
+            self._success_streak = 0
+            self._consec_err += 1
+            if is_rate_limit or self._consec_err >= 2:
+                self._limit = max(1, self._limit // 2)
+            backoff_s = min(30.0, (1.5 if is_rate_limit else 0.75) * (2 ** min(self._consec_err - 1, 5)))
+            self._cond.notify_all()
+            return self._limit, self._consec_err, backoff_s
 
 
 async def call_llm(
@@ -498,6 +891,8 @@ async def translate_one(
             return cand, True, "ok", total_toks
     except ExternalContentFilterError:
         cand, reason = "", "content_filter"
+    except httpx.HTTPStatusError as e:
+        cand, reason = "", f"http_err:HTTPStatusError:{e.response.status_code}"
     except Exception as e:
         cand, reason = "", f"http_err:{type(e).__name__}"
 
@@ -591,6 +986,8 @@ async def translate_one(
             cand = r_cand
     except ExternalContentFilterError:
         reason = "content_filter"
+    except httpx.HTTPStatusError as e:
+        reason = f"retry_err:HTTPStatusError:{e.response.status_code}"
     except Exception as e:
         reason = f"retry_err:{type(e).__name__}"
 
@@ -673,6 +1070,28 @@ async def translate_micro_batch(
     return outputs, total_toks, False
 
 
+def _interleave_units(units: List[List[Tuple[str, str]]]) -> List[List[Tuple[str, str]]]:
+    units.sort(key=lambda u: sum(len(s) for _, s in u), reverse=True)
+    n = len(units)
+    if n <= 16:
+        return units
+    split_idx = n // 4
+    heavy = units[:split_idx]
+    light = units[split_idx:]
+    out: List[List[Tuple[str, str]]] = []
+    hi = 0
+    li = 0
+    while hi < len(heavy) or li < len(light):
+        if hi < len(heavy):
+            out.append(heavy[hi])
+            hi += 1
+        for _ in range(3):
+            if li < len(light):
+                out.append(light[li])
+                li += 1
+    return out
+
+
 def build_work_units(
     todo_items: List[Tuple[str, str]],
     glossary: Glossary,
@@ -680,8 +1099,7 @@ def build_work_units(
 ) -> List[List[Tuple[str, str]]]:
     if cfg.context_mode:
         units = [[(h, src)] for h, src in todo_items]
-        units.sort(key=lambda u: len(u[0][1]), reverse=True)
-        return units
+        return _interleave_units(units)
 
     bsize = max(1, int(cfg.micro_batch_size))
     max_chars = max(0, int(cfg.micro_batch_max_chars))
@@ -712,8 +1130,7 @@ def build_work_units(
             units.append([(h, src)])
 
     flush_cur()
-    units.sort(key=lambda u: sum(len(s) for _, s in u), reverse=True)
-    return units
+    return _interleave_units(units)
 
 
 async def run_batch_async(
@@ -727,13 +1144,27 @@ async def run_batch_async(
     progress_cb: Callable[[int, int, float, float, int, str], None] | None = None,
     log_cb: Callable[[str], None] | None = None,
     cancel_event: threading.Event | None = None,
-    context_map: Dict[str, Tuple[List[str], str | None]] | None = None,
+    context_map=None,
     is_external: bool = False,
     api_key: str = "",
     model_name: str = "local",
+    results_sink: Dict[str, str] | None = None,
+    server_mgr: LlamaServer | None = None,
+    active_ctx: int = 0,
+    wave_snapshot_cb: Callable[[int, int], None] | None = None,
+    failed_review_cap: int = 20000,
 ) -> Tuple[Dict[str, str], List[Tuple[str, str, str]], Dict[str, int]]:
-    api_url = normalize_openai_chat_url(base_url) if is_external else f"{base_url.rstrip('/')}/v1/chat/completions"
-    results: Dict[str, str] = {}
+    def _make_api_url(url_base: str) -> str:
+        return normalize_openai_chat_url(url_base) if is_external else f"{url_base.rstrip('/')}/v1/chat/completions"
+
+    def _emit_log(msg: str) -> None:
+        if log_cb:
+            log_cb(msg)
+        else:
+            _safe_print(msg)
+
+    api_url = _make_api_url(base_url)
+    results: Dict[str, str] = results_sink if results_sink is not None else {}
     failed_reviews: List[Tuple[str, str, str]] = []
     stats = {
         "done": 0,
@@ -745,26 +1176,113 @@ async def run_batch_async(
         "batch_aligned": 0,
     }
 
-    units = build_work_units(todo_items, glossary, cfg)
-    queue: asyncio.Queue[List[Tuple[str, str]] | None] = asyncio.Queue()
-    for u in units:
-        queue.put_nowait(u)
-    for _ in range(concurrency):
-        queue.put_nowait(None)
+    total = len(todo_items)
+    if total == 0:
+        return results, failed_reviews, stats
+
+    concurrency = max(1, int(concurrency))
+    wave_size = max(100, int(getattr(cfg, "wave_size", 2500) or 2500))
+    snapshot_every = max(0, int(getattr(cfg, "snapshot_every", 10000) or 0))
+    kv_ratio = max(0.35, min(0.95, float(getattr(cfg, "kv_budget_ratio", 0.78) or 0.78)))
+    vram_min_free = max(128, int(getattr(cfg, "vram_watchdog_min_free_mb", 384) or 384))
+
+    waves: List[List[Tuple[str, str]]] = (
+        [todo_items[i : i + wave_size] for i in range(0, total, wave_size)]
+        if total > wave_size
+        else [todo_items]
+    )
+
+    aimd = _AdaptiveConcurrencyGate(concurrency)
+    kv_gate: _KVTokenBudgetGate | None = None
+    if not is_external:
+        eff_ctx = int(active_ctx or (server_mgr.active_ctx if server_mgr is not None else cfg.ctx_size) or 0)
+        if eff_ctx > 0:
+            kv_gate = _KVTokenBudgetGate(
+                max_tokens=int(eff_ctx * kv_ratio),
+                max_long_concurrent=max(1, concurrency // 4),
+            )
 
     pending_ckpt: List[Tuple[str, str]] = []
     ckpt_fp = open(ckpt_path, "a", encoding="utf-8") if ckpt_path else None
     t0 = time.time()
     last_log = [t0]
-    total = len(todo_items)
+    speed_win: collections.deque[Tuple[float, int, int]] = collections.deque([(t0, 0, 0)])
+    newly_ok_since_snapshot = 0
+    restarts_used = 0
+    max_restarts = 4
+    crash_threshold = max(4, min(10, concurrency))
 
-    def flush_ckpt():
+    def flush_ckpt(fsync: bool = False):
         if not ckpt_fp or not pending_ckpt:
             return
         for h, v in pending_ckpt:
             ckpt_fp.write(json.dumps({"h": h, "v": v}, ensure_ascii=False) + "\n")
         ckpt_fp.flush()
+        if fsync:
+            try:
+                os.fsync(ckpt_fp.fileno())
+            except OSError:
+                pass
         pending_ckpt.clear()
+
+    def _estimate_unit_tokens(unit: List[Tuple[str, str]]) -> Tuple[int, bool]:
+        total_chars = sum(len(s) for _, s in unit)
+        if len(unit) > 1:
+            est_max = estimate_max_tokens("x" * total_chars, min_tok=160, cap_tok=min(cfg.cap_max_tokens, 640))
+        else:
+            est_max = estimate_max_tokens(unit[0][1], cfg.min_max_tokens, cfg.cap_max_tokens)
+        est_tok = int(total_chars * 1.15) + est_max + 48
+        long_thr = max(512, int(max(384, int(cfg.ctx_per_slot)) * 1.2))
+        return est_tok, est_tok > long_thr
+
+    def _maybe_report_progress(force: bool = False):
+        now = time.time()
+        if not force and (now - last_log[0] < 1.0 and stats["done"] != total):
+            return
+        speed_win.append((now, stats["done"], stats["tokens"]))
+        while len(speed_win) > 2 and now - speed_win[0][0] > 60.0:
+            speed_win.popleft()
+        ref_t, ref_d, ref_tok = speed_win[0]
+        el_w = max(now - ref_t, 1e-6)
+        dd = max(0, stats["done"] - ref_d)
+        dtk = max(0, stats["tokens"] - ref_tok)
+        if dd == 0 and stats["done"] > 0:
+            el_all = max(now - t0, 1e-6)
+            epm = stats["done"] / el_all * 60.0
+            tps = stats["tokens"] / el_all
+            rate = stats["done"] / el_all
+        else:
+            epm = dd / el_w * 60.0
+            tps = dtk / el_w
+            rate = dd / el_w
+        rem = int((total - stats["done"]) / max(rate, 1e-6))
+        eta_m, eta_s = divmod(rem, 60)
+        pct = stats["done"] * 100.0 / max(total, 1)
+        b_info = (
+            f"微包命中 {stats['batch_aligned']}/{stats['batch_total']} | "
+            if stats["batch_total"]
+            else ("上下文增强 | " if cfg.context_mode else "")
+        )
+        line = (
+            f"[{stats['done']}/{total}] {pct:5.1f}% | "
+            f"{epm:6.0f} 条/分 | {tps:5.0f} tok/s | "
+            f"{b_info}异常 {stats['failed']} | 预计剩余 {eta_m:02d}:{eta_s:02d}"
+        )
+        if progress_cb:
+            progress_cb(stats["done"], total, epm, tps, rem, line)
+        if force or now - last_log[0] >= 4.0 or stats["done"] == total:
+            last_log[0] = now
+            _emit_log(line)
+
+    def _reconfigure_after_restart(new_base: str, active_conc: int) -> str:
+        eff_p = server_mgr.effective_parallel() if server_mgr is not None else active_conc
+        aimd.set_max_concurrency(max(1, min(active_conc, eff_p)))
+        if kv_gate is not None and server_mgr is not None:
+            kv_gate.reconfigure(
+                max_tokens=int(max(1024, server_mgr.active_ctx) * kv_ratio),
+                max_long_concurrent=max(1, min(active_conc, eff_p) // 4),
+            )
+        return _make_api_url(new_base)
 
     limits = httpx.Limits(
         max_connections=concurrency + 8,
@@ -775,92 +1293,248 @@ async def run_batch_async(
 
     try:
         async with httpx.AsyncClient(limits=limits, timeout=timeout) as client:
-            async def worker():
-                while True:
-                    unit = await queue.get()
-                    if unit is None:
-                        queue.task_done()
-                        return
-                    if cancel_event and cancel_event.is_set():
-                        queue.task_done()
-                        continue
+            for w_idx, wave_items in enumerate(waves):
+                if cancel_event and cancel_event.is_set():
+                    break
+                if len(waves) > 1:
+                    _emit_log(f"[波次 {w_idx + 1}/{len(waves)}] 开始处理本批 {len(wave_items):,} 条（累计 {stats['done']:,}/{total:,}）")
 
-                    if len(unit) > 1:
-                        outs, toks, aligned = await translate_micro_batch(
-                            client, api_url, unit, primary_lang, glossary, cfg,
-                            is_external=is_external, api_key=api_key, model_name=model_name,
+                pending_units = build_work_units(wave_items, glossary, cfg)
+                wave_server_err = 0
+
+                while pending_units and not (cancel_event and cancel_event.is_set()):
+                    queue_cap = max(concurrency * 4, 64)
+                    queue: asyncio.Queue[List[Tuple[str, str]] | None] = asyncio.Queue(maxsize=queue_cap)
+                    crash_abort = False
+                    consec_server_err = 0
+                    retry_units: List[List[Tuple[str, str]]] = []
+                    feed_idx = 0
+
+                    async def feeder():
+                        nonlocal feed_idx
+                        while feed_idx < len(pending_units):
+                            if crash_abort or (cancel_event and cancel_event.is_set()):
+                                break
+                            await queue.put(pending_units[feed_idx])
+                            feed_idx += 1
+                        for _ in range(concurrency):
+                            await queue.put(None)
+
+                    async def worker():
+                        nonlocal crash_abort, consec_server_err, wave_server_err, newly_ok_since_snapshot
+                        while True:
+                            unit = await queue.get()
+                            if unit is None:
+                                queue.task_done()
+                                return
+                            if crash_abort or (cancel_event and cancel_event.is_set()):
+                                if crash_abort:
+                                    retry_units.append(unit)
+                                queue.task_done()
+                                continue
+
+                            got_aimd = await aimd.acquire(cancel_event=cancel_event)
+                            if not got_aimd:
+                                queue.task_done()
+                                continue
+
+                            kv_need = 0
+                            is_long = False
+                            got_kv = True
+                            try:
+                                if kv_gate is not None:
+                                    est_tok, is_long = _estimate_unit_tokens(unit)
+                                    got_kv, kv_need = await kv_gate.acquire(est_tok, is_long=is_long, cancel_event=cancel_event)
+                                    if not got_kv:
+                                        continue
+                                if crash_abort or (cancel_event and cancel_event.is_set()):
+                                    if crash_abort:
+                                        retry_units.append(unit)
+                                    continue
+
+                                if len(unit) > 1:
+                                    outs, toks, aligned = await translate_micro_batch(
+                                        client, api_url, unit, primary_lang, glossary, cfg,
+                                        is_external=is_external, api_key=api_key, model_name=model_name,
+                                    )
+                                    stats["batch_total"] += 1
+                                    if aligned:
+                                        stats["batch_aligned"] += 1
+                                    stats["tokens"] += toks
+                                    any_transient = False
+                                    any_rate_limit = False
+                                    retry_pairs: List[Tuple[str, str]] = []
+                                    for h, src, zh, ok, reason in outs:
+                                        is_tr, is_rl = (False, False) if ok else _is_transient_transport_error(reason)
+                                        if is_tr:
+                                            any_transient = True
+                                            if is_rl:
+                                                any_rate_limit = True
+                                        if not ok and is_tr and server_mgr is not None and not is_external and restarts_used < max_restarts:
+                                            retry_pairs.append((h, src))
+                                            consec_server_err += 1
+                                            wave_server_err += 1
+                                            continue
+                                        results[h] = zh
+                                        stats["done"] += 1
+                                        if ok:
+                                            stats["ok"] += 1
+                                            newly_ok_since_snapshot += 1
+                                            if reason not in ("ok", "ok_batch"):
+                                                stats["retried_ok"] += 1
+                                            if ckpt_fp:
+                                                pending_ckpt.append((h, zh))
+                                        else:
+                                            stats["failed"] += 1
+                                            if len(failed_reviews) < failed_review_cap:
+                                                failed_reviews.append((src, zh, reason))
+                                    if retry_pairs:
+                                        if consec_server_err >= crash_threshold and not server_mgr.is_healthy(2.0):
+                                            crash_abort = True
+                                            retry_units.append(retry_pairs)
+                                        else:
+                                            # Non-crash transient failure: commit immediately as failed
+                                            for h, src in retry_pairs:
+                                                results[h] = src
+                                                stats["done"] += 1
+                                                stats["failed"] += 1
+                                                if len(failed_reviews) < failed_review_cap:
+                                                    failed_reviews.append((src, src, "http_err:transient"))
+                                    if any_transient:
+                                        _lim, _ce, backoff_s = await aimd.record_transient_error(any_rate_limit)
+                                        if not crash_abort and backoff_s > 0 and not (cancel_event and cancel_event.is_set()):
+                                            await asyncio.sleep(backoff_s)
+                                    else:
+                                        consec_server_err = 0
+                                        await aimd.record_success()
+                                else:
+                                    h, src = unit[0]
+                                    ctx_lines, spk = (context_map.get(h) if context_map else None) or (None, None)
+                                    zh, ok, reason, toks = await translate_one(
+                                        client, api_url, src, primary_lang, glossary, cfg,
+                                        context_lines=ctx_lines, speaker=spk,
+                                        is_external=is_external, api_key=api_key, model_name=model_name,
+                                    )
+                                    stats["tokens"] += toks
+                                    is_tr, is_rl = (False, False) if ok else _is_transient_transport_error(reason)
+                                    if is_tr:
+                                        consec_server_err += 1
+                                        wave_server_err += 1
+                                        if (
+                                            server_mgr is not None
+                                            and not is_external
+                                            and restarts_used < max_restarts
+                                            and consec_server_err >= crash_threshold
+                                            and not server_mgr.is_healthy(2.0)
+                                        ):
+                                            crash_abort = True
+                                            retry_units.append(unit)
+                                            continue
+                                        results[h] = zh
+                                        stats["done"] += 1
+                                        stats["failed"] += 1
+                                        if len(failed_reviews) < failed_review_cap:
+                                            failed_reviews.append((src, zh, reason))
+                                        _lim, _ce, backoff_s = await aimd.record_transient_error(is_rl)
+                                        if backoff_s > 0 and not (cancel_event and cancel_event.is_set()):
+                                            await asyncio.sleep(backoff_s)
+                                    else:
+                                        consec_server_err = 0
+                                        await aimd.record_success()
+                                        results[h] = zh
+                                        stats["done"] += 1
+                                        if ok:
+                                            stats["ok"] += 1
+                                            newly_ok_since_snapshot += 1
+                                            if reason != "ok":
+                                                stats["retried_ok"] += 1
+                                            if ckpt_fp:
+                                                pending_ckpt.append((h, zh))
+                                        else:
+                                            stats["failed"] += 1
+                                            if len(failed_reviews) < failed_review_cap:
+                                                failed_reviews.append((src, zh, reason))
+
+                                if ckpt_fp and len(pending_ckpt) >= cfg.checkpoint_flush_every:
+                                    flush_ckpt()
+                                _maybe_report_progress()
+                            finally:
+                                if kv_gate is not None and got_kv and kv_need > 0:
+                                    await kv_gate.release(kv_need, is_long=is_long)
+                                await aimd.release()
+                                queue.task_done()
+
+                    feed_task = asyncio.create_task(feeder())
+                    workers = [asyncio.create_task(worker()) for _ in range(concurrency)]
+                    await asyncio.gather(feed_task, *workers)
+                    flush_ckpt(fsync=crash_abort)
+
+                    if crash_abort and server_mgr is not None and not is_external and not (cancel_event and cancel_event.is_set()):
+                        if feed_idx < len(pending_units):
+                            retry_units.extend(pending_units[feed_idx:])
+                        if restarts_used >= max_restarts:
+                            _emit_log("[WARN] 本地服务重启次数已达上限，停止重试剩余本波次异常条目。")
+                            break
+                        restarts_used += 1
+                        _emit_log(
+                            f"[自愈重启] 检测到本地推理服务异常/掉线，保存断点并降档重启 "
+                            f"(第 {restarts_used}/{max_restarts} 次，待续跑 {len(retry_units)} 个单元)..."
                         )
-                        stats["batch_total"] += 1
-                        if aligned:
-                            stats["batch_aligned"] += 1
-                        stats["tokens"] += toks
-                        for h, src, zh, ok, reason in outs:
-                            results[h] = zh
-                            stats["done"] += 1
-                            if ok:
-                                stats["ok"] += 1
-                                if reason not in ("ok", "ok_batch"):
-                                    stats["retried_ok"] += 1
-                            else:
-                                stats["failed"] += 1
-                                failed_reviews.append((src, zh, reason))
-                            if ckpt_fp and ok:
-                                pending_ckpt.append((h, zh))
+                        try:
+                            new_base = server_mgr.restart(step_down=True)
+                            api_url = _reconfigure_after_restart(new_base, concurrency)
+                            _emit_log(f"[自愈重启] 服务已恢复 (slots={server_mgr.effective_parallel()}, ctx={server_mgr.active_ctx})")
+                        except Exception as exc:
+                            _emit_log(f"[ERR] 本地服务自愈重启失败: {exc}")
+                            raise
+                        pending_units = retry_units
                     else:
-                        h, src = unit[0]
-                        ctx_lines, spk = (context_map.get(h) if context_map else None) or (None, None)
-                        zh, ok, reason, toks = await translate_one(
-                            client, api_url, src, primary_lang, glossary, cfg,
-                            context_lines=ctx_lines, speaker=spk,
-                            is_external=is_external, api_key=api_key, model_name=model_name,
-                        )
-                        results[h] = zh
-                        stats["done"] += 1
-                        stats["tokens"] += toks
-                        if ok:
-                            stats["ok"] += 1
-                            if reason != "ok":
-                                stats["retried_ok"] += 1
-                        else:
-                            stats["failed"] += 1
-                            failed_reviews.append((src, zh, reason))
-                        if ckpt_fp and ok:
-                            pending_ckpt.append((h, zh))
+                        pending_units = []
 
-                    if ckpt_fp and len(pending_ckpt) >= cfg.checkpoint_flush_every:
-                        flush_ckpt()
+                flush_ckpt(fsync=True)
+                if len(waves) > 1:
+                    del pending_units
+                    gc.collect()
 
-                    now = time.time()
-                    if now - last_log[0] >= 1.0 or stats["done"] == total:
-                        el = max(now - t0, 1e-6)
-                        epm = stats["done"] / el * 60.0
-                        tps = stats["tokens"] / el
-                        rem = int((total - stats["done"]) / max(stats["done"] / el, 1e-6))
-                        eta_m, eta_s = divmod(rem, 60)
-                        pct = stats["done"] * 100.0 / max(total, 1)
-                        b_info = (
-                            f"微包命中 {stats['batch_aligned']}/{stats['batch_total']} | "
-                            if stats["batch_total"]
-                            else ("上下文增强 | " if cfg.context_mode else "")
-                        )
-                        line = (
-                            f"[{stats['done']}/{total}] {pct:5.1f}% | "
-                            f"{epm:6.0f} 条/分 | {tps:5.0f} tok/s | "
-                            f"{b_info}异常 {stats['failed']} | 预计剩余 {eta_m:02d}:{eta_s:02d}"
-                        )
-                        if progress_cb:
-                            progress_cb(stats["done"], total, epm, tps, rem, line)
-                        if now - last_log[0] >= 4.0 or stats["done"] == total:
-                            last_log[0] = now
-                            if log_cb:
-                                log_cb(line)
-                            else:
-                                _safe_print(line)
-                    queue.task_done()
+                if (
+                    wave_snapshot_cb is not None
+                    and snapshot_every > 0
+                    and newly_ok_since_snapshot >= snapshot_every
+                    and not (cancel_event and cancel_event.is_set())
+                ):
+                    try:
+                        wave_snapshot_cb(stats["done"], total)
+                        newly_ok_since_snapshot = 0
+                    except Exception as exc:
+                        _emit_log(f"[WARN] 中间快照保存失败: {exc}")
 
-            workers = [asyncio.create_task(worker()) for _ in range(concurrency)]
-            await asyncio.gather(*workers)
-            flush_ckpt()
+                if (
+                    len(waves) > 1
+                    and w_idx + 1 < len(waves)
+                    and not is_external
+                    and server_mgr is not None
+                    and not (cancel_event and cancel_event.is_set())
+                ):
+                    unhealthy = not server_mgr.is_healthy(3.0)
+                    low_vram = False
+                    if cfg.backend != "cpu" and int(cfg.gpu_layers) != 0:
+                        vram_now = query_gpu_vram_mb()
+                        if vram_now and vram_now[0] < vram_min_free:
+                            low_vram = True
+                    high_err = wave_server_err >= max(6, concurrency)
+                    if unhealthy or low_vram or high_err:
+                        if restarts_used < max_restarts:
+                            restarts_used += 1
+                            reason_txt = "服务无响应" if unhealthy else ("可用显存偏低" if low_vram else "波次瞬时错误偏多")
+                            _emit_log(
+                                f"[显存/健康看门狗] {reason_txt}，波次间隙安全重启 "
+                                f"({restarts_used}/{max_restarts})..."
+                            )
+                            new_base = server_mgr.restart(step_down=(low_vram or high_err))
+                            api_url = _reconfigure_after_restart(new_base, concurrency)
+
+            _maybe_report_progress(force=True)
+            flush_ckpt(fsync=True)
     finally:
         if ckpt_fp:
             ckpt_fp.close()
@@ -1367,7 +2041,39 @@ def main():
     if args.fresh and os.path.isfile(ckpt_path):
         os.remove(ckpt_path)
 
-    done_map = load_checkpoint(ckpt_path)
+    model_label = cfg.external_api_model if cfg.api_mode == "external" else os.path.basename(cfg.model_abs_path)
+    translate_set = set(scan.to_translate_indices)
+
+    done_map, raw_ckpt_lines = load_checkpoint_with_stats(ckpt_path)
+    if not args.fresh and raw_ckpt_lines > max(int(len(done_map) * 1.35) + 200, 1000):
+        if compact_checkpoint(ckpt_path, done_map, model_label):
+            print(f"[断点压缩] 已去重压缩断点文件（{raw_ckpt_lines:,} -> {len(done_map):,} 行）。", flush=True)
+
+    if not args.fresh:
+        valid_hashes = {text_hash(keys[i]) for i in translate_set}
+        seeded_same = seed_done_map_from_json(
+            out_path,
+            done_map,
+            valid_hashes=valid_hashes,
+            ckpt_path=ckpt_path if not os.path.isfile(ckpt_path) else None,
+        )
+        if seeded_same > 0:
+            print(f"[续译继承] 从已有译文文件补回 {seeded_same:,} 条已翻译记录。", flush=True)
+        if len(done_map) == 0:
+            prev_outs = find_compatible_previous_outputs(OUTPUT_DIR, LOGS_DIR, safe_stem, out_path, model_label)
+            if prev_outs:
+                seeded_prev = seed_done_map_from_json(
+                    prev_outs[0],
+                    done_map,
+                    valid_hashes=valid_hashes,
+                    ckpt_path=ckpt_path,
+                )
+                if seeded_prev > 0:
+                    print(
+                        f"[续译继承] 自动复用同游戏历史译文 {seeded_prev:,} 条（{os.path.basename(prev_outs[0])}）。",
+                        flush=True,
+                    )
+
     tm = load_translation_memory(mem_paths)
     tm_hits = 0
     exact_hits = 0
@@ -1401,12 +2107,35 @@ def main():
         spk_meta = load_speaker_metadata(src_path)
         context_map = build_context_map(keys, scan.to_translate_indices, spk_meta, cfg.context_window_size)
 
-    model_label = cfg.external_api_model if cfg.api_mode == "external" else os.path.basename(cfg.model_abs_path)
     print(
         f"[Plan] 模式: {cfg.api_mode} | 模型: {model_label} | 上下文增强: {'开' if cfg.context_mode else '关'} | "
         f"已有断点: {len(done_map) - tm_hits:,} | 旧版复用: {tm_hits:,} | 精确术语: {exact_hits:,} | 本次待翻: {len(todo_items):,}",
         flush=True,
     )
+    if len(todo_items) > max(100, int(cfg.wave_size or 2500)):
+        print(
+            f"[大文本保护] 分波次={int(cfg.wave_size or 2500):,} | 显存KV门控+自适应并发已启用 | "
+            f"每 {int(cfg.snapshot_every or 10000):,} 条自动快照落盘",
+            flush=True,
+        )
+
+    def _save_partial_snapshot(_done_n: int, _tot_n: int):
+        ch_snap = write_dict_json_streaming(out_path, keys, data, translate_set, done_map, glossary, backup_existing=False)
+        snap_report = {
+            "input": src_path,
+            "output": out_path,
+            "file_sha8": file_sig,
+            "model": model_label,
+            "api_mode": cfg.api_mode,
+            "primary_lang": scan.primary_lang,
+            "total_entries": scan.total,
+            "translated_total": ch_snap,
+            "completed": False,
+            "elapsed_s": round(time.time() - t_all, 1),
+        }
+        with open(report_path, "w", encoding="utf-8") as rf:
+            json.dump(snap_report, rf, ensure_ascii=False, indent=2)
+        print(f"[自动快照] 已安全落盘累计译文 {ch_snap:,} 条。", flush=True)
 
     run_stats = {
         "done": 0, "ok": 0, "retried_ok": 0, "failed": 0,
@@ -1417,6 +2146,7 @@ def main():
     sens_stats = {"sensitive_total": 0, "local_ok": 0, "ext_retry_ok": 0}
 
     if todo_items:
+        write_checkpoint_header(ckpt_path, model_label)
         if cfg.api_mode == "external":
             if not cfg.external_api_base_url or not cfg.external_api_model:
                 print("[ERR] external 模式需要配置 external_api_base_url 与 external_api_model。", file=sys.stderr)
@@ -1436,9 +2166,12 @@ def main():
                     is_external=True,
                     api_key=resolve_external_api_key(cfg),
                     model_name=cfg.external_api_model,
+                    results_sink=done_map,
+                    wave_snapshot_cb=_save_partial_snapshot,
                 )
             )
-            done_map.update(new_res)
+            if new_res is not done_map:
+                done_map.update(new_res)
             if failed_reviews:
                 sens_rec, failed_reviews, sens_stats = handle_external_sensitive_failures(
                     failed_reviews,
@@ -1472,9 +2205,14 @@ def main():
                         ckpt_path,
                         conc,
                         context_map=context_map,
+                        results_sink=done_map,
+                        server_mgr=srv,
+                        active_ctx=srv.active_ctx,
+                        wave_snapshot_cb=_save_partial_snapshot,
                     )
                 )
-                done_map.update(new_res)
+                if new_res is not done_map:
+                    done_map.update(new_res)
 
             if cfg.api_mode == "hybrid" and failed_reviews and cfg.external_api_base_url and cfg.external_api_model:
                 refined, failed_reviews, ext_refined_ok = asyncio.run(
@@ -1490,30 +2228,17 @@ def main():
                 done_map.update(refined)
                 run_stats["failed"] = len(failed_reviews)
 
-    translate_set = set(scan.to_translate_indices)
-    out_data: Dict[str, str] = {}
-    changed = 0
-    for i, k in enumerate(keys):
-        if i not in translate_set:
-            out_data[k] = data[k]
-            continue
-        ex = glossary.match_exact(k)
-        if ex is not None:
-            v = ex
-        else:
-            v = done_map.get(text_hash(k), data[k])
-        out_data[k] = v
-        if v != k:
-            changed += 1
+    changed = write_dict_json_streaming(
+        out_path,
+        keys,
+        data,
+        translate_set,
+        done_map,
+        glossary,
+        backup_existing=True,
+    )
 
-    tmp_out = out_path + ".tmp"
-    with open(tmp_out, "w", encoding="utf-8") as f:
-        json.dump(out_data, f, ensure_ascii=False, indent=2)
-    os.replace(tmp_out, out_path)
-
-    pairs = [(k, out_data[k]) for i, k in enumerate(keys) if i in translate_set and out_data[k] != k]
-    random.seed(7)
-    sample = random.sample(pairs, min(60, len(pairs)))
+    sample = sample_translated_pairs(keys, data, translate_set, done_map, glossary, k=60, seed=7)
     with open(sample_path, "w", encoding="utf-8") as f:
         for s, z in sample:
             f.write(f"SRC: {s}\nZH : {z}\n\n")

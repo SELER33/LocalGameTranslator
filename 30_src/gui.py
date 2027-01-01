@@ -121,8 +121,11 @@ from .win_to_apk import (
 )
 from .translator import (
     build_context_map,
+    compact_checkpoint,
+    find_compatible_previous_outputs,
     handle_external_sensitive_failures,
     load_checkpoint,
+    load_checkpoint_with_stats,
     load_speaker_metadata,
     pick_default_input,
     read_checkpoint_model,
@@ -130,10 +133,13 @@ from .translator import (
     resolve_available_local_model,
     resolve_external_api_key,
     run_batch_async,
+    sample_translated_pairs,
+    seed_done_map_from_json,
     sha256_file_short,
     test_external_api_connection,
     text_hash,
     write_checkpoint_header,
+    write_dict_json_streaming,
 )
 from .unity_runtime import (
     DEMOSAIC_KEY_BY_LABEL,
@@ -2373,6 +2379,8 @@ class TranslatorApp:
                 legacy = os.path.join(WORK_DIR, re.sub(r"[^\w\-]+", "_", Path(cur_src).stem).strip("_") + "_" + file_sig + ".jsonl")
                 if not restart and not os.path.isfile(ckpt_path) and os.path.isfile(legacy):
                     self._log("[WARN] 检测到旧版断点，未自动混用。可在旧译文复用中选取对应文件。")
+                translate_set = set(scan.to_translate_indices)
+                model_mismatch = False
                 if restart and os.path.isfile(ckpt_path):
                     os.replace(ckpt_path, ckpt_path + f".{time.time_ns()}.bak")
                 elif not restart and os.path.isfile(ckpt_path):
@@ -2390,7 +2398,36 @@ class TranslatorApp:
                             f"[模型切换] 检测到当前模型 ({active_model_lbl}) 与旧断点模型 ({ckpt_model or 'HY-MT1.5'}) 不一致，"
                             "已自动备份旧断点并启用新模型重新翻译。"
                         )
-                done_map = load_checkpoint(ckpt_path)
+                done_map, raw_ckpt_lines = load_checkpoint_with_stats(ckpt_path)
+                if not restart and not model_mismatch:
+                    if raw_ckpt_lines > max(int(len(done_map) * 1.35) + 200, 1000):
+                        if compact_checkpoint(ckpt_path, done_map, active_model_lbl):
+                            self._log(f"[断点压缩] 已去重压缩断点文件（{raw_ckpt_lines:,} -> {len(done_map):,} 行）。")
+                    valid_hashes = {text_hash(keys[i]) for i in translate_set}
+                    seeded_same = seed_done_map_from_json(
+                        out_path,
+                        done_map,
+                        valid_hashes=valid_hashes,
+                        ckpt_path=ckpt_path if not os.path.isfile(ckpt_path) else None,
+                    )
+                    if seeded_same > 0:
+                        self._log(f"[续译继承] 从已有译文文件补回 {seeded_same:,} 条已翻译记录。")
+                    if len(done_map) == 0:
+                        stem_prefix = re.sub(r"[^\w\-]+", "_", Path(cur_src).stem).strip("_")[:80] or "input"
+                        prev_outs = find_compatible_previous_outputs(
+                            OUTPUT_DIR, LOGS_DIR, stem_prefix, out_path, active_model_lbl
+                        )
+                        if prev_outs:
+                            seeded_prev = seed_done_map_from_json(
+                                prev_outs[0],
+                                done_map,
+                                valid_hashes=valid_hashes,
+                                ckpt_path=ckpt_path,
+                            )
+                            if seeded_prev > 0:
+                                self._log(
+                                    f"[续译继承] 自动复用同游戏历史译文 {seeded_prev:,} 条（{os.path.basename(prev_outs[0])}）。"
+                                )
                 tm = load_translation_memory(parse_memory_paths(cfg.reuse_memory_path))
                 tm_hits = 0
                 exact_hits = 0
@@ -2424,6 +2461,31 @@ class TranslatorApp:
                     f"[计划] 模式={cfg.api_mode} | 模型={model_lbl} | 上下文增强={'开' if cfg.context_mode else '关'} | "
                     f"已有断点={len(done_map)-tm_hits:,} | 旧版复用={tm_hits:,} | 精确术语={exact_hits:,} | 本次待翻={len(todo_items):,}"
                 )
+                if len(todo_items) > max(100, int(cfg.wave_size or 2500)):
+                    self._log(
+                        f"[大文本保护] 分波次={int(cfg.wave_size or 2500):,} | 显存KV门控+自适应并发已启用 | "
+                        f"每 {int(cfg.snapshot_every or 10000):,} 条自动快照落盘"
+                    )
+
+                def _save_partial_snapshot(_done_n, _tot_n):
+                    ch_snap = write_dict_json_streaming(
+                        out_path, keys, data, translate_set, done_map, glossary, backup_existing=False
+                    )
+                    snap_report = {
+                        "input": cur_src,
+                        "output": out_path,
+                        "file_sha8": file_sig,
+                        "model": model_lbl,
+                        "api_mode": cfg.api_mode,
+                        "primary_lang": scan.primary_lang,
+                        "total_entries": scan.total,
+                        "translated_total": ch_snap,
+                        "completed": False,
+                        "elapsed_s": round(time.time() - t_all, 1),
+                    }
+                    with open(report_path, "w", encoding="utf-8") as rf:
+                        json.dump(snap_report, rf, ensure_ascii=False, indent=2)
+                    self._log(f"[自动快照] 已安全落盘累计译文 {ch_snap:,} 条。")
 
                 run_stats = {
                     "done": 0, "ok": 0, "retried_ok": 0, "failed": 0,
@@ -2457,9 +2519,12 @@ class TranslatorApp:
                                 is_external=True,
                                 api_key=resolve_external_api_key(cfg),
                                 model_name=cfg.external_api_model,
+                                results_sink=done_map,
+                                wave_snapshot_cb=_save_partial_snapshot,
                             )
                         )
-                        done_map.update(new_res)
+                        if new_res is not done_map:
+                            done_map.update(new_res)
                         if failed_reviews and not self.cancel_event.is_set():
                             sens_rec, failed_reviews, _sens_stats = handle_external_sensitive_failures(
                                 failed_reviews,
@@ -2496,9 +2561,14 @@ class TranslatorApp:
                                     log_cb=self._log,
                                     cancel_event=self.cancel_event,
                                     context_map=context_map,
+                                    results_sink=done_map,
+                                    server_mgr=srv,
+                                    active_ctx=srv.active_ctx,
+                                    wave_snapshot_cb=_save_partial_snapshot,
                                 )
                             )
-                            done_map.update(new_res)
+                            if new_res is not done_map:
+                                done_map.update(new_res)
 
                         if (
                             cfg.api_mode == "hybrid"
@@ -2522,29 +2592,17 @@ class TranslatorApp:
                             done_map.update(refined)
                             run_stats["failed"] = len(failed_reviews)
 
-                translate_set = set(scan.to_translate_indices)
-                out_data = {}
-                changed = 0
-                for i, k in enumerate(keys):
-                    if i not in translate_set:
-                        out_data[k] = data[k]
-                        continue
-                    ex = glossary.match_exact(k)
-                    v = ex if ex is not None else done_map.get(text_hash(k), data[k])
-                    out_data[k] = v
-                    if v != k:
-                        changed += 1
+                changed = write_dict_json_streaming(
+                    out_path,
+                    keys,
+                    data,
+                    translate_set,
+                    done_map,
+                    glossary,
+                    backup_existing=True,
+                )
 
-                tmp_out = out_path + ".tmp"
-                with open(tmp_out, "w", encoding="utf-8") as f:
-                    json.dump(out_data, f, ensure_ascii=False, indent=2)
-                if os.path.isfile(out_path):
-                    shutil.copy2(out_path, out_path + ".last.bak")
-                os.replace(tmp_out, out_path)
-
-                pairs = [(k, out_data[k]) for i, k in enumerate(keys) if i in translate_set and out_data[k] != k]
-                random.seed(7)
-                sample = random.sample(pairs, min(60, len(pairs)))
+                sample = sample_translated_pairs(keys, data, translate_set, done_map, glossary, k=60, seed=7)
                 with open(sample_path, "w", encoding="utf-8") as f:
                     for s, z in sample:
                         f.write(f"SRC: {s}\nZH : {z}\n\n")

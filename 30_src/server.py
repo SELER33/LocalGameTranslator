@@ -46,6 +46,7 @@ class LlamaServer:
         self._log_file = None
         self.active_slots: int = max(1, int(cfg.parallel_slots))
         self.active_ctx: int = int(cfg.ctx_size)
+        self.active_ubatch: int = int(cfg.ubatch_size)
 
     def _plan_vram(self) -> Tuple[int, int, int, str]:
         model_mb = os.path.getsize(self.cfg.model_abs_path) / (1024 * 1024)
@@ -181,9 +182,61 @@ class LlamaServer:
             if self._launch_once(s, c, ub, timeout_s):
                 self.active_slots = s
                 self.active_ctx = c
+                self.active_ubatch = ub
                 return self.base_url
 
         raise RuntimeError(f"llama-server 启动失败（已尝试降档 slots={[a[0] for a in attempts]}）。")
+
+    def is_healthy(self, timeout_s: float = 3.0) -> bool:
+        if self.proc is None or self.proc.poll() is not None:
+            return False
+        try:
+            with httpx.Client(timeout=timeout_s) as client:
+                r = client.get(f"{self.base_url}/health")
+                return r.status_code == 200
+        except Exception:
+            return False
+
+    def restart(self, step_down: bool = False, timeout_s: float = 90.0) -> str:
+        prev_slots = max(1, int(self.active_slots))
+        ctx_per_slot = max(384, int(self.cfg.ctx_per_slot))
+        self.stop()
+        time.sleep(0.6)
+
+        if step_down:
+            floor = max(2, min(4, int(self.cfg.min_parallel_slots)))
+            half_raw = prev_slots // 2
+            if half_raw >= 4:
+                new_slots = (half_raw // 4) * 4
+            else:
+                new_slots = max(floor, half_raw)
+            if prev_slots > 2 and new_slots >= prev_slots:
+                new_slots = max(2, prev_slots - 1)
+            new_slots = max(1, new_slots)
+            new_ctx = max(1024, new_slots * ctx_per_slot)
+            new_ub = min(int(self.active_ubatch or self.cfg.ubatch_size), 512)
+            attempts = [(new_slots, new_ctx, new_ub)]
+        else:
+            slots, ctx_size, ubatch, vram_info = self._plan_vram()
+            print(f"[VRAM] 重启重新规划: {vram_info}", flush=True)
+            attempts = [(slots, ctx_size, ubatch)]
+
+        first_s, _first_c, first_ub = attempts[0]
+        if first_s > 4:
+            fallback_s = max(2, (first_s // 2 // 4) * 4 or max(2, first_s // 2))
+            if fallback_s < first_s:
+                attempts.append((fallback_s, max(1024, fallback_s * ctx_per_slot), min(first_ub, 512)))
+
+        for idx, (s, c, ub) in enumerate(attempts):
+            if idx > 0:
+                print(f"[VRAM] 重启仍显存紧张，二次降档: slots={s}, ctx={c}, ub={ub}", flush=True)
+            if self._launch_once(s, c, ub, timeout_s):
+                self.active_slots = s
+                self.active_ctx = c
+                self.active_ubatch = ub
+                return self.base_url
+
+        raise RuntimeError(f"llama-server 重启失败（已尝试 slots={[a[0] for a in attempts]}）。")
 
     def _close_log(self):
         if self._log_file:

@@ -406,10 +406,17 @@ def create_save_snapshot(
         raise FileNotFoundError(f"存档文件不存在: {save_path}")
     bucket = _save_backup_bucket(save_path, backup_root=backup_root)
     abs_save = os.path.abspath(save_path)
+    items = _load_snapshot_index(bucket)
+    existing_ids = {str(it.get("id", "")) for it in items}
     now_ns = time.time_ns()
     ts = time.strftime("%Y%m%d_%H%M%S", time.localtime(now_ns // 1_000_000_000))
-    snap_id = f"{ts}_{now_ns % 1_000_000_000:09d}"
+    base_id = f"{ts}_{now_ns % 1_000_000_000:09d}"
+    snap_id = base_id
     base_name = re.sub(r"[^\w.\-]+", "_", os.path.basename(abs_save))
+    seq = 0
+    while snap_id in existing_ids or os.path.exists(os.path.join(bucket, f"{snap_id}_{base_name}")):
+        seq += 1
+        snap_id = f"{base_id}_{seq}"
     snap_fn = f"{snap_id}_{base_name}"
     snap_abs = os.path.realpath(os.path.join(bucket, snap_fn))
     if os.path.commonpath([bucket, snap_abs]) != bucket:
@@ -426,7 +433,6 @@ def create_save_snapshot(
         "note": (note or "").strip(),
         "sha256": _sha256_file(snap_abs),
     }
-    items = _load_snapshot_index(bucket)
     items.append(rec)
     _save_snapshot_index(bucket, items)
     return rec

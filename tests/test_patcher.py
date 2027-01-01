@@ -257,6 +257,117 @@ process.exit(0);
         res = subprocess.run(["node", harness_path, js_path], capture_output=True, text=True, timeout=10)
         self.assertEqual(res.returncode, 0, f"Node RPGM runtime test failed:\nSTDOUT:{res.stdout}\nSTDERR:{res.stderr}")
 
+    def test_renpy_store_container_patch_protects_dict_keys_and_overrides_fontgroups(self):
+        import types
+        import sys
+
+        game_dir = os.path.join(self.tmp, "renpy_store_patch")
+        os.makedirs(os.path.join(game_dir, "game"))
+        os.makedirs(os.path.join(game_dir, "renpy"))
+        open(os.path.join(game_dir, "game", "script.rpyc"), "wb").close()
+
+        patch_json = os.path.join(self.tmp, "store.zh.json")
+        with open(patch_json, "w", encoding="utf-8") as f:
+            json.dump({
+                "おはよう、{HN}。": "早安，{HN}。",
+                "朝の森": "清晨的森林",
+                "魔法の森": "魔法森林",
+                "[tag] {HN}": "[标签] {HN}",
+            }, f, ensure_ascii=False)
+
+        eng, _ = patcher.install_patch_to_game(patch_json, game_dir)
+        self.assertEqual(eng, "renpy")
+
+        with open(os.path.join(game_dir, "game", "z_zh_patch.rpy"), encoding="utf-8") as f:
+            rpy_src = f.read()
+        p1, p2 = rpy_src.split("\n\ninit 999 python:\n", 1)
+        b1 = p1.split("init -999 python:\n", 1)[1]
+        d1 = "\n".join(ln[4:] if ln.startswith("    ") else ln for ln in b1.splitlines())
+        d2 = "\n".join(ln[4:] if ln.startswith("    ") else ln for ln in p2.splitlines())
+
+        class DummyFontGroup:
+            def __init__(self):
+                self.entries = []
+
+            def add(self, font, start, end):
+                self.entries.append((font, start, end))
+
+        class DummyStore:
+            pass
+
+        class DummyConfig:
+            gamedir = os.path.join(game_dir, "game")
+            replace_text = None
+            say_menu_text_filter = None
+
+        class DummyRenpy:
+            store = DummyStore()
+
+            @staticmethod
+            def loadable(path):
+                return path in ("fonts/zh_font.ttf", "fonts/NotoEmoji.ttf")
+
+        class DummyGui:
+            text_font = "old.ttf"
+
+        class DummyStyleObj:
+            font = "old.ttf"
+
+        class DummyStyle:
+            default = DummyStyleObj()
+
+        font_mod = types.ModuleType("renpy.text.font")
+        font_mod.FontGroup = DummyFontGroup
+        text_mod = types.ModuleType("renpy.text")
+        text_mod.font = font_mod
+        renpy_pkg = types.ModuleType("renpy")
+        renpy_pkg.text = text_mod
+        old_mods = {k: sys.modules.get(k) for k in ("renpy", "renpy.text", "renpy.text.font")}
+        sys.modules["renpy"] = renpy_pkg
+        sys.modules["renpy.text"] = text_mod
+        sys.modules["renpy.text.font"] = font_mod
+        try:
+            st = DummyRenpy.store
+            st.DIALOGUE_DB = {"a": ["おはよう、{HN}。", "朝の森"]}
+            st.BGM_MAP = {"魔法の森": "forest.ogg"}
+            st.PLACES = ["魔法の森", "朝の森"]
+            st.TUPLE_DATA = ("おはよう、{HN}。", "魔法の森")
+            st.JP_FONT = DummyFontGroup()
+            st.JP_FONT.add("fonts/FakeJP.ttf", None, None)
+            st.JP_POP = "fonts/FakeJP.ttf"
+
+            ns = {"config": DummyConfig(), "renpy": DummyRenpy(), "gui": DummyGui(), "style": DummyStyle()}
+            exec(compile(d1, "z_zh_patch_early.rpy", "exec"), ns)
+            exec(compile(d2, "z_zh_patch_late.rpy", "exec"), ns)
+
+            # Non-key values in dict/list/tuple are translated in place (preserving {HN})
+            self.assertEqual(st.DIALOGUE_DB["a"][0], "早安，{HN}。")
+            self.assertEqual(st.DIALOGUE_DB["a"][1], "清晨的森林")
+            self.assertEqual(st.PLACES[1], "清晨的森林")
+            self.assertEqual(st.TUPLE_DATA, ("早安，{HN}。", "魔法の森"))
+
+            # Dict key AND any string matching a dict key remain untouched in place
+            self.assertIn("魔法の森", st.BGM_MAP)
+            self.assertEqual(st.PLACES[0], "魔法の森")
+            self.assertEqual(st.BGM_MAP[st.PLACES[0]], "forest.ogg")
+
+            # Display-time hook still translates protected dict key and handles [[/{{ unescaping
+            self.assertEqual(ns["config"].replace_text("魔法の森"), "魔法森林")
+            self.assertEqual(ns["config"].replace_text("[[tag] {{HN}"), "[[标签] {{HN}")
+            self.assertEqual(ns["config"].replace_text("[[tag]] {{HN}}"), "[[标签]] {{HN}}")
+
+            # Custom FontGroup and .ttf/.otf store globals are overridden with Emoji+Chinese FontGroup
+            self.assertIsInstance(st.JP_FONT, DummyFontGroup)
+            self.assertIsInstance(st.JP_POP, DummyFontGroup)
+            self.assertEqual(st.JP_FONT.entries[0][0], "fonts/NotoEmoji.ttf")
+            self.assertEqual(st.JP_FONT.entries[1][0], "fonts/zh_font.ttf")
+        finally:
+            for k, v in old_mods.items():
+                if v is None:
+                    sys.modules.pop(k, None)
+                else:
+                    sys.modules[k] = v
+
 
 if __name__ == "__main__":
     unittest.main()

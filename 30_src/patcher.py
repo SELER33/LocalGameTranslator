@@ -50,6 +50,8 @@ init -999 python:
     _zh_patch_path = os.path.join(config.gamedir, "zh_patch.json")
 
     def _zh_norm_key(s):
+        if "\n" not in s and "\r" not in s:
+            return s.strip()
         s = s.replace("\r\n", "\n").replace("\r", "\n")
         s = re.sub(r"[ \t]*\n[ \t]*", "\n", s)
         return s.strip()
@@ -71,12 +73,15 @@ init -999 python:
     if _zh_raw_text:
         try:
             _zh_patch_map = json.loads(_zh_raw_text)
+            _zh_raw_text = None
+            _zh_str_t = type(u"")
             for _k, _v in _zh_patch_map.items():
-                if isinstance(_k, type(u"")) and isinstance(_v, type(u"")) and _v and _v != _k:
+                if isinstance(_k, _zh_str_t) and isinstance(_v, _zh_str_t) and _v and _v != _k:
                     _nk = _zh_norm_key(_k)
-                    if _nk and _nk not in _zh_norm_map:
+                    if _nk and _nk != _k and _nk not in _zh_norm_map:
                         _zh_norm_map[_nk] = _v
         except Exception:
+            _zh_raw_text = None
             _zh_patch_map = {}
             _zh_norm_map = {}
 
@@ -204,6 +209,40 @@ init -999 python:
                         out.append(p)
                 if changed:
                     return "\n".join(out)
+            if "[[" in s or "{{" in s:
+                _candidates = [
+                    (s.replace("[[", "[").replace("{{", "{"), False),
+                ]
+                if "]]" in s or "}}" in s:
+                    _candidates.append(
+                        (
+                            s.replace("[[", "[").replace("]]", "]").replace("{{", "{").replace("}}", "}"),
+                            True,
+                        )
+                    )
+                for _unesc, _dbl_close in _candidates:
+                    _uh = _zh_lookup_single(_unesc)
+                    if _uh is not None:
+                        _res = _uh.replace("[", "[[").replace("{", "{{")
+                        if _dbl_close:
+                            _res = _res.replace("]", "]]").replace("}", "}}")
+                        return _res
+                    if "\n" in _unesc:
+                        _uparts = _unesc.split("\n")
+                        _uchg = False
+                        _uout = []
+                        for _up in _uparts:
+                            _uph = _zh_lookup_single(_up)
+                            if _uph is not None:
+                                _uout.append(_uph)
+                                _uchg = True
+                            else:
+                                _uout.append(_up)
+                        if _uchg:
+                            _res = "\n".join(_uout).replace("[", "[[").replace("{", "{{")
+                            if _dbl_close:
+                                _res = _res.replace("]", "]]").replace("}", "}}")
+                            return _res
             _zh_record_missing(s)
         except Exception:
             pass
@@ -236,6 +275,124 @@ init 999 python:
         return _zh_translate_text(s)
 
     config.say_menu_text_filter = _zh_say_menu_filter_hook
+
+    # 安全翻译 store 中的用户数据容器（两遍扫描：先保护所有字典 Key，再原地替换非 Key 字符串值）
+    _zh_skip_roots = set([
+        "renpy", "config", "gui", "style", "persistent", "preferences",
+        "build", "achievement", "layout", "theme", "ui", "store",
+        "sys", "os", "io", "json", "re", "math", "random", "collections",
+        "builtins", "__builtins__",
+    ])
+    _zh_str_type = type(u"")
+    _zh_store_obj = getattr(renpy, "store", None)
+    _zh_store_dict = getattr(_zh_store_obj, "__dict__", None)
+    if not isinstance(_zh_store_dict, dict):
+        _zh_store_dict = globals()
+
+    if _zh_patch_map:
+        try:
+            _zh_skip_ids = set([id(_zh_patch_map), id(_zh_norm_map), id(_zh_missing_map)])
+            _zh_protected_keys = set()
+            _zh_visited_k = set()
+
+            def _zh_collect_keys(obj, depth):
+                if depth > 12 or not isinstance(obj, (dict, list, tuple)):
+                    return
+                _oid = id(obj)
+                if _oid in _zh_skip_ids or _oid in _zh_visited_k:
+                    return
+                _zh_visited_k.add(_oid)
+                if isinstance(obj, dict):
+                    for _dk, _dv in list(obj.items()):
+                        if isinstance(_dk, _zh_str_type):
+                            _zh_protected_keys.add(_dk)
+                        if isinstance(_dv, (dict, list, tuple)):
+                            _zh_collect_keys(_dv, depth + 1)
+                else:
+                    for _item in obj:
+                        if isinstance(_item, (dict, list, tuple)):
+                            _zh_collect_keys(_item, depth + 1)
+
+            for _sname, _sval in list(_zh_store_dict.items()):
+                if not isinstance(_sname, _zh_str_type) or _sname.startswith("_") or _sname in _zh_skip_roots:
+                    continue
+                if isinstance(_sval, (dict, list, tuple)):
+                    _zh_collect_keys(_sval, 0)
+
+            _zh_visited_v = set()
+
+            def _zh_patch_tuple(tup, depth):
+                if depth > 12:
+                    return tup
+                _changed = False
+                _buf = []
+                for _item in tup:
+                    if isinstance(_item, _zh_str_type):
+                        if _item not in _zh_protected_keys:
+                            _hit = _zh_lookup_direct(_item)
+                            if _hit is not None:
+                                _buf.append(_hit)
+                                _changed = True
+                                continue
+                        _buf.append(_item)
+                    elif isinstance(_item, tuple):
+                        _nt = _zh_patch_tuple(_item, depth + 1)
+                        if _nt is not _item:
+                            _changed = True
+                        _buf.append(_nt)
+                    elif isinstance(_item, (dict, list)):
+                        _zh_patch_container(_item, depth + 1)
+                        _buf.append(_item)
+                    else:
+                        _buf.append(_item)
+                return tuple(_buf) if _changed else tup
+
+            def _zh_patch_container(obj, depth):
+                if depth > 12 or not isinstance(obj, (dict, list)):
+                    return
+                _oid = id(obj)
+                if _oid in _zh_skip_ids or _oid in _zh_visited_v:
+                    return
+                _zh_visited_v.add(_oid)
+                if isinstance(obj, dict):
+                    for _dk, _dv in list(obj.items()):
+                        if isinstance(_dv, _zh_str_type):
+                            if _dv not in _zh_protected_keys:
+                                _hit = _zh_lookup_direct(_dv)
+                                if _hit is not None:
+                                    obj[_dk] = _hit
+                        elif isinstance(_dv, tuple):
+                            _nt = _zh_patch_tuple(_dv, depth + 1)
+                            if _nt is not _dv:
+                                obj[_dk] = _nt
+                        elif isinstance(_dv, (dict, list)):
+                            _zh_patch_container(_dv, depth + 1)
+                else:
+                    for _idx in range(len(obj)):
+                        _lv = obj[_idx]
+                        if isinstance(_lv, _zh_str_type):
+                            if _lv not in _zh_protected_keys:
+                                _hit = _zh_lookup_direct(_lv)
+                                if _hit is not None:
+                                    obj[_idx] = _hit
+                        elif isinstance(_lv, tuple):
+                            _nt = _zh_patch_tuple(_lv, depth + 1)
+                            if _nt is not _lv:
+                                obj[_idx] = _nt
+                        elif isinstance(_lv, (dict, list)):
+                            _zh_patch_container(_lv, depth + 1)
+
+            for _sname, _sval in list(_zh_store_dict.items()):
+                if not isinstance(_sname, _zh_str_type) or _sname.startswith("_") or _sname in _zh_skip_roots:
+                    continue
+                if isinstance(_sval, tuple):
+                    _nt = _zh_patch_tuple(_sval, 0)
+                    if _nt is not _sval:
+                        _zh_store_dict[_sname] = _nt
+                elif isinstance(_sval, (dict, list)):
+                    _zh_patch_container(_sval, 0)
+        except Exception:
+            pass
 
     # 字体策略：PC 端优先使用补丁内置黑体（fonts/zh_font.ttf）；Android APK 改用设备系统默认中文字体（零外挂字库）
     def _zh_pick_android_system_font():
@@ -308,22 +465,54 @@ init 999 python:
                 _zh_font = _sys_font_path
 
     if _zh_font:
+        _ZhFontGroup = None
         try:
-            gui.text_font = _zh_font
-            gui.name_text_font = _zh_font
-            gui.interface_text_font = _zh_font
-            gui.button_text_font = _zh_font
-            gui.choice_button_text_font = _zh_font
-            gui.system_font = _zh_font
+            from renpy.text.font import FontGroup as _ZhFontGroup
+        except Exception:
+            _ZhFontGroup = None
+        _zh_effective_font = _zh_font
+        if _ZhFontGroup is not None:
+            try:
+                if renpy.loadable("fonts/NotoEmoji.ttf"):
+                    _fg = _ZhFontGroup()
+                    _fg.add("fonts/NotoEmoji.ttf", 0x1F000, 0x1FAFF)
+                    _fg.add(_zh_font, None, None)
+                    _zh_effective_font = _fg
+            except Exception:
+                _zh_effective_font = _zh_font
+        try:
+            gui.text_font = _zh_effective_font
+            gui.name_text_font = _zh_effective_font
+            gui.interface_text_font = _zh_effective_font
+            gui.button_text_font = _zh_effective_font
+            gui.choice_button_text_font = _zh_effective_font
+            gui.system_font = _zh_effective_font
         except Exception:
             pass
-        for _st_name in ("default", "say_dialogue", "say_label", "choice_button_text", "button_text"):
+        for _st_name in (
+            "default", "say_dialogue", "say_label", "say_thought",
+            "choice_button_text", "button_text", "label_text",
+            "notify_text", "confirm_prompt_text",
+            "quick_button_text", "navigation_button_text",
+        ):
             try:
                 _st = getattr(style, _st_name, None)
                 if _st is not None:
-                    _st.font = _zh_font
+                    _st.font = _zh_effective_font
             except Exception:
                 pass
+        try:
+            for _fname, _fval in list(_zh_store_dict.items()):
+                if not isinstance(_fname, _zh_str_type) or _fname.startswith("_") or _fname in _zh_skip_roots:
+                    continue
+                if _ZhFontGroup is not None and isinstance(_fval, _ZhFontGroup):
+                    _zh_store_dict[_fname] = _zh_effective_font
+                elif isinstance(_fval, _zh_str_type):
+                    _flow = _fval.strip().lower()
+                    if _flow.endswith((".ttf", ".otf", ".ttc")) and "zh_font" not in _flow and "emoji" not in _flow:
+                        _zh_store_dict[_fname] = _zh_effective_font
+        except Exception:
+            pass
     if abs(_zh_font_scale - 1.0) > 0.005:
         for _st_name in ("default", "say_dialogue", "choice_button_text", "button_text"):
             try:

@@ -91,6 +91,10 @@ class AppConfig:
     glossary_path: str = "glossary.json"
     auto_build_patch: str = "auto"
     checkpoint_flush_every: int = 100
+    wave_size: int = 2500
+    snapshot_every: int = 10000
+    kv_budget_ratio: float = 0.78
+    vram_watchdog_min_free_mb: int = 384
     server_host: str = "127.0.0.1"
     server_port: int = 0
     extra: Dict[str, Any] = field(default_factory=dict)

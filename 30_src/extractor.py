@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import ast
 import collections
 import html
 import io
@@ -12,6 +13,7 @@ import pickle
 import re
 import struct
 import sys
+import textwrap
 import zlib
 from dataclasses import dataclass, field
 from typing import Any, Callable, Dict, Iterable, List, Set, Tuple
@@ -425,6 +427,149 @@ _TRANS_CALL_RE = re.compile(
 )
 _SL_UI_NAMES = {"text", "textbutton", "label", "tooltip", "caption", "title"}
 
+_NON_ASCII_TEXT_RE = re.compile(r"[\u3040-\u30ff\u4e00-\u9fff\uac00-\ud7af\u0400-\u04ff\u00c0-\u024f]")
+_ASCII_PROSE_RE = re.compile(r"[A-Za-z]{2,}\s+[A-Za-z]{2,}|^[A-Z][a-z]{1,24}[.!?…]$")
+_ASCII_CODE_HINT_RE = re.compile(r"(?:->|::|\bdef\s|\bclass\s|\breturn\b|\bself\.|\brenpy\.|\bconfig\.)")
+_PY_TRANS_CALLS = frozenset({"_", "__", "Character", "DynamicCharacter", "Notify", "Confirm", "Tooltip", "Text"})
+_PY_SKIP_CALLS = frozenset({
+    "get", "pop", "setdefault", "startswith", "endswith", "split", "rsplit",
+    "find", "rfind", "index", "count", "replace", "strip", "lstrip", "rstrip",
+    "join", "format", "getattr", "setattr", "hasattr", "delattr",
+    "loadable", "file", "open", "compile", "match", "search", "sub", "findall",
+    "play", "stop", "queue", "show", "hide", "scene", "jump", "call",
+    "set_volume", "register_channel", "define_audio", "add", "classify",
+    "archive", "has_label", "has_image", "get_registered_image", "check_permission",
+})
+_PY_SKIP_KWARGS = frozenset({
+    "font", "style", "style_prefix", "id", "action", "xalign", "yalign",
+    "color", "hover_color", "insensitive_color", "selected_color", "outlines",
+    "background", "hover_background", "idle_background", "image", "hover",
+    "idle", "selected", "sound", "hover_sound", "activate_sound", "channel",
+    "transition", "key", "keysym", "name", "tag", "layer", "zorder", "at",
+    "xysize", "xpos", "ypos", "anchor", "pos", "align", "padding", "margin",
+    "spacing", "size", "encoding", "mode", "errors",
+})
+
+
+def _get_pycode_source(code: Any) -> str | None:
+    if isinstance(code, str):
+        return code
+    if code is None:
+        return None
+    cd = getattr(code, "__dict__", None)
+    if isinstance(cd, dict):
+        src = cd.get("source")
+        if isinstance(src, str):
+            return src
+        st = cd.get("_state")
+        if isinstance(st, tuple) and len(st) >= 2 and isinstance(st[1], str):
+            return st[1]
+    return None
+
+
+def _is_py_data_text(s: str) -> bool:
+    t = s.strip()
+    if not t or is_code_or_non_text(t):
+        return False
+    if _NON_ASCII_TEXT_RE.search(t):
+        return True
+    if _ASCII_PROSE_RE.search(t) and not _ASCII_CODE_HINT_RE.search(t):
+        return True
+    return False
+
+
+def _walk_py_ast(node: ast.AST, col: _OrderedTextCollector, explicit_call: bool = False) -> None:
+    if isinstance(node, ast.Constant) and isinstance(node.value, str):
+        s = node.value.replace("\r\n", "\n").replace("\r", "\n")
+        if explicit_call:
+            col.add(s)
+        elif _is_py_data_text(s):
+            col.add(s)
+        return
+    if isinstance(node, (ast.Module, ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+        body = getattr(node, "body", [])
+        start = 0
+        if (
+            body
+            and isinstance(body[0], ast.Expr)
+            and isinstance(body[0].value, ast.Constant)
+            and isinstance(body[0].value.value, str)
+        ):
+            start = 1
+        for st in body[start:]:
+            _walk_py_ast(st, col, explicit_call=False)
+        return
+    if isinstance(node, ast.Dict):
+        for v in node.values:
+            if v is not None:
+                _walk_py_ast(v, col, explicit_call=False)
+        return
+    if isinstance(node, ast.Subscript):
+        _walk_py_ast(node.value, col, explicit_call=False)
+        return
+    if isinstance(node, ast.Compare):
+        return
+    if isinstance(node, ast.IfExp):
+        _walk_py_ast(node.body, col, explicit_call=explicit_call)
+        _walk_py_ast(node.orelse, col, explicit_call=explicit_call)
+        return
+    if isinstance(node, ast.Assign):
+        skip_assign = False
+        for t in node.targets:
+            if isinstance(t, ast.Attribute) and isinstance(t.value, ast.Name):
+                if t.value.id in ("build", "style", "preferences"):
+                    skip_assign = True
+                elif t.value.id == "config" and t.attr not in ("name", "window_title"):
+                    skip_assign = True
+                elif t.value.id == "gui" and t.attr not in ("about",):
+                    skip_assign = True
+        if skip_assign:
+            return
+        _walk_py_ast(node.value, col, explicit_call=False)
+        return
+    if isinstance(node, ast.Call):
+        fn = ""
+        if isinstance(node.func, ast.Name):
+            fn = node.func.id
+        elif isinstance(node.func, ast.Attribute):
+            fn = node.func.attr
+        if fn in _PY_TRANS_CALLS:
+            for a in node.args:
+                _walk_py_ast(a, col, explicit_call=True)
+            for kw in node.keywords:
+                if kw.arg not in _PY_SKIP_KWARGS:
+                    _walk_py_ast(kw.value, col, explicit_call=False)
+            return
+        if fn in _PY_SKIP_CALLS:
+            if fn in ("get", "setdefault") and len(node.args) >= 2:
+                _walk_py_ast(node.args[1], col, explicit_call=False)
+            return
+        for a in node.args:
+            _walk_py_ast(a, col, explicit_call=False)
+        for kw in node.keywords:
+            if kw.arg not in _PY_SKIP_KWARGS:
+                _walk_py_ast(kw.value, col, explicit_call=False)
+        return
+    for child in ast.iter_child_nodes(node):
+        _walk_py_ast(child, col, explicit_call=explicit_call)
+
+
+def _extract_from_py_ast(
+    src: str,
+    col: _OrderedTextCollector,
+    *,
+    eval_mode: bool = False,
+    explicit_call: bool = False,
+) -> bool:
+    if not isinstance(src, str) or not src.strip():
+        return True
+    try:
+        tree = ast.parse(src, mode="eval" if eval_mode else "exec")
+    except (SyntaxError, ValueError, RecursionError):
+        return False
+    _walk_py_ast(tree, col, explicit_call=explicit_call)
+    return True
+
 
 def _unescape_py_str(s: str) -> str:
     return (
@@ -524,11 +669,10 @@ def _extract_rpyc_ast(blob: bytes, col: _OrderedTextCollector):
                 old = d.get("old")
                 if isinstance(old, str):
                     col.add(old)
-            elif cls_name in ("Python", "EarlyPython", "Define", "Default"):
-                code = d.get("code")
-                if code is not None:
-                    src = getattr(code, "__dict__", {}).get("source")
-                    if isinstance(src, str):
+            elif cls_name in ("Python", "EarlyPython", "Define", "Default", "SLPython"):
+                src = _get_pycode_source(d.get("code"))
+                if isinstance(src, str) and src.strip():
+                    if not _extract_from_py_ast(src, col):
                         _extract_from_py_expr_str(src, col, direct_literal_ok=False)
             elif mod_name.startswith("renpy.sl2") and cls_name in ("SLDisplayable", "SLScreen", "SLBlock", "SLIf", "SLFor", "SLUse"):
                 disp_name = str(d.get("name") or "").lower()
@@ -537,18 +681,20 @@ def _extract_rpyc_ast(blob: bytes, col: _OrderedTextCollector):
                 if is_ui_text and isinstance(pos_args, (list, tuple)):
                     for pa in pos_args:
                         if isinstance(pa, str):
-                            _extract_from_py_expr_str(pa, col, direct_literal_ok=True)
+                            if not _extract_from_py_ast(pa.strip(), col, eval_mode=True, explicit_call=True):
+                                _extract_from_py_expr_str(pa, col, direct_literal_ok=True)
                 kw_args = d.get("keyword") or []
                 if isinstance(kw_args, (list, tuple)):
                     for pair in kw_args:
                         if isinstance(pair, (list, tuple)) and len(pair) == 2:
                             k_name, k_expr = str(pair[0]).lower(), pair[1]
                             if isinstance(k_expr, str):
-                                _extract_from_py_expr_str(
-                                    k_expr,
-                                    col,
-                                    direct_literal_ok=(k_name in ("tooltip", "caption", "alt", "text")),
-                                )
+                                want_lit = k_name in ("tooltip", "caption", "alt", "text")
+                                if want_lit:
+                                    if not _extract_from_py_ast(k_expr.strip(), col, eval_mode=True, explicit_call=True):
+                                        _extract_from_py_expr_str(k_expr, col, direct_literal_ok=True)
+                                else:
+                                    _extract_from_py_expr_str(k_expr, col, direct_literal_ok=False)
 
             for v in d.values():
                 if not isinstance(v, (str, int, float, bool, bytes)) and v is not None:
@@ -570,7 +716,96 @@ _RPY_MENU_CHOICE_RE = re.compile(r'^\s*(?P<q>"|\')(?P<body>(?:\\.|(?!(?P=q))[^\\
 _RPY_UI_TEXT_RE = re.compile(r'^\s*(?:text|textbutton|label|tooltip)\s+(?P<q>"|\')(?P<body>(?:\\.|(?!(?P=q))[^\\])+)(?P=q)')
 
 
+_RPY_PY_HEADER_RE = re.compile(r"^(?:init(?:\s+-?\d+)?\s+)?python(?:\s+\w+)?\s*:\s*(?:#.*)?$")
+_RPY_DEFINE_RE = re.compile(r"^(?:define|default)(?:\s+-?\d+)?\s+[A-Za-z_][\w.]*\s*=\s*(.+)$")
+
+
 def _extract_rpy_source(text: str, col: _OrderedTextCollector):
+    def _flush_py_block(lines: List[str]):
+        if not lines:
+            return
+        block_src = textwrap.dedent("\n".join(lines))
+        if not _extract_from_py_ast(block_src, col):
+            for ln in lines:
+                _extract_from_py_expr_str(ln, col, direct_literal_ok=False)
+        lines.clear()
+
+    def _flush_define_buf(buf: List[str]):
+        if not buf:
+            return
+        expr = "\n".join(buf).strip()
+        if expr and not _extract_from_py_ast(expr, col, eval_mode=True):
+            _extract_from_py_expr_str(expr, col, direct_literal_ok=False)
+        buf.clear()
+
+    # 先剥离并解析 python / define / default 代码块，避免其中的 docstring 被三引号对白正则误抓
+    non_py_lines: List[str] = []
+    in_python = False
+    py_indent = -1
+    py_lines: List[str] = []
+    def_buf: List[str] = []
+    def_indent = -1
+    def_balance = 0
+
+    for raw_line in text.splitlines():
+        s = raw_line.strip()
+        indent = len(raw_line) - len(raw_line.lstrip(" "))
+
+        if in_python:
+            if not s or indent > py_indent:
+                py_lines.append(raw_line)
+                continue
+            _flush_py_block(py_lines)
+            in_python = False
+            py_indent = -1
+
+        if def_buf:
+            if not s:
+                def_buf.append(raw_line)
+                continue
+            if def_balance > 0 or indent > def_indent:
+                def_buf.append(raw_line)
+                def_balance += raw_line.count("{") + raw_line.count("[") + raw_line.count("(")
+                def_balance -= raw_line.count("}") + raw_line.count("]") + raw_line.count(")")
+                if def_balance <= 0:
+                    _flush_define_buf(def_buf)
+                    def_balance = 0
+                continue
+            _flush_define_buf(def_buf)
+            def_balance = 0
+
+        if not s or s.startswith("#"):
+            non_py_lines.append(raw_line)
+            continue
+        if _RPY_PY_HEADER_RE.match(s):
+            in_python = True
+            py_indent = indent
+            py_lines = []
+            continue
+        md = _RPY_DEFINE_RE.match(s)
+        if md:
+            rhs = md.group(1).strip()
+            bal = (
+                rhs.count("{") + rhs.count("[") + rhs.count("(")
+                - rhs.count("}") - rhs.count("]") - rhs.count(")")
+            )
+            if bal > 0:
+                def_buf = [rhs]
+                def_indent = indent
+                def_balance = bal
+            else:
+                if not _extract_from_py_ast(rhs, col, eval_mode=True):
+                    _extract_from_py_expr_str(raw_line, col, direct_literal_ok=False)
+            continue
+        non_py_lines.append(raw_line)
+
+    if in_python:
+        _flush_py_block(py_lines)
+    if def_buf:
+        _flush_define_buf(def_buf)
+
+    text = "\n".join(non_py_lines)
+
     def _collect_triple(m: re.Match[str]) -> str:
         line_head = m.group(0).lstrip().split()[0] if m.group(0).strip() else ""
         if line_head in ("#", "define", "default", "init", "python", "def", "class", "return"):
@@ -583,11 +818,14 @@ def _extract_rpy_source(text: str, col: _OrderedTextCollector):
     text = _RPY_TRIPLE_SAY_RE.sub(_collect_triple, text)
     in_menu = False
     menu_indent = -1
+
     for raw_line in text.splitlines():
         s = raw_line.strip()
+        indent = len(raw_line) - len(raw_line.lstrip(" "))
+
         if not s or s.startswith("#"):
             continue
-        indent = len(raw_line) - len(raw_line.lstrip(" "))
+
         if s.startswith("menu") and s.endswith(":"):
             in_menu = True
             menu_indent = indent

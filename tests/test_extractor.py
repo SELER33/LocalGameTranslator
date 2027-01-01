@@ -170,6 +170,119 @@ class TestExtractor(unittest.TestCase):
             json.dump({"main": "../outside.html"}, f)
         self.assertIsNone(ext._find_twine_html(evil_tw))
 
+    def test_renpy_pycode_5tuple_and_python_data_ast(self):
+        rp = os.path.join(self.tmp, "rp_data_game")
+        os.makedirs(os.path.join(rp, "renpy"))
+        os.makedirs(os.path.join(rp, "game"))
+
+        with open(os.path.join(rp, "game", "loose_data.rpy"), "w", encoding="utf-8") as f:
+            f.write(
+                "init python:\n"
+                "    LOOSE_DB = {'entry': ['朝の挨拶だよ。', '今日も頑張ろう！']}\n"
+                "    def _helper():\n"
+                '        """Internal docstring should be skipped."""\n'
+                "        return 'internal_flag'\n"
+            )
+
+        renpy_mod = types.ModuleType("renpy")
+        ast_mod = types.ModuleType("renpy.ast")
+        sl_mod = types.ModuleType("renpy.sl2")
+        slast_mod = types.ModuleType("renpy.sl2.slast")
+
+        class PyCode:
+            def __init__(self, source):
+                self._source = source
+
+            def __getstate__(self):
+                return (1, self._source, ("script.rpy", 1), "exec", 0)
+
+        class Python:
+            def __init__(self, source):
+                self.code = PyCode(source)
+
+        class Define:
+            def __init__(self, varname, source):
+                self.varname = varname
+                self.code = PyCode(source)
+
+        class SLDisplayable:
+            def __init__(self, name, positional, keyword=None):
+                self.name = name
+                self.positional = positional
+                self.keyword = keyword or []
+
+        for cls, mod in (
+            (PyCode, "renpy.ast"),
+            (Python, "renpy.ast"),
+            (Define, "renpy.ast"),
+            (SLDisplayable, "renpy.sl2.slast"),
+        ):
+            cls.__module__ = mod
+            cls.__qualname__ = cls.__name__
+        ast_mod.PyCode = PyCode
+        ast_mod.Python = Python
+        ast_mod.Define = Define
+        slast_mod.SLDisplayable = SLDisplayable
+        sys.modules["renpy"] = renpy_mod
+        sys.modules["renpy.ast"] = ast_mod
+        sys.modules["renpy.sl2"] = sl_mod
+        sys.modules["renpy.sl2.slast"] = slast_mod
+        try:
+            py_src = (
+                "DIALOGUE_DB = {}\n"
+                "DIALOGUE_DB['heroine'] = {'morning': ['朝の森は静かだね。', 'おはよう、{HN}。']}\n"
+                "BGM_MAP = {'魔法の森': 'forest.ogg'}\n"
+                "FLAGS = ['day', 'ambient', 'rainGreet']\n"
+                "def helper():\n"
+                '    """Docstring must be skipped."""\n'
+                "    renpy.play('bgm/forest.ogg')\n"
+                "    return 'ok'\n"
+                "config.save_directory = 'should_skip_save_dir'\n"
+            )
+            def_src = "{'alias': '森の魔女'}"
+            raw_pkl = zlib.compress(pickle.dumps([
+                Python(py_src),
+                Define("PROFILE", def_src),
+                SLDisplayable("textbutton", ['("次の日へ" if done else "閉じる")']),
+            ], protocol=2))
+        finally:
+            del sys.modules["renpy.sl2.slast"]
+            del sys.modules["renpy.sl2"]
+            del sys.modules["renpy.ast"]
+            del sys.modules["renpy"]
+
+        rpc2 = b"RENPY RPC2" + struct.pack("<III", 1, 34, len(raw_pkl)) + struct.pack("<III", 0, 0, 0) + raw_pkl
+        with open(os.path.join(rp, "game", "data_script.rpyc"), "wb") as f:
+            f.write(rpc2)
+
+        res = ext.extract_from_game_dir(rp, os.path.join(self.tmp, "rp_data.json"))
+        with open(res.out_json_path, encoding="utf-8") as f:
+            data = json.load(f)
+
+        for expected in (
+            "朝の挨拶だよ。",
+            "今日も頑張ろう！",
+            "朝の森は静かだね。",
+            "おはよう、{HN}。",
+            "森の魔女",
+            "次の日へ",
+            "閉じる",
+        ):
+            self.assertIn(expected, data)
+        for skipped in (
+            "魔法の森",
+            "Internal docstring should be skipped.",
+            "Docstring must be skipped.",
+            "internal_flag",
+            "day",
+            "ambient",
+            "rainGreet",
+            "should_skip_save_dir",
+            "bgm/forest.ogg",
+            "forest.ogg",
+        ):
+            self.assertNotIn(skipped, data)
+
 
 if __name__ == "__main__":
     unittest.main()

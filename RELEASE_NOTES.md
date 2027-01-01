@@ -1,3 +1,4 @@
-- 修复 **局域网扫码传手机误选虚拟网卡 IP 导致拒绝连接** 问题（`30_src/joiplay_export.py`）：新增中英文 `ipconfig` 网卡解析与物理局域网打分优选（`list_lan_ipv4_candidates()`），优先选择带默认网关的真实 Wi-Fi / 以太网 IPv4，自动压低代理 TUN（`198.18.0.0/15`）、Tailscale/CGNAT（`100.64.0.0/10`）、APIPA（`169.254.0.0/16`）与 VMware/WSL/Hyper-V 等虚拟网卡。
-- 优化 **局域网扫码弹窗体验**（`30_src/gui.py`）：顶部新增「网卡地址」下拉框支持实时切换网卡 IP 并即时重绘二维码，同时补充局域网与 Windows 防火墙入站放行提示。
-- 补齐中英文多网卡打分回归测试（共 `193` 项离线单元测试全部通过）。
+- 修复 **数据驱动型 Ren'Py 8 游戏提取严重漏字** 问题（`30_src/extractor.py`）：兼容 Ren'Py 8 `PyCode` 5 元组源码反序列化，新增 Python AST 安全提取（覆盖 `init python:`、`define`/`default`、`SLPython` 字典/列表对话数据与 Screen 条件表达式，自动过滤字典 Key、docstring、技术参数与散装 `.rpy` 代码块误抓）。
+- 升级 **Ren'Py 运行时补丁兼容性与大补丁内存表现**（`30_src/patcher.py`）：新增双遍扫描安全翻译 `store` 用户容器（保护所有字典 Key 不被改写，在变量替换前原地回填并保留占位符），支持 `[[` / `{{` 转义反转义查表，优化大词典加载内存占用，并支持保留 `NotoEmoji.ttf` 区间同时接管自定义 `FontGroup` 与字体全局变量。
+- 新增 **超大文本翻译保护与断点续译闭环**（`30_src/translator.py`、`30_src/server.py`、`30_src/gui.py`、`30_src/config.py`）：引入分波次调度、有界队列、无死锁显存 KV 令牌预算门控、长短交错排程、AIMD 自适应并发退避、波次间健康/显存看门狗与本地服务崩溃降档自愈；配合延迟切片上下文、流式 JSON 快照落盘、断点自动去重压缩及同模型历史译文自动续译继承，防止数十万条大文本任务撑爆内存/显存或时序失衡。
+- 修复 **Windows 存档快照高并发同毫秒 ID 碰撞** 问题（`30_src/rpgm_save_editor.py`），并补齐大文本保护、Ren'Py Python AST 提取与容器补丁回归测试（共 `199` 项离线单元测试全部通过）。

@@ -1,4 +1,4 @@
-- 修复 **数据驱动型 Ren'Py 8 游戏提取严重漏字** 问题（`30_src/extractor.py`）：兼容 Ren'Py 8 `PyCode` 5 元组源码反序列化，新增 Python AST 安全提取（覆盖 `init python:`、`define`/`default`、`SLPython` 字典/列表对话数据与 Screen 条件表达式，自动过滤字典 Key、docstring、技术参数与散装 `.rpy` 代码块误抓）。
-- 升级 **Ren'Py 运行时补丁兼容性与大补丁内存表现**（`30_src/patcher.py`）：新增双遍扫描安全翻译 `store` 用户容器（保护所有字典 Key 不被改写，在变量替换前原地回填并保留占位符），支持 `[[` / `{{` 转义反转义查表，优化大词典加载内存占用，并支持保留 `NotoEmoji.ttf` 区间同时接管自定义 `FontGroup` 与字体全局变量。
-- 新增 **超大文本翻译保护与断点续译闭环**（`30_src/translator.py`、`30_src/server.py`、`30_src/gui.py`、`30_src/config.py`）：引入分波次调度、有界队列、无死锁显存 KV 令牌预算门控、长短交错排程、AIMD 自适应并发退避、波次间健康/显存看门狗与本地服务崩溃降档自愈；配合延迟切片上下文、流式 JSON 快照落盘、断点自动去重压缩及同模型历史译文自动续译继承，防止数十万条大文本任务撑爆内存/显存或时序失衡。
-- 修复 **Windows 存档快照高并发同毫秒 ID 碰撞** 问题（`30_src/rpgm_save_editor.py`），并补齐大文本保护、Ren'Py Python AST 提取与容器补丁回归测试（共 `199` 项离线单元测试全部通过）。
+- 修复 **续译断点缺失模型标识头导致被误判为旧版模型重翻** 问题（`30_src/translator.py`、`30_src/gui.py`）：`seed_done_map_from_json()` 写入新断点前强制补全 `_meta.model` 头；缺失模型头时回查 `_report.json` 模型字段并自动就地修复，同时统一「一键汉化」与「继续翻译」的项目 Key，避免断点被误备份清空。
+- 优化 **续译进度显示与加载性能**（`30_src/translator.py`、`30_src/gui.py`）：`run_batch_async()` 支持传入 `prior_done` 累计已完成条数，续译时进度条与日志直接从真实总进度续跑；已有完整断点时跳过冗余的大体积 `.zh.json` 重复解析。
+- 修复 **KV 令牌门控误将短句微包限流并释放本机 GPU 性能**（`30_src/translator.py`、`30_src/server.py`、`30_src/config.py`）：取消对正常微包的 `is_long` 并发封顶、放宽 `kv_budget_ratio` 至 `0.90` 并将默认波次调整为 `10,000` 条减少流水线排空；`LlamaServer._plan_vram()` 按 `Q8_0`/`F16` 实际 KV 显存测算，在 8 GB 及以上显存自动解锁最高 `96` 并发槽与 `ubatch=2048` / `batch=8192`，小显存自动安全降档。
+- 补齐断点模型头写入、报告回退、微包不误限流、累计进度及多显存档位规划回归测试（共 `202` 项离线单元测试全部通过）。

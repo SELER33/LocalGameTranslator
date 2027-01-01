@@ -172,6 +172,36 @@ def read_checkpoint_model(path: str, max_lines: int = 8) -> str:
     return ""
 
 
+def read_report_model(report_path: str) -> str:
+    if not report_path or not os.path.isfile(report_path):
+        return ""
+    try:
+        with open(report_path, "r", encoding="utf-8") as f:
+            rep = json.load(f)
+        if isinstance(rep, dict):
+            model = rep.get("model")
+            if isinstance(model, str) and model.strip():
+                return model.strip()
+    except Exception:
+        return ""
+    return ""
+
+
+def read_report_translated_count(report_path: str) -> int:
+    if not report_path or not os.path.isfile(report_path):
+        return 0
+    try:
+        with open(report_path, "r", encoding="utf-8") as f:
+            rep = json.load(f)
+        if isinstance(rep, dict):
+            val = rep.get("translated_total")
+            if isinstance(val, (int, float)) and val > 0:
+                return int(val)
+    except Exception:
+        return 0
+    return 0
+
+
 def write_checkpoint_header(path: str, model_name: str) -> None:
     if not model_name or (os.path.isfile(path) and os.path.getsize(path) > 0):
         return
@@ -244,6 +274,7 @@ def seed_done_map_from_json(
     done_map: Dict[str, str],
     valid_hashes: Set[str] | None = None,
     ckpt_path: str | None = None,
+    model_name: str = "",
 ) -> int:
     if not json_path or not os.path.isfile(json_path):
         return 0
@@ -270,6 +301,8 @@ def seed_done_map_from_json(
         parent = os.path.dirname(ckpt_path)
         if parent:
             os.makedirs(parent, exist_ok=True)
+        if model_name and (not os.path.isfile(ckpt_path) or os.path.getsize(ckpt_path) == 0):
+            write_checkpoint_header(ckpt_path, model_name)
         try:
             with open(ckpt_path, "a", encoding="utf-8") as fp:
                 for h, v in added_pairs:
@@ -1133,6 +1166,21 @@ def build_work_units(
     return _interleave_units(units)
 
 
+def _estimate_unit_tokens(unit: List[Tuple[str, str]], cfg: AppConfig) -> Tuple[int, bool]:
+    total_chars = sum(len(s) for _, s in unit)
+    if len(unit) > 1:
+        est_max = estimate_max_tokens("x" * total_chars, min_tok=160, cap_tok=min(cfg.cap_max_tokens, 640))
+        est_prompt = int(total_chars * 0.95) + 40
+        est_gen = min(est_max, int(total_chars * 0.95) + 32)
+        return est_prompt + est_gen, False
+    s = unit[0][1]
+    est_max = estimate_max_tokens(s, cfg.min_max_tokens, cfg.cap_max_tokens)
+    est_prompt = int(len(s) * 0.95) + 32
+    est_gen = min(est_max, int(len(s) * 0.95) + 32)
+    is_long = len(s) >= 280 or (est_prompt + est_gen) >= max(900, int(max(384, int(cfg.ctx_per_slot)) * 1.8))
+    return est_prompt + est_gen, is_long
+
+
 async def run_batch_async(
     base_url: str,
     todo_items: List[Tuple[str, str]],
@@ -1153,6 +1201,7 @@ async def run_batch_async(
     active_ctx: int = 0,
     wave_snapshot_cb: Callable[[int, int], None] | None = None,
     failed_review_cap: int = 20000,
+    prior_done: int = 0,
 ) -> Tuple[Dict[str, str], List[Tuple[str, str, str]], Dict[str, int]]:
     def _make_api_url(url_base: str) -> str:
         return normalize_openai_chat_url(url_base) if is_external else f"{url_base.rstrip('/')}/v1/chat/completions"
@@ -1180,10 +1229,12 @@ async def run_batch_async(
     if total == 0:
         return results, failed_reviews, stats
 
+    prior_done = max(0, int(prior_done or 0))
+    grand_total = prior_done + total
     concurrency = max(1, int(concurrency))
-    wave_size = max(100, int(getattr(cfg, "wave_size", 2500) or 2500))
+    wave_size = max(100, int(getattr(cfg, "wave_size", 10000) or 10000))
     snapshot_every = max(0, int(getattr(cfg, "snapshot_every", 10000) or 0))
-    kv_ratio = max(0.35, min(0.95, float(getattr(cfg, "kv_budget_ratio", 0.78) or 0.78)))
+    kv_ratio = max(0.50, min(0.96, float(getattr(cfg, "kv_budget_ratio", 0.90) or 0.90)))
     vram_min_free = max(128, int(getattr(cfg, "vram_watchdog_min_free_mb", 384) or 384))
 
     waves: List[List[Tuple[str, str]]] = (
@@ -1199,7 +1250,7 @@ async def run_batch_async(
         if eff_ctx > 0:
             kv_gate = _KVTokenBudgetGate(
                 max_tokens=int(eff_ctx * kv_ratio),
-                max_long_concurrent=max(1, concurrency // 4),
+                max_long_concurrent=max(4, concurrency // 2),
             )
 
     pending_ckpt: List[Tuple[str, str]] = []
@@ -1225,15 +1276,8 @@ async def run_batch_async(
                 pass
         pending_ckpt.clear()
 
-    def _estimate_unit_tokens(unit: List[Tuple[str, str]]) -> Tuple[int, bool]:
-        total_chars = sum(len(s) for _, s in unit)
-        if len(unit) > 1:
-            est_max = estimate_max_tokens("x" * total_chars, min_tok=160, cap_tok=min(cfg.cap_max_tokens, 640))
-        else:
-            est_max = estimate_max_tokens(unit[0][1], cfg.min_max_tokens, cfg.cap_max_tokens)
-        est_tok = int(total_chars * 1.15) + est_max + 48
-        long_thr = max(512, int(max(384, int(cfg.ctx_per_slot)) * 1.2))
-        return est_tok, est_tok > long_thr
+    def _estimate_unit_tokens_local(unit: List[Tuple[str, str]]) -> Tuple[int, bool]:
+        return _estimate_unit_tokens(unit, cfg)
 
     def _maybe_report_progress(force: bool = False):
         now = time.time()
@@ -1257,14 +1301,16 @@ async def run_batch_async(
             rate = dd / el_w
         rem = int((total - stats["done"]) / max(rate, 1e-6))
         eta_m, eta_s = divmod(rem, 60)
-        pct = stats["done"] * 100.0 / max(total, 1)
+        cum_done = prior_done + stats["done"]
+        pct = cum_done * 100.0 / max(grand_total, 1)
+        delta_tag = f" (本次+{stats['done']})" if prior_done > 0 else ""
         b_info = (
             f"微包命中 {stats['batch_aligned']}/{stats['batch_total']} | "
             if stats["batch_total"]
             else ("上下文增强 | " if cfg.context_mode else "")
         )
         line = (
-            f"[{stats['done']}/{total}] {pct:5.1f}% | "
+            f"[{cum_done}/{grand_total}] {pct:5.1f}%{delta_tag} | "
             f"{epm:6.0f} 条/分 | {tps:5.0f} tok/s | "
             f"{b_info}异常 {stats['failed']} | 预计剩余 {eta_m:02d}:{eta_s:02d}"
         )
@@ -1280,7 +1326,7 @@ async def run_batch_async(
         if kv_gate is not None and server_mgr is not None:
             kv_gate.reconfigure(
                 max_tokens=int(max(1024, server_mgr.active_ctx) * kv_ratio),
-                max_long_concurrent=max(1, min(active_conc, eff_p) // 4),
+                max_long_concurrent=max(4, min(active_conc, eff_p) // 2),
             )
         return _make_api_url(new_base)
 
@@ -1297,7 +1343,13 @@ async def run_batch_async(
                 if cancel_event and cancel_event.is_set():
                     break
                 if len(waves) > 1:
-                    _emit_log(f"[波次 {w_idx + 1}/{len(waves)}] 开始处理本批 {len(wave_items):,} 条（累计 {stats['done']:,}/{total:,}）")
+                    if prior_done > 0:
+                        _emit_log(
+                            f"[波次 {w_idx + 1}/{len(waves)}] 开始处理本批 {len(wave_items):,} 条"
+                            f"（总进度 {prior_done + stats['done']:,}/{grand_total:,}，本次 {stats['done']:,}/{total:,}）"
+                        )
+                    else:
+                        _emit_log(f"[波次 {w_idx + 1}/{len(waves)}] 开始处理本批 {len(wave_items):,} 条（累计 {stats['done']:,}/{total:,}）")
 
                 pending_units = build_work_units(wave_items, glossary, cfg)
                 wave_server_err = 0
@@ -1343,7 +1395,7 @@ async def run_batch_async(
                             got_kv = True
                             try:
                                 if kv_gate is not None:
-                                    est_tok, is_long = _estimate_unit_tokens(unit)
+                                    est_tok, is_long = _estimate_unit_tokens_local(unit)
                                     got_kv, kv_need = await kv_gate.acquire(est_tok, is_long=is_long, cancel_event=cancel_event)
                                     if not got_kv:
                                         continue
@@ -2051,14 +2103,17 @@ def main():
 
     if not args.fresh:
         valid_hashes = {text_hash(keys[i]) for i in translate_set}
-        seeded_same = seed_done_map_from_json(
-            out_path,
-            done_map,
-            valid_hashes=valid_hashes,
-            ckpt_path=ckpt_path if not os.path.isfile(ckpt_path) else None,
-        )
-        if seeded_same > 0:
-            print(f"[续译继承] 从已有译文文件补回 {seeded_same:,} 条已翻译记录。", flush=True)
+        rep_cnt = read_report_translated_count(report_path)
+        if not os.path.isfile(ckpt_path) or len(done_map) == 0 or (rep_cnt > len(done_map)):
+            seeded_same = seed_done_map_from_json(
+                out_path,
+                done_map,
+                valid_hashes=valid_hashes,
+                ckpt_path=ckpt_path,
+                model_name=model_label,
+            )
+            if seeded_same > 0:
+                print(f"[续译继承] 从已有译文文件补回 {seeded_same:,} 条已翻译记录。", flush=True)
         if len(done_map) == 0:
             prev_outs = find_compatible_previous_outputs(OUTPUT_DIR, LOGS_DIR, safe_stem, out_path, model_label)
             if prev_outs:
@@ -2067,6 +2122,7 @@ def main():
                     done_map,
                     valid_hashes=valid_hashes,
                     ckpt_path=ckpt_path,
+                    model_name=model_label,
                 )
                 if seeded_prev > 0:
                     print(
@@ -2107,14 +2163,15 @@ def main():
         spk_meta = load_speaker_metadata(src_path)
         context_map = build_context_map(keys, scan.to_translate_indices, spk_meta, cfg.context_window_size)
 
+    already_done = max(0, len(translate_set) - len(todo_items))
     print(
         f"[Plan] 模式: {cfg.api_mode} | 模型: {model_label} | 上下文增强: {'开' if cfg.context_mode else '关'} | "
         f"已有断点: {len(done_map) - tm_hits:,} | 旧版复用: {tm_hits:,} | 精确术语: {exact_hits:,} | 本次待翻: {len(todo_items):,}",
         flush=True,
     )
-    if len(todo_items) > max(100, int(cfg.wave_size or 2500)):
+    if len(todo_items) > max(100, int(cfg.wave_size or 10000)):
         print(
-            f"[大文本保护] 分波次={int(cfg.wave_size or 2500):,} | 显存KV门控+自适应并发已启用 | "
+            f"[大文本保护] 分波次={int(cfg.wave_size or 10000):,} | 显存KV门控+自适应并发已启用 | "
             f"每 {int(cfg.snapshot_every or 10000):,} 条自动快照落盘",
             flush=True,
         )
@@ -2168,6 +2225,7 @@ def main():
                     model_name=cfg.external_api_model,
                     results_sink=done_map,
                     wave_snapshot_cb=_save_partial_snapshot,
+                    prior_done=already_done,
                 )
             )
             if new_res is not done_map:
@@ -2209,6 +2267,7 @@ def main():
                         server_mgr=srv,
                         active_ctx=srv.active_ctx,
                         wave_snapshot_cb=_save_partial_snapshot,
+                        prior_done=already_done,
                     )
                 )
                 if new_res is not done_map:

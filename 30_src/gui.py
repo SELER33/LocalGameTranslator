@@ -129,6 +129,8 @@ from .translator import (
     load_speaker_metadata,
     pick_default_input,
     read_checkpoint_model,
+    read_report_model,
+    read_report_translated_count,
     refine_failed_with_external_api,
     resolve_available_local_model,
     resolve_external_api_key,
@@ -2315,7 +2317,7 @@ class TranslatorApp:
         cfg.skip_secondary_languages = self.skip_sec_var.get()
         cfg.context_mode = self.context_mode_var.get()
         cfg.reuse_memory_path = self.reuse_tm_var.get().strip()
-        game = oneclick_game_dir or (self._generic_loc_state.get("dir") if on_complete_cb else self._project)
+        game = (self._project or oneclick_game_dir) if oneclick_game_dir else (self._generic_loc_state.get("dir") if on_complete_cb else self._project)
         dm, ins = self.unity_demosaic_var.get(), self.unity_inspector_var.get()
         runtime, cheat = self.unity_auto_rt_var.get(), self.include_cheat_box_var.get()
         try:
@@ -2381,10 +2383,16 @@ class TranslatorApp:
                     self._log("[WARN] 检测到旧版断点，未自动混用。可在旧译文复用中选取对应文件。")
                 translate_set = set(scan.to_translate_indices)
                 model_mismatch = False
+                header_missing = False
                 if restart and os.path.isfile(ckpt_path):
                     os.replace(ckpt_path, ckpt_path + f".{time.time_ns()}.bak")
                 elif not restart and os.path.isfile(ckpt_path):
                     ckpt_model = read_checkpoint_model(ckpt_path)
+                    header_missing = not ckpt_model
+                    if header_missing:
+                        rep_model = read_report_model(report_path)
+                        if rep_model:
+                            ckpt_model = rep_model
                     model_mismatch = (
                         bool(ckpt_model) and ckpt_model.lower() != active_model_lbl.lower()
                     ) or (
@@ -2400,18 +2408,24 @@ class TranslatorApp:
                         )
                 done_map, raw_ckpt_lines = load_checkpoint_with_stats(ckpt_path)
                 if not restart and not model_mismatch:
-                    if raw_ckpt_lines > max(int(len(done_map) * 1.35) + 200, 1000):
+                    if header_missing and done_map:
+                        if compact_checkpoint(ckpt_path, done_map, active_model_lbl):
+                            self._log(f"[断点修复] 已为既有断点补全模型标识头（{active_model_lbl}，保留 {len(done_map):,} 条）。")
+                    elif raw_ckpt_lines > max(int(len(done_map) * 1.35) + 200, 1000):
                         if compact_checkpoint(ckpt_path, done_map, active_model_lbl):
                             self._log(f"[断点压缩] 已去重压缩断点文件（{raw_ckpt_lines:,} -> {len(done_map):,} 行）。")
                     valid_hashes = {text_hash(keys[i]) for i in translate_set}
-                    seeded_same = seed_done_map_from_json(
-                        out_path,
-                        done_map,
-                        valid_hashes=valid_hashes,
-                        ckpt_path=ckpt_path if not os.path.isfile(ckpt_path) else None,
-                    )
-                    if seeded_same > 0:
-                        self._log(f"[续译继承] 从已有译文文件补回 {seeded_same:,} 条已翻译记录。")
+                    rep_cnt = read_report_translated_count(report_path)
+                    if not os.path.isfile(ckpt_path) or len(done_map) == 0 or (rep_cnt > len(done_map)):
+                        seeded_same = seed_done_map_from_json(
+                            out_path,
+                            done_map,
+                            valid_hashes=valid_hashes,
+                            ckpt_path=ckpt_path,
+                            model_name=active_model_lbl,
+                        )
+                        if seeded_same > 0:
+                            self._log(f"[续译继承] 从已有译文文件补回 {seeded_same:,} 条已翻译记录。")
                     if len(done_map) == 0:
                         stem_prefix = re.sub(r"[^\w\-]+", "_", Path(cur_src).stem).strip("_")[:80] or "input"
                         prev_outs = find_compatible_previous_outputs(
@@ -2423,6 +2437,7 @@ class TranslatorApp:
                                 done_map,
                                 valid_hashes=valid_hashes,
                                 ckpt_path=ckpt_path,
+                                model_name=active_model_lbl,
                             )
                             if seeded_prev > 0:
                                 self._log(
@@ -2457,13 +2472,21 @@ class TranslatorApp:
                     context_map = build_context_map(keys, scan.to_translate_indices, spk_meta, cfg.context_window_size)
 
                 model_lbl = cfg.external_api_model if cfg.api_mode == "external" else os.path.basename(cfg.model_abs_path)
+                already_done = max(0, len(translate_set) - len(todo_items))
+                grand_total = len(translate_set)
                 self._log(
                     f"[计划] 模式={cfg.api_mode} | 模型={model_lbl} | 上下文增强={'开' if cfg.context_mode else '关'} | "
                     f"已有断点={len(done_map)-tm_hits:,} | 旧版复用={tm_hits:,} | 精确术语={exact_hits:,} | 本次待翻={len(todo_items):,}"
                 )
-                if len(todo_items) > max(100, int(cfg.wave_size or 2500)):
+                if already_done > 0 and grand_total > 0:
+                    init_pct = already_done * 100.0 / grand_total
+                    self._set_progress(
+                        10 + init_pct * 0.75 if oneclick_game_dir else init_pct,
+                        f"已加载断点 {already_done:,}/{grand_total:,}，准备续翻 {len(todo_items):,} 条…",
+                    )
+                if len(todo_items) > max(100, int(cfg.wave_size or 10000)):
                     self._log(
-                        f"[大文本保护] 分波次={int(cfg.wave_size or 2500):,} | 显存KV门控+自适应并发已启用 | "
+                        f"[大文本保护] 分波次={int(cfg.wave_size or 10000):,} | 显存KV门控+自适应并发已启用 | "
                         f"每 {int(cfg.snapshot_every or 10000):,} 条自动快照落盘"
                     )
 
@@ -2495,8 +2518,13 @@ class TranslatorApp:
                 ext_refined_ok = 0
 
                 def _prog(done_n, tot_n, epm, tps, rem_s, line):
-                    pct = done_n * 100.0 / max(tot_n, 1)
-                    self._set_progress(10 + pct * .75 if oneclick_game_dir else pct, ("2/3 翻译 · " if oneclick_game_dir else "") + f"{done_n}/{tot_n} · {epm:.0f} 条/分 · 预计 {rem_s}s · {line}")
+                    cum_done = already_done + done_n
+                    cum_tot = max(already_done + tot_n, 1)
+                    pct = cum_done * 100.0 / cum_tot
+                    self._set_progress(
+                        10 + pct * .75 if oneclick_game_dir else pct,
+                        ("2/3 翻译 · " if oneclick_game_dir else "") + f"{cum_done:,}/{cum_tot:,} · {epm:.0f} 条/分 · 预计 {rem_s}s · {line}",
+                    )
 
                 if todo_items:
                     write_checkpoint_header(ckpt_path, active_model_lbl)
@@ -2521,6 +2549,7 @@ class TranslatorApp:
                                 model_name=cfg.external_api_model,
                                 results_sink=done_map,
                                 wave_snapshot_cb=_save_partial_snapshot,
+                                prior_done=already_done,
                             )
                         )
                         if new_res is not done_map:
@@ -2565,6 +2594,7 @@ class TranslatorApp:
                                     server_mgr=srv,
                                     active_ctx=srv.active_ctx,
                                     wave_snapshot_cb=_save_partial_snapshot,
+                                    prior_done=already_done,
                                 )
                             )
                             if new_res is not done_map:
@@ -2638,8 +2668,11 @@ class TranslatorApp:
                 counts = f"成功 {run_stats['ok']} · 复用 {tm_hits} · 术语 {exact_hits} · 重试成功 {run_stats['retried_ok']} · 失败 {run_stats['failed']}"
                 self._log(counts)
                 if self.cancel_event.is_set():
-                    self._log(f"[已暂停] 已保存断点与阶段性译文 ({changed:,} 条)，下次点击开始翻译自动续跑。")
-                    self.root.after(0, lambda: self.btn_translate.configure(text="继续翻译"))
+                    self._log(f"[已暂停] 已保存断点与阶段性译文 ({changed:,} 条)，下次点击「一键汉化」或「继续翻译」均会自动续跑。")
+                    def _mark_resume_btn():
+                        self._has_checkpoint = True
+                        self.btn_translate.configure(text="继续翻译")
+                    self.root.after(0, _mark_resume_btn)
                     self._set_progress(-1, f"已暂停并保存断点（累计已翻 {changed:,} 条）")
                 elif run_stats["failed"]:
                     self.root.after(0, lambda: self.btn_translate.configure(text="继续翻译"))

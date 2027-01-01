@@ -47,12 +47,12 @@ class AppConfig:
     vram_reserve_mb: int = 950
     parallel_slots: int = 32
     min_parallel_slots: int = 8
-    max_parallel_slots: int = 64
+    max_parallel_slots: int = 96
     concurrency: int = 0
     ctx_per_slot: int = 512
     ctx_size: int = 16384
-    batch_size: int = 4096
-    ubatch_size: int = 1024
+    batch_size: int = 8192
+    ubatch_size: int = 2048
     gpu_layers: int = 99
     flash_attn: str = "on"
     cache_type_k: str = "q8_0"
@@ -91,9 +91,9 @@ class AppConfig:
     glossary_path: str = "glossary.json"
     auto_build_patch: str = "auto"
     checkpoint_flush_every: int = 100
-    wave_size: int = 2500
+    wave_size: int = 10000
     snapshot_every: int = 10000
-    kv_budget_ratio: float = 0.78
+    kv_budget_ratio: float = 0.90
     vram_watchdog_min_free_mb: int = 384
     server_host: str = "127.0.0.1"
     server_port: int = 0

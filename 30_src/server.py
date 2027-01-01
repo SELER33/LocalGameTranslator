@@ -73,13 +73,31 @@ class LlamaServer:
 
         free_mb, total_mb = vram
         reserve_mb = max(512, int(self.cfg.vram_reserve_mb))
+        kv_f16 = (
+            str(self.cfg.cache_type_k).lower() == "f16"
+            or str(self.cfg.cache_type_v).lower() == "f16"
+        )
+        base_mb_per_slot = 48.0 if model_mb >= 3500 else 17.5
+        if kv_f16:
+            base_mb_per_slot *= 1.7
+        mb_per_slot = base_mb_per_slot * (ctx_per_slot / 512.0)
+
+        if free_mb >= 5500 and model_mb < 3500 and max_slots >= 64:
+            max_slots = max(max_slots, 96)
+
         compute_overhead_mb = 900 if model_mb >= 3500 else 680
-        mb_per_slot = (55.0 if model_mb >= 3500 else 24.0) * (ctx_per_slot / 512.0)
+        if free_mb >= 5500 and model_mb < 3500 and ubatch < 2048:
+            ubatch = 2048
+            compute_overhead_mb = 750
 
         kv_budget_mb = free_mb - reserve_mb - model_mb - compute_overhead_mb
         if kv_budget_mb < min_slots * mb_per_slot:
+            ubatch = min(ubatch, 1024)
+            compute_overhead_mb = 680 if model_mb < 3500 else compute_overhead_mb
+            kv_budget_mb = free_mb - reserve_mb - model_mb - compute_overhead_mb
+        if kv_budget_mb < min_slots * mb_per_slot:
             ubatch = min(ubatch, 512)
-            compute_overhead_mb -= 180
+            compute_overhead_mb = max(480, compute_overhead_mb - 180)
             kv_budget_mb = free_mb - reserve_mb - model_mb - compute_overhead_mb
 
         raw_slots = int(kv_budget_mb // max(mb_per_slot, 1.0))
@@ -99,7 +117,8 @@ class LlamaServer:
     def _launch_once(self, slots: int, ctx_size: int, ubatch: int, timeout_s: float) -> bool:
         exe = self.cfg.llama_server_exe
         model = self.cfg.model_abs_path
-        batch = max(int(self.cfg.batch_size), ubatch)
+        batch_min = ubatch * 4 if ubatch >= 1024 else ubatch * 2
+        batch = min(16384, max(int(self.cfg.batch_size), batch_min))
 
         cmd = [
             exe,

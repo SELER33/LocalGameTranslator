@@ -210,6 +210,97 @@ class TestLargeTextSafeguards(unittest.TestCase):
         self.assertEqual(prev, [big_keys[3], big_keys[4]])
         self.assertIsNone(lctx.get("missing_hash"))
 
+    def test_seed_done_map_writes_model_header_and_report_fallback_helpers(self):
+        old_json = os.path.join(self.tmp, "prev.zh.json")
+        with open(old_json, "w", encoding="utf-8") as f:
+            json.dump({"Line A": "行A", "Same": "Same"}, f, ensure_ascii=False)
+        ckpt = os.path.join(self.tmp, "seeded.jsonl")
+        done_map = {}
+        added = translator.seed_done_map_from_json(
+            old_json, done_map, ckpt_path=ckpt, model_name="Hy-MT3-1.8B-Q8_0.gguf"
+        )
+        self.assertEqual(added, 1)
+        self.assertEqual(translator.read_checkpoint_model(ckpt), "Hy-MT3-1.8B-Q8_0.gguf")
+        loaded, raw_lines = translator.load_checkpoint_with_stats(ckpt)
+        self.assertEqual(raw_lines, 1)
+        self.assertEqual(loaded[translator.text_hash("Line A")], "行A")
+
+        rep = os.path.join(self.tmp, "sample_report.json")
+        with open(rep, "w", encoding="utf-8") as f:
+            json.dump({"model": "Hy-MT3-1.8B-Q8_0.gguf", "translated_total": 1234}, f)
+        self.assertEqual(translator.read_report_model(rep), "Hy-MT3-1.8B-Q8_0.gguf")
+        self.assertEqual(translator.read_report_translated_count(rep), 1234)
+        self.assertEqual(translator.read_report_model(rep + ".missing"), "")
+        self.assertEqual(translator.read_report_translated_count(rep + ".missing"), 0)
+
+    def test_micro_batch_not_throttled_as_long_and_prior_done_cumulative_progress(self):
+        cfg = config_mod.AppConfig(wave_size=100, micro_batch_size=6)
+        mb_unit = [(f"h{i}", "おはようございます、今日もいい天気ですね。" * 1) for i in range(6)]
+        _tok_mb, is_long_mb = translator._estimate_unit_tokens(mb_unit, cfg)
+        self.assertFalse(is_long_mb)
+
+        long_unit = [("hl", "あ" * 350)]
+        _tok_l, is_long_l = translator._estimate_unit_tokens(long_unit, cfg)
+        self.assertTrue(is_long_l)
+
+        todo = [(translator.text_hash(f"Item {i}"), f"Item {i}") for i in range(5)]
+        logs = []
+
+        async def fake_t(_c, _u, src, *args, **kwargs):
+            return f"译:{src}", True, "ok", 4
+
+        with mock.patch.object(translator, "translate_one", side_effect=fake_t):
+            asyncio.run(
+                translator.run_batch_async(
+                    "http://127.0.0.1:9999",
+                    todo,
+                    "en",
+                    glossary_mod.Glossary(),
+                    config_mod.AppConfig(micro_batch_size=1),
+                    None,
+                    2,
+                    log_cb=logs.append,
+                    prior_done=100,
+                )
+            )
+        self.assertTrue(any("[105/105] 100.0% (本次+5)" in ln for ln in logs), f"logs={logs}")
+
+    def test_server_plan_vram_unlocks_96_slots_on_8gb_gpu_and_scales_down_on_4gb(self):
+        server_mod = importlib.import_module("30_src.server")
+        cfg_8g = config_mod.AppConfig(
+            backend="cuda",
+            auto_vram=True,
+            max_parallel_slots=64,
+            ubatch_size=1024,
+            batch_size=4096,
+            vram_reserve_mb=950,
+            ctx_per_slot=512,
+        )
+        srv_8g = server_mod.LlamaServer(cfg_8g)
+        with mock.patch.object(server_mod, "query_gpu_vram_mb", return_value=(6800, 8188)):
+            with mock.patch("os.path.getsize", return_value=1900 * 1024 * 1024):
+                slots, ctx, ub, _info = srv_8g._plan_vram()
+        self.assertEqual(slots, 96)
+        self.assertEqual(ub, 2048)
+        self.assertEqual(ctx, 96 * 512)
+
+        cfg_4g = config_mod.AppConfig(
+            backend="cuda",
+            auto_vram=True,
+            min_parallel_slots=8,
+            max_parallel_slots=96,
+            ubatch_size=2048,
+            batch_size=8192,
+            vram_reserve_mb=950,
+            ctx_per_slot=512,
+        )
+        srv_4g = server_mod.LlamaServer(cfg_4g)
+        with mock.patch.object(server_mod, "query_gpu_vram_mb", return_value=(3200, 4096)):
+            with mock.patch("os.path.getsize", return_value=1900 * 1024 * 1024):
+                slots4, _ctx4, ub4, _info4 = srv_4g._plan_vram()
+        self.assertLess(slots4, 64)
+        self.assertLessEqual(ub4, 1024)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -1,4 +1,9 @@
-- 修复 **续译断点缺失模型标识头导致被误判为旧版模型重翻** 问题（`30_src/translator.py`、`30_src/gui.py`）：`seed_done_map_from_json()` 写入新断点前强制补全 `_meta.model` 头；缺失模型头时回查 `_report.json` 模型字段并自动就地修复，同时统一「一键汉化」与「继续翻译」的项目 Key，避免断点被误备份清空。
-- 优化 **续译进度显示与加载性能**（`30_src/translator.py`、`30_src/gui.py`）：`run_batch_async()` 支持传入 `prior_done` 累计已完成条数，续译时进度条与日志直接从真实总进度续跑；已有完整断点时跳过冗余的大体积 `.zh.json` 重复解析。
-- 修复 **KV 令牌门控误将短句微包限流并释放本机 GPU 性能**（`30_src/translator.py`、`30_src/server.py`、`30_src/config.py`）：取消对正常微包的 `is_long` 并发封顶、放宽 `kv_budget_ratio` 至 `0.90` 并将默认波次调整为 `10,000` 条减少流水线排空；`LlamaServer._plan_vram()` 按 `Q8_0`/`F16` 实际 KV 显存测算，在 8 GB 及以上显存自动解锁最高 `96` 并发槽与 `ubatch=2048` / `batch=8192`，小显存自动安全降档。
-- 补齐断点模型头写入、报告回退、微包不误限流、累计进度及多显存档位规划回归测试（共 `202` 项离线单元测试全部通过）。
+- 新增 **「05 图片识别」双路线本地截图 OCR 与译图反向回填模块**（`30_src/image_ocr.py`、`30_src/image_inpaint.py`、`30_src/gui.py`、`30_src/config.py`）：
+  - 路线一（推荐）：复用现有 `llama-server.exe (--mmproj)` 本地推理，首选模型为 **PaddleOCR-VL-1.6（`PaddlePaddle/PaddleOCR-VL-1.6-GGUF`，0.9B，Apache-2.0，1.69 GB）**，支持 `--special` 原生 `"Spotting:"` 四点定位坐标输出；保留 **GLM-OCR Q8_0（MIT，1.34 GB）** 作为纯文本识别备选；模型均通过 33Turbo + SHA-256 校验按需下载至 `10_model/ocr/`，与翻译模型完全隔离。
+  - 路线二：调用 Windows 系统离线 OCR（WinRT `Windows.Media.Ocr`），前置询问识别语言并引导安装对应系统语言包，同步提取词级 `BoundingRect` 像素坐标。
+- 新增 **多行合并与语序保持 + 无痕修图与系统默认字体嵌字渲染**（`30_src/image_ocr.py`、`30_src/image_inpaint.py`、`requirements.txt`、`build_exe.py`）：
+  - 基于几何规则自动完成同行碎片合并、横排段落与日文竖排分列聚类，保持自然阅读语序并消除英文断词连字符与中日文多余空格，按块调用本地模型与术语表翻译。
+  - 接入 OpenCV 官方 **LaMa ONNX 无痕修图模型**（`inpainting_lama_2025jan.onnx`，88.3 MB，Apache-2.0，SHA-256 固定，按需下载至 `10_model/inpaint/`），采用局部带上下文裁剪推理与羽化掩码回贴，仅修改文字区域、完整保留非文字原图与 **RGBA 透明通道**，并提供轻量边缘擦除与半透明字幕底条回退模式。
+  - 引入 **Pillow** 轻量化升级：加速截图预览与剪贴板导入（原生支持 WebP/PNG/JPG/BMP 与 EXIF 自动纠偏），使用 Windows 系统默认字体（微软雅黑等）自动二分拟合字号、对比色与描边回填译文，支持原图/译图对比、查看大图、按编辑后译文重绘、保存与复制译图。
+- 修复 **Windows 拖入文件/图片偶发 `0xc0000409` 闪退及异步回调失效问题**（`30_src/gui.py`）：重构 `_install_drop` Win32 窗口子类化回调，禁止在回调内直接重入 Tkinter，改为纯 Python 线程安全队列 + 主线程轮询消费，补齐 64 位 `ctypes.WinDLL` 签名并在 `WM_NCDESTROY` 时安全卸载钩子；同步修复 `_async` 在 `valid=None` 时的回调丢弃与预览槽位竞态。
+- 测试与构建优化（`tests/test_image_ocr.py`、`tests/test_build_exe.py`、`build_exe.py`）：在 Nuitka 构建中排除 `sympy`/`mpmath`/`onnxruntime.tools` 等非运行时依赖以保持单文件精简；补齐 Spotting 坐标解析、多行合并、LaMa 局部裁剪修复、Pillow 系统字体/RGBA 渲染及实机 `WM_DROPFILES` 回归测试（共 `214` 项离线单元测试全部通过）。

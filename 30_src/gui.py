@@ -6,6 +6,7 @@ import asyncio
 import ctypes
 import json
 import os
+import queue
 import random
 import re
 import shutil
@@ -143,6 +144,37 @@ from .translator import (
     write_checkpoint_header,
     write_dict_json_streaming,
 )
+from .image_inpaint import (
+    INPAINT_MODES,
+    LAMA_MODEL_SPEC,
+    download_inpaint_model,
+    is_inpaint_model_ready,
+    render_translated_image,
+)
+from .image_ocr import (
+    OCR_MODEL_CATALOG,
+    OCR_MODEL_DOWNLOAD_NOTICE,
+    OCR_MODEL_SELECT_KEYS,
+    SUPPORTED_IMAGE_EXTS,
+    WIN_OCR_LANGUAGES,
+    OcrTextBlock,
+    WindowsOcrLanguageMissingError,
+    build_windows_ocr_install_guide,
+    copy_image_to_clipboard,
+    download_ocr_model,
+    find_matching_win_ocr_tag,
+    is_ocr_model_ready,
+    list_windows_ocr_languages,
+    make_tk_preview_png,
+    open_windows_language_settings,
+    resolve_ocr_model_key,
+    run_model_ocr,
+    run_windows_ocr,
+    save_clipboard_image_to_png,
+    translate_ocr_blocks,
+    translate_ocr_text,
+    win_lang_code_from_tag,
+)
 from .unity_runtime import (
     DEMOSAIC_KEY_BY_LABEL,
     DEMOSAIC_MODES,
@@ -154,7 +186,7 @@ from .unity_runtime import (
 )
 
 # 内置说明书与支持类型说明（位于主界面右上角按钮）
-USER_MANUAL_TEXT = """按 Ctrl + 1 至 5 切换左侧页面。游戏目录跨页同步，任务进度和运行日志在底部查看。\n\n【一、什么是“基地车模式”？】
+USER_MANUAL_TEXT = """按 Ctrl + 1 至 6 切换左侧页面。游戏目录跨页同步，任务进度和运行日志在底部查看。\n\n【一、什么是“基地车模式”？】
 本程序采用单文件绿色免安装设计：把本 exe 放进任意空文件夹双击，程序会自动在同级目录展开以下结构，不往 C 盘或系统目录写入垃圾文件：
   • 00_input\\   ：存放待翻译 JSON（支持本工具提取文件及 MTool 导出的 ManualTransFile.json）
   • 10_model\\   ：存放本地翻译模型（HY-MT1.5 / Hy-MT3 1.8B GGUF）
@@ -698,7 +730,9 @@ class TranslatorApp:
                 if top < canvas.canvasy(0) or bottom > canvas.canvasy(h):
                     canvas.yview_moveto(max(0, top - h // 3) / max(1, host.winfo_height()))
         self.root.bind("<FocusIn>", reveal, add="+")
-        self._titles = ("游戏汉化", "文件翻译", "Android 打包", "游戏工具", "运行环境")
+        self._titles = ("游戏汉化", "文件翻译", "Android 打包", "游戏工具", "图片识别", "运行环境")
+        self._ocr_page_idx = 4
+        self._env_page_idx = 5
         for i, title in enumerate(self._titles):
             self._pages.append(ttk.Frame(host))
             line = ttk.Frame(sidebar, style="Rail.TFrame")
@@ -719,7 +753,7 @@ class TranslatorApp:
         self._help_menu = help_menu
         help_btn = ttk.Button(sidebar,text="帮助与支持",style="Nav.TButton",command=lambda:help_menu.tk_popup(help_btn.winfo_rootx(),help_btn.winfo_rooty()))
         help_btn.pack(side="bottom",fill="x")
-        game, trans, apk, tools, env = self._pages
+        game, trans, apk, tools, ocr, env = self._pages
         self.game_dir_var = tk.StringVar()
         self.ue_aes_key_var = tk.StringVar(value="")
         self.engine_hint_var = tk.StringVar(value="选择游戏所在文件夹，自动识别引擎和可用操作。")
@@ -863,6 +897,7 @@ class TranslatorApp:
         for v in (self.unity_demosaic_var,self.unity_inspector_var):
             v.trace_add("write", self._plugin_state)
         self.game_dir_var.trace_add("write", self._on_game_dir_changed)
+        self._build_ocr_page(ocr, row, rule, action, caption, hint, choice)
         caption(env, "硬件与模型")
         self.ready_lbl = ttk.Label(env, text="检测中…", style="Warn.TLabel")
         self.ready_lbl.pack(anchor="w")
@@ -918,7 +953,7 @@ class TranslatorApp:
         for i, (button, _) in enumerate(self._nav):
             self._tip(button, lambda i=i: f"Ctrl + {i+1}   ·   Ctrl + O 选择文件或目录")
         self._show_page(0)
-        self._nav[4][0].configure(width=16)
+        self._nav[self._env_page_idx][0].configure(width=16)
         self._canvas.bind("<Configure>", self._fit_page_text, add="+")
 
     def _sync_body_height(self):
@@ -1170,7 +1205,7 @@ class TranslatorApp:
             ok = bool(self.cfg.external_api_model and self.cfg.external_api_base_url)
             self.ready_lbl.configure(text=("外部 API 已配置" if ok else "外部 API 待配置") + "  ·  本地模型 " + (os.path.basename(model_rel) if model_ok else "未安装"),
                                      style="Ready.TLabel" if ok else "Warn.TLabel")
-            self._nav[4][0].configure(text="05    运行环境" if ok else "05    API 待配置")
+            self._nav[self._env_page_idx][0].configure(text="06    运行环境" if ok else "06    API 待配置")
             self.btn_deploy.configure(text="检查本地环境" if model_ok and llama_ok else "部署本地环境（可选）")
             return
         if llama_ok and model_ok:
@@ -1184,7 +1219,7 @@ class TranslatorApp:
                 miss.append("翻译模型")
             self.ready_lbl.configure(text=f"本地缺少 {'、'.join(miss)}", style="Warn.TLabel")
             self.btn_deploy.configure(text="一键展开部署（自动测速下载）")
-        self._nav[4][0].configure(text="05    运行环境" if llama_ok and model_ok else "05    环境待部署")
+        self._nav[self._env_page_idx][0].configure(text="06    运行环境" if llama_ok and model_ok else "06    环境待部署")
         if hasattr(self, "api_mode_lbl_var"):
             self.api_mode_lbl_var.set(self._format_api_mode_label())
         if hasattr(self, "quant_var") and hasattr(self, "_space_label"):
@@ -1630,7 +1665,7 @@ class TranslatorApp:
             self.api_mode_lbl_var.set(self._format_api_mode_label())
         self._space()
         self._refresh_turbo()
-        if self._return_page is not None and self._screen == 4:
+        if self._return_page is not None and self._screen == self._env_page_idx:
             self._show_page(self._return_page)
         self._return_page = None
 
@@ -1691,7 +1726,7 @@ class TranslatorApp:
             except Exception as exc:
                 results.append((False, str(exc)))
         def poll():
-            if not (valid() if valid else self._generation == version):
+            if self._closing or not (valid() if valid else (True if version is None else self._generation == version)):
                 return
             if not results:
                 self.root.after(50, poll)
@@ -1770,14 +1805,34 @@ class TranslatorApp:
         if sys.platform != "win32":
             return
         from ctypes import wintypes as w
-        shell, com = ctypes.windll.shell32, ctypes.windll.comctl32
+        user32 = ctypes.WinDLL("user32")
+        shell = ctypes.WinDLL("shell32")
+        com = ctypes.WinDLL("comctl32")
         ptr = ctypes.c_ssize_t
-        callback = ctypes.WINFUNCTYPE(ptr, w.HWND, w.UINT, w.WPARAM, w.LPARAM, ptr, ptr)
+        uptr = ctypes.c_size_t
+        callback = ctypes.WINFUNCTYPE(ptr, w.HWND, w.UINT, w.WPARAM, w.LPARAM, uptr, uptr)
+        user32.GetParent.argtypes = [w.HWND]
+        user32.GetParent.restype = w.HWND
         com.DefSubclassProc.restype = ptr
-        com.DefSubclassProc.argtypes = [w.HWND,w.UINT,w.WPARAM,w.LPARAM]
-        shell.DragQueryFileW.argtypes = [w.HANDLE,w.UINT,w.LPWSTR,w.UINT]
+        com.DefSubclassProc.argtypes = [w.HWND, w.UINT, w.WPARAM, w.LPARAM]
+        com.SetWindowSubclass.argtypes = [w.HWND, callback, uptr, uptr]
+        com.SetWindowSubclass.restype = w.BOOL
+        com.RemoveWindowSubclass.argtypes = [w.HWND, callback, uptr]
+        com.RemoveWindowSubclass.restype = w.BOOL
+        shell.DragAcceptFiles.argtypes = [w.HWND, w.BOOL]
+        shell.DragAcceptFiles.restype = None
+        shell.DragQueryFileW.argtypes = [w.HANDLE, w.UINT, w.LPWSTR, w.UINT]
+        shell.DragQueryFileW.restype = w.UINT
+        shell.DragFinish.argtypes = [w.HANDLE]
+        shell.DragFinish.restype = None
+        drop_queue: queue.SimpleQueue[str] = queue.SimpleQueue()
+        self._drop_queue = drop_queue
+        self._drop_libs = (user32, shell, com)
+
         def dropped(path):
-            if self.is_busy or self.root.grab_current():
+            if self._closing or self.is_busy or self.root.grab_current():
+                return
+            if not path:
                 return
             if os.path.isdir(path):
                 self.game_dir_var.set(path)
@@ -1785,19 +1840,75 @@ class TranslatorApp:
             elif path.lower().endswith(".json"):
                 self.input_var.set(path)
                 self._show_page(1)
+            elif path.lower().endswith(SUPPORTED_IMAGE_EXTS):
+                self._set_ocr_image(path)
+                self._show_page(self._ocr_page_idx)
+
+        def poll_drops():
+            if self._closing:
+                return
+            try:
+                if not self.root.winfo_exists():
+                    return
+            except tk.TclError:
+                return
+            latest = None
+            while True:
+                try:
+                    latest = drop_queue.get_nowait()
+                except queue.Empty:
+                    break
+            if latest is not None:
+                try:
+                    dropped(latest)
+                except Exception as exc:
+                    try:
+                        self._log(f"[拖入处理失败] {exc}")
+                    except Exception:
+                        pass
+            try:
+                if not self._closing:
+                    self.root.after(60, poll_drops)
+            except tk.TclError:
+                pass
+
+        # 回调内禁止调用任何 Tk/Tcl API，仅将路径写入线程安全队列，避免重入引发 GIL 崩溃
         @callback
         def proc(hwnd, msg, wp, lp, ident, ref):
-            if msg == 0x233:
-                buf = ctypes.create_unicode_buffer(32768)
-                shell.DragQueryFileW(wp, 0, buf, len(buf))
-                shell.DragFinish(w.HANDLE(wp))
-                self.root.after_idle(dropped, buf.value)
+            if msg == 0x0082:
+                try:
+                    com.RemoveWindowSubclass(hwnd, proc, ident)
+                except Exception:
+                    pass
+                return com.DefSubclassProc(hwnd, msg, wp, lp)
+            if msg == 0x0233:
+                hdrop = w.HANDLE(wp)
+                try:
+                    count = shell.DragQueryFileW(hdrop, 0xFFFFFFFF, None, 0)
+                    if count > 0:
+                        needed = shell.DragQueryFileW(hdrop, 0, None, 0)
+                        if 0 < needed < 32768:
+                            buf = ctypes.create_unicode_buffer(needed + 1)
+                            if shell.DragQueryFileW(hdrop, 0, buf, needed + 1):
+                                drop_queue.put(buf.value)
+                except Exception:
+                    pass
+                finally:
+                    try:
+                        shell.DragFinish(hdrop)
+                    except Exception:
+                        pass
                 return 0
-            return com.DefSubclassProc(hwnd,msg,wp,lp)
+            return com.DefSubclassProc(hwnd, msg, wp, lp)
+
         self._drop_proc = proc
-        hwnd = w.HWND(ctypes.windll.user32.GetParent(self.root.winfo_id()))
-        if com.SetWindowSubclass(hwnd, proc, 1, 0):
+        raw_id = self.root.winfo_id()
+        parent = user32.GetParent(w.HWND(raw_id))
+        hwnd = w.HWND(parent if parent else raw_id)
+        self._drop_hwnd = hwnd
+        if hwnd and com.SetWindowSubclass(hwnd, proc, 1, 0):
             shell.DragAcceptFiles(hwnd, True)
+            self.root.after(60, poll_drops)
 
     def _glossary(self):
         path = Path(self.cfg.glossary_abs_path)
@@ -2266,7 +2377,7 @@ class TranslatorApp:
         llama_ok, model_ok, _ = check_ready()
         if not (llama_ok and model_ok):
             self._return_page = self._screen
-            self._show_page(4)
+            self._show_page(self._env_page_idx)
             messagebox.showwarning("环境未就绪", "请先在「运行环境」点击部署按钮下载推理引擎与翻译模型（或在「外部 API / 混合模式...」切换全程外部 API）。")
             return False
         return True
@@ -4884,6 +4995,864 @@ class TranslatorApp:
         except Exception as e:
             self._log(f"[卸载失败] {e}")
             messagebox.showerror("卸载失败", str(e))
+
+    # 图片识别（双路线本地 OCR + 截图翻译）
+    def _build_ocr_page(self, ocr, row, rule, action, caption, hint, choice):
+        init_route = (getattr(self.cfg, "ocr_route", "model") or "model").strip().lower()
+        if init_route not in ("model", "windows"):
+            init_route = "model"
+        self.ocr_route_var = tk.StringVar(value=init_route)
+        self.ocr_model_key_var = tk.StringVar(value=resolve_ocr_model_key(getattr(self.cfg, "ocr_model_key", "PaddleOCR-VL-1.6")))
+        self._ocr_model_labels = [str(OCR_MODEL_CATALOG[k]["label"]) for k in OCR_MODEL_SELECT_KEYS]
+        self._ocr_model_key_by_label = {str(OCR_MODEL_CATALOG[k]["label"]): k for k in OCR_MODEL_SELECT_KEYS}
+        self.ocr_model_label_var = tk.StringVar(value=str(OCR_MODEL_CATALOG[self.ocr_model_key_var.get()]["label"]))
+        self.ocr_model_status_var = tk.StringVar(value="")
+
+        self._ocr_inpaint_labels = [lbl for _k, lbl in INPAINT_MODES]
+        self._ocr_inpaint_key_by_label = {lbl: k for k, lbl in INPAINT_MODES}
+        self._ocr_inpaint_label_by_key = {k: lbl for k, lbl in INPAINT_MODES}
+        init_inp = (getattr(self.cfg, "ocr_inpaint_mode", "lama") or "lama").strip().lower()
+        if init_inp not in self._ocr_inpaint_label_by_key:
+            init_inp = "lama"
+        self.ocr_inpaint_mode_var = tk.StringVar(value=init_inp)
+        self.ocr_inpaint_label_var = tk.StringVar(value=self._ocr_inpaint_label_by_key[init_inp])
+        self.ocr_merge_lines_var = tk.BooleanVar(value=bool(getattr(self.cfg, "ocr_merge_lines", True)))
+        self.ocr_inpaint_status_var = tk.StringVar(value="")
+        self._ocr_blocks: list[OcrTextBlock] = []
+        self._ocr_rendered_path: str = ""
+        self._ocr_show_rendered: bool = False
+
+        self._ocr_win_lang_labels = [lbl for _tag, lbl, _cap, _code in WIN_OCR_LANGUAGES]
+        self._ocr_win_tag_by_label = {lbl: tag for tag, lbl, _cap, _code in WIN_OCR_LANGUAGES}
+        self._ocr_win_label_by_tag = {tag: lbl for tag, lbl, _cap, _code in WIN_OCR_LANGUAGES}
+        init_wtag = getattr(self.cfg, "ocr_win_lang", "ja-JP") or "ja-JP"
+        if init_wtag not in self._ocr_win_label_by_tag:
+            init_wtag = "ja-JP"
+        self.ocr_win_lang_var = tk.StringVar(value=init_wtag)
+        self.ocr_win_lang_label_var = tk.StringVar(value=self._ocr_win_label_by_tag[init_wtag])
+        self.ocr_win_status_var = tk.StringVar(value="点击「重新检测」检查本机离线 OCR 语言包。")
+        self._ocr_win_installed: list[tuple[str, str]] | None = None
+        self._ocr_win_prompted = False
+
+        self.ocr_img_var = tk.StringVar(value="")
+        self.ocr_img_info_var = tk.StringVar(value="支持 PNG / JPG / WebP / BMP，可拖入或按 Ctrl+V 粘贴剪贴板截图。")
+        self._ocr_preview_photo = None
+        self._ocr_preview_seq = 0
+
+        caption(ocr, "识别路线")
+        route_row = row(ocr)
+        rb_model = ttk.Radiobutton(
+            route_row,
+            text="专用本地 OCR 模型（推荐 · 识别率高 / 未来适用率高）",
+            value="model",
+            variable=self.ocr_route_var,
+            cursor="hand2",
+            command=lambda: self._on_ocr_route_clicked("model"),
+        )
+        rb_model.pack(side="left", padx=(0, 14))
+        rb_win = ttk.Radiobutton(
+            route_row,
+            text="Windows 系统离线 OCR（免下大模型 · 需系统语言包）",
+            value="windows",
+            variable=self.ocr_route_var,
+            cursor="hand2",
+            command=lambda: self._on_ocr_route_clicked("windows"),
+        )
+        rb_win.pack(side="left")
+        self._actions.extend([rb_model, rb_win])
+
+        self._ocr_route_host = ttk.Frame(ocr)
+        self._ocr_route_host.pack(fill="x", pady=(6, 0))
+
+        # 路线一：专用本地 OCR 模型
+        self._ocr_model_frame = ttk.Frame(self._ocr_route_host)
+        mrow = row(self._ocr_model_frame)
+        ttk.Label(mrow, text="OCR 模型").pack(side="left")
+        self.ocr_model_cb = choice(mrow, self.ocr_model_label_var, tuple(self._ocr_model_labels), 38)
+        self.ocr_model_cb.bind("<<ComboboxSelected>>", self._on_ocr_model_selected)
+        self.btn_ocr_dl_model = action(mrow, "下载 / 校验 OCR 模型", self._start_ocr_model_download, "Secondary")
+        self._ocr_model_status_lbl = ttk.Label(self._ocr_model_frame, textvariable=self.ocr_model_status_var, style="Sub.TLabel", wraplength=640)
+        self._ocr_model_status_lbl.pack(anchor="w", pady=(4, 0))
+        hint(self._ocr_model_frame, "提示：本路线需额外执行一次独立模型下载（保存至 10_model/ocr/），识别率高且未来图片补丁可直接复用同一底座。")
+
+        # 路线二：Windows 系统离线 OCR
+        self._ocr_win_frame = ttk.Frame(self._ocr_route_host)
+        wrow = row(self._ocr_win_frame)
+        ttk.Label(wrow, text="识别语言（前置）").pack(side="left")
+        self.ocr_win_lang_cb = choice(wrow, self.ocr_win_lang_label_var, tuple(self._ocr_win_lang_labels), 18)
+        self.ocr_win_lang_cb.bind("<<ComboboxSelected>>", self._on_ocr_win_lang_selected)
+        action(wrow, "打开语言设置", self._open_win_ocr_settings, lock=False)
+        action(wrow, "安装指引", self._show_win_ocr_guide, lock=False)
+        action(wrow, "重新检测", self._refresh_win_ocr_languages, lock=False)
+        self._ocr_win_status_lbl = ttk.Label(self._ocr_win_frame, textvariable=self.ocr_win_status_var, style="Sub.TLabel", wraplength=640)
+        self._ocr_win_status_lbl.pack(anchor="w", pady=(4, 0))
+
+        self._refresh_ocr_model_status()
+        self._sync_ocr_route_view()
+        inpaint_row = row(ocr)
+        ttk.Label(inpaint_row, text="图片回填").pack(side="left")
+        self.ocr_inpaint_cb = choice(inpaint_row, self.ocr_inpaint_label_var, tuple(self._ocr_inpaint_labels), 18)
+        self.ocr_inpaint_cb.bind("<<ComboboxSelected>>", self._on_ocr_inpaint_selected)
+        chk_merge = ttk.Checkbutton(
+            inpaint_row,
+            text="多行合并保持语序",
+            variable=self.ocr_merge_lines_var,
+            command=self._persist_ocr_settings,
+            cursor="hand2",
+        )
+        chk_merge.pack(side="left", padx=(10, 10))
+        self._actions.append(chk_merge)
+        self.btn_ocr_dl_inpaint = action(inpaint_row, "下载/校验修图模型", self._start_inpaint_model_download, "Secondary")
+        self._ocr_inpaint_status_lbl = ttk.Label(ocr, textvariable=self.ocr_inpaint_status_var, style="Sub.TLabel", wraplength=640)
+        self._ocr_inpaint_status_lbl.pack(anchor="w", pady=(2, 0))
+        self._refresh_inpaint_model_status()
+        rule(ocr)
+
+        caption(ocr, "上传截图")
+        img_row = row(ocr)
+        action(img_row, "选择截图", self._browse_ocr_image, side="right")
+        action(img_row, "粘贴剪贴板", self._paste_ocr_clipboard, side="right")
+        action(img_row, "清除", self._clear_ocr_image, side="right")
+        self._ocr_img_entry = ttk.Entry(img_row, textvariable=self.ocr_img_var, style="Desk.TEntry", width=18)
+        self._ocr_img_entry.pack(side="left", fill="x", expand=True)
+        self._actions.append(self._ocr_img_entry)
+        self._tip(self._ocr_img_entry, self.ocr_img_var.get)
+
+        pv_row = ttk.Frame(ocr)
+        pv_row.pack(fill="x", pady=(6, 0))
+        self._ocr_preview_lbl = ttk.Label(pv_row, text="暂无截图预览", style="Sub.TLabel", anchor="center")
+        self._ocr_preview_lbl.pack(side="left", padx=(0, 10))
+        ttk.Label(pv_row, textvariable=self.ocr_img_info_var, style="Sub.TLabel", wraplength=320).pack(side="left", anchor="w", fill="x", expand=True)
+        pv_btns = ttk.Frame(pv_row)
+        pv_btns.pack(side="right", anchor="e")
+        pv_top = ttk.Frame(pv_btns)
+        pv_top.pack(anchor="e", pady=(0, 4))
+        pv_bot = ttk.Frame(pv_btns)
+        pv_bot.pack(anchor="e")
+        self.btn_ocr_toggle_pv = action(pv_top, "切换原图/译图", self._toggle_ocr_preview_view, lock=False)
+        self.btn_ocr_viewer = action(pv_top, "查看大图", self._open_ocr_image_viewer, lock=False)
+        self.btn_ocr_save_img = action(pv_bot, "保存译图", self._save_ocr_rendered_image, lock=False)
+        self.btn_ocr_copy_img = action(pv_bot, "复制译图", self._copy_ocr_rendered_image, lock=False)
+        self._sync_ocr_rendered_buttons()
+
+        rule(ocr)
+        act_row = row(ocr)
+        self.btn_ocr_run = action(act_row, "识别并回填译图", lambda: self._start_ocr_job(do_ocr=True, do_translate=True, do_render=True), "Primary")
+        self.btn_ocr_only = action(act_row, "仅 OCR 识别", lambda: self._start_ocr_job(do_ocr=True, do_translate=False, do_render=False), "Secondary")
+        self.btn_ocr_trans = action(act_row, "仅翻译原文", lambda: self._start_ocr_job(do_ocr=False, do_translate=True, do_render=False), "Secondary")
+        self.btn_ocr_rerender = action(act_row, "按当前译文重绘", self._rerender_ocr_image_from_text, "Secondary")
+        action(act_row, "复制译文", self._copy_ocr_translation, lock=False)
+
+        res_grid = ttk.Frame(ocr)
+        res_grid.pack(fill="x", pady=(6, 0))
+        res_grid.columnconfigure(0, weight=1, uniform="ocr_cols")
+        res_grid.columnconfigure(1, weight=1, uniform="ocr_cols")
+
+        left_box = ttk.Frame(res_grid)
+        left_box.grid(row=0, column=0, sticky="nsew", padx=(0, 6))
+        ttk.Label(left_box, text="OCR 识别原文（可手动修正）", style="Sub.TLabel").pack(anchor="w", pady=(0, 2))
+        self.ocr_src_text = tk.Text(left_box, height=6, wrap="word", font=("Microsoft YaHei UI", 9), bg="#141B23", fg="#E6EDF5", insertbackground="#E6EDF5", relief="solid", borderwidth=1)
+        self.ocr_src_text.pack(fill="x", expand=True)
+
+        right_box = ttk.Frame(res_grid)
+        right_box.grid(row=0, column=1, sticky="nsew", padx=(6, 0))
+        ttk.Label(right_box, text="本地译文（复用 Hy-MT3 + 术语表）", style="Sub.TLabel").pack(anchor="w", pady=(0, 2))
+        self.ocr_dst_text = tk.Text(right_box, height=6, wrap="word", font=("Microsoft YaHei UI", 9), bg="#141B23", fg="#E6EDF5", insertbackground="#E6EDF5", relief="solid", borderwidth=1)
+        self.ocr_dst_text.pack(fill="x", expand=True)
+
+        def _paste_hotkey(event):
+            if self._screen != self._ocr_page_idx or self.is_busy:
+                return
+            if isinstance(event.widget, (tk.Text, tk.Entry, ttk.Entry)):
+                return
+            self._paste_ocr_clipboard()
+            return "break"
+
+        self.root.bind("<Control-v>", _paste_hotkey, add="+")
+        self.root.bind("<Control-V>", _paste_hotkey, add="+")
+
+    def _sync_ocr_route_view(self):
+        route = self.ocr_route_var.get()
+        if route == "windows":
+            self._ocr_model_frame.pack_forget()
+            if not self._ocr_win_frame.winfo_manager():
+                self._ocr_win_frame.pack(fill="x")
+        else:
+            self._ocr_win_frame.pack_forget()
+            if not self._ocr_model_frame.winfo_manager():
+                self._ocr_model_frame.pack(fill="x")
+        self._sync_body_height()
+
+    def _persist_ocr_settings(self):
+        try:
+            self.cfg.ocr_route = self.ocr_route_var.get()
+            self.cfg.ocr_model_key = self.ocr_model_key_var.get()
+            self.cfg.ocr_win_lang = self.ocr_win_lang_var.get()
+            self.cfg.ocr_inpaint_mode = self.ocr_inpaint_mode_var.get()
+            self.cfg.ocr_merge_lines = bool(self.ocr_merge_lines_var.get())
+            save_config(self.cfg)
+        except Exception as exc:
+            self._log(f"[WARN] 保存 OCR 设置失败: {exc}")
+
+    def _on_ocr_inpaint_selected(self, _event=None):
+        mode = self._ocr_inpaint_key_by_label.get(self.ocr_inpaint_label_var.get(), "lama")
+        self.ocr_inpaint_mode_var.set(mode)
+        self._refresh_inpaint_model_status()
+        self._persist_ocr_settings()
+
+    def _refresh_inpaint_model_status(self):
+        mode = self.ocr_inpaint_mode_var.get()
+        if mode == "lama":
+            ready, msg = is_inpaint_model_ready()
+            self.ocr_inpaint_status_var.set(msg)
+            self._ocr_inpaint_status_lbl.configure(style="Ready.TLabel" if ready else "Warn.TLabel")
+        elif mode == "banner":
+            self.ocr_inpaint_status_var.set("半透明字幕底条模式（免修图模型，高可读性兜底，保留透明通道）。")
+            self._ocr_inpaint_status_lbl.configure(style="Ready.TLabel")
+        else:
+            self.ocr_inpaint_status_var.set("轻量边缘擦除模式（免修图模型，纯 numpy 环状填充，适合纯色对话框）。")
+            self._ocr_inpaint_status_lbl.configure(style="Ready.TLabel")
+
+    def _sync_ocr_rendered_buttons(self):
+        has_ren = bool(self._ocr_rendered_path and os.path.isfile(self._ocr_rendered_path))
+        has_img = bool(self.ocr_img_var.get().strip() and os.path.isfile(self.ocr_img_var.get().strip()))
+        st_ren = "normal" if has_ren else "disabled"
+        st_view = "normal" if (has_ren or has_img) else "disabled"
+        self.btn_ocr_toggle_pv.configure(state=st_ren)
+        self.btn_ocr_save_img.configure(state=st_ren)
+        self.btn_ocr_copy_img.configure(state=st_ren)
+        self.btn_ocr_viewer.configure(state=st_view)
+
+    def _start_inpaint_model_download(self):
+        if self.is_busy:
+            return
+        ready, _ = is_inpaint_model_ready()
+        prompt = (
+            f"检测到 {LAMA_MODEL_SPEC['label']} 本地文件已存在，是否重新执行 SHA-256 校验（必要时重下）？"
+            if ready
+            else f"即将下载：{LAMA_MODEL_SPEC['label']}\n\n"
+            "模型保存至 10_model/inpaint/，通过 33Turbo 加速并执行 SHA-256 校验。\n"
+            "下载完成后可对复杂 CG/插画上的文字执行无痕去字与译文回填。"
+        )
+        if not messagebox.askyesno("确认下载无痕修图模型", prompt, default="yes"):
+            return
+        self.cancel_event.clear()
+        self._set_busy(True, "translate")
+        self._set_progress(0.0, "正在准备下载 LaMa 无痕修图模型…")
+
+        def _worker():
+            try:
+                download_inpaint_model(
+                    log_cb=self._log,
+                    progress_cb=lambda frac, txt: self._set_progress(frac * 100.0, txt),
+                    cancel_event=self.cancel_event,
+                )
+                self._set_progress(100.0, "LaMa 无痕修图模型已就绪")
+                self.root.after(0, self._refresh_inpaint_model_status)
+            except Exception as exc:
+                self._log(f"[修图模型下载失败] {exc}")
+                self._set_progress(-1, "修图模型下载已取消或失败")
+                if not self.cancel_event.is_set():
+                    self.root.after(0, lambda err=str(exc): messagebox.showerror("修图模型下载失败", err))
+            finally:
+                self._set_busy(False)
+
+        threading.Thread(target=_worker, daemon=True).start()
+
+    def _refresh_ocr_model_status(self):
+        mk = resolve_ocr_model_key(self.ocr_model_key_var.get())
+        self.ocr_model_key_var.set(mk)
+        ready, msg = is_ocr_model_ready(mk)
+        self.ocr_model_status_var.set(msg)
+        if hasattr(self, "_ocr_model_status_lbl"):
+            self._ocr_model_status_lbl.configure(style="Ready.TLabel" if ready else "Warn.TLabel")
+        if hasattr(self, "btn_ocr_dl_model"):
+            self.btn_ocr_dl_model.configure(text="重新校验模型" if ready else "下载 OCR 模型")
+
+    def _on_ocr_model_selected(self, _event=None):
+        lbl = self.ocr_model_label_var.get()
+        mk = self._ocr_model_key_by_label.get(lbl, OCR_MODEL_SELECT_KEYS[0])
+        self.ocr_model_key_var.set(mk)
+        self._refresh_ocr_model_status()
+
+    def _on_ocr_route_clicked(self, route: str):
+        self.ocr_route_var.set(route)
+        self._sync_ocr_route_view()
+        if route == "windows":
+            if not self._ocr_win_prompted:
+                self._ocr_win_prompted = True
+                self._ask_win_ocr_language_dialog()
+            else:
+                self._refresh_win_ocr_languages()
+        else:
+            self._refresh_ocr_model_status()
+
+    def _ask_win_ocr_language_dialog(self):
+        win = tk.Toplevel(self.root)
+        win.title("选择截图识别语言")
+        win.transient(self.root)
+        win.grab_set()
+        frm = ttk.Frame(win, padding=14)
+        frm.pack(fill="both", expand=True)
+        ttk.Label(
+            frm,
+            text="Windows 离线 OCR 需要对应语言的离线识别包。\n请先选择你准备识别的截图源语言：",
+            wraplength=420,
+        ).pack(anchor="w", pady=(0, 8))
+        pick_var = tk.StringVar(value=self.ocr_win_lang_label_var.get())
+        cb = ttk.Combobox(frm, textvariable=pick_var, values=tuple(self._ocr_win_lang_labels), state="readonly", width=26)
+        cb.pack(anchor="w", pady=(0, 12))
+        btns = ttk.Frame(frm)
+        btns.pack(fill="x")
+
+        def _confirm():
+            tag = self._ocr_win_tag_by_label.get(pick_var.get(), "ja-JP")
+            self.ocr_win_lang_var.set(tag)
+            self.ocr_win_lang_label_var.set(self._ocr_win_label_by_tag.get(tag, pick_var.get()))
+            win.destroy()
+            self._refresh_win_ocr_languages(show_missing_prompt=True)
+
+        ttk.Button(btns, text="确认并检测系统语言包", style="Primary.TButton", command=_confirm).pack(side="left")
+        ttk.Button(btns, text="取消", command=win.destroy).pack(side="right")
+        self._fit_dialog_window(win, min_w=420, min_h=170)
+
+    def _on_ocr_win_lang_selected(self, _event=None):
+        tag = self._ocr_win_tag_by_label.get(self.ocr_win_lang_label_var.get(), "ja-JP")
+        self.ocr_win_lang_var.set(tag)
+        self._update_win_ocr_status_display()
+
+    def _update_win_ocr_status_display(self, show_missing_prompt: bool = False):
+        tag = self.ocr_win_lang_var.get()
+        installed = self._ocr_win_installed
+        if installed is None:
+            return
+        matched = find_matching_win_ocr_tag(tag, installed)
+        if matched:
+            self.ocr_win_status_var.set(f"已检测到可用离线 OCR 语言包：{matched}（可直接离线识别）。")
+            self._ocr_win_status_lbl.configure(style="Ready.TLabel")
+        else:
+            installed_txt = ", ".join(t for t, _ in installed) if installed else "无"
+            self.ocr_win_status_var.set(f"未安装「{tag}」离线 OCR 包（当前已装：{installed_txt}）。请点击「打开语言设置」或「安装指引」。")
+            self._ocr_win_status_lbl.configure(style="Warn.TLabel")
+            if show_missing_prompt:
+                self._show_win_ocr_guide()
+
+    def _refresh_win_ocr_languages(self, show_missing_prompt: bool = False):
+        self.ocr_win_status_var.set("正在检测系统已安装的离线 OCR 语言包…")
+        def _work():
+            return list_windows_ocr_languages()
+        def _done(langs):
+            self._ocr_win_installed = langs
+            self._update_win_ocr_status_display(show_missing_prompt=show_missing_prompt)
+        self._async(_work, None, _done, valid=lambda: not self._closing)
+
+    def _open_win_ocr_settings(self):
+        if not open_windows_language_settings():
+            messagebox.showinfo("提示", "未能自动打开系统设置，请手动前往：设置 → 时间和语言 → 语言和区域。")
+
+    def _show_win_ocr_guide(self):
+        tag = self.ocr_win_lang_var.get()
+        guide = build_windows_ocr_install_guide(tag)
+        win = tk.Toplevel(self.root)
+        win.title("Windows 离线 OCR 语言包安装指引")
+        win.transient(self.root)
+        win.grab_set()
+        frm = ttk.Frame(win, padding=14)
+        frm.pack(fill="both", expand=True)
+        ttk.Label(frm, text=guide, wraplength=500, justify="left").pack(anchor="w", pady=(0, 10))
+        btns = ttk.Frame(frm)
+        btns.pack(fill="x")
+        ttk.Button(btns, text="打开 Windows 语言设置", style="Primary.TButton", command=self._open_win_ocr_settings).pack(side="left", padx=(0, 8))
+        ttk.Button(btns, text="重新检测", command=lambda: (win.destroy(), self._refresh_win_ocr_languages())).pack(side="left")
+        ttk.Button(btns, text="切回专用 OCR 模型", command=lambda: (win.destroy(), self._on_ocr_route_clicked("model"))).pack(side="left", padx=(8, 0))
+        ttk.Button(btns, text="关闭", command=win.destroy).pack(side="right")
+        self._fit_dialog_window(win, min_w=520, min_h=240)
+
+    def _start_ocr_model_download(self):
+        if self.is_busy:
+            return
+        mk = resolve_ocr_model_key(self.ocr_model_key_var.get())
+        spec = OCR_MODEL_CATALOG[mk]
+        ready, _ = is_ocr_model_ready(mk)
+        prompt = (
+            f"检测到 {mk} 本地文件已存在，是否重新执行 SHA-256 校验（必要时重下）？\n\n" + OCR_MODEL_DOWNLOAD_NOTICE
+            if ready
+            else f"即将下载：{spec['label']}\n\n" + OCR_MODEL_DOWNLOAD_NOTICE
+        )
+        if not messagebox.askyesno("确认二次下载 OCR 模型", prompt, default="yes"):
+            return
+        self._persist_ocr_settings()
+        self.cancel_event.clear()
+        self._set_busy(True, "translate")
+        self._set_progress(0.0, f"正在准备下载 OCR 模型 {mk}…")
+
+        def _worker():
+            try:
+                download_ocr_model(
+                    mk,
+                    log_cb=self._log,
+                    progress_cb=lambda frac, txt: self._set_progress(frac * 100.0, txt),
+                    cancel_event=self.cancel_event,
+                )
+                self._set_progress(100.0, f"OCR 模型 {mk} 已就绪")
+                self.root.after(0, self._refresh_ocr_model_status)
+            except Exception as exc:
+                self._log(f"[OCR模型下载失败] {exc}")
+                self._set_progress(-1, "OCR 模型下载已取消或失败")
+                if not self.cancel_event.is_set():
+                    self.root.after(0, lambda err=str(exc): messagebox.showerror("OCR 模型下载失败", err))
+            finally:
+                self._set_busy(False)
+
+        threading.Thread(target=_worker, daemon=True).start()
+
+    def _browse_ocr_image(self):
+        exts = " ".join(f"*{e}" for e in SUPPORTED_IMAGE_EXTS)
+        p = filedialog.askopenfilename(title="选择要识别的游戏截图", filetypes=[("图片文件", exts), ("全部文件", "*.*")])
+        if p:
+            self._set_ocr_image(p)
+
+    def _paste_ocr_clipboard(self):
+        if self.is_busy:
+            return
+        def _work():
+            return save_clipboard_image_to_png()
+        def _done(path):
+            if path:
+                self._set_ocr_image(path)
+                self._log(f"[OCR] 已从剪贴板导入截图: {os.path.basename(path)}")
+            else:
+                messagebox.showinfo("提示", "剪贴板中没有检测到图片，请先截图（如 Win+Shift+S）后再粘贴。")
+        self._async(_work, None, _done, valid=lambda: not self._closing and not self.is_busy)
+
+    def _clear_ocr_image(self):
+        self.ocr_img_var.set("")
+        self._ocr_blocks = []
+        self._ocr_rendered_path = ""
+        self._ocr_show_rendered = False
+        self._ocr_preview_photo = None
+        self._ocr_preview_seq = getattr(self, "_ocr_preview_seq", 0) + 1
+        self._ocr_preview_lbl.configure(image="", text="暂无截图预览")
+        self.ocr_img_info_var.set("支持 PNG / JPG / WebP / BMP，可拖入或按 Ctrl+V 粘贴剪贴板截图。")
+        self._sync_ocr_rendered_buttons()
+
+    def _refresh_ocr_preview_display(self, display_path: str, label_tag: str = ""):
+        if not display_path or not os.path.isfile(display_path):
+            self._ocr_preview_lbl.configure(image="", text="找不到图片")
+            self._sync_ocr_rendered_buttons()
+            return
+        try:
+            sz_kb = os.path.getsize(display_path) / 1024.0
+        except OSError:
+            self._ocr_preview_lbl.configure(image="", text="无法读取图片")
+            self._sync_ocr_rendered_buttons()
+            return
+        self._ocr_preview_seq = getattr(self, "_ocr_preview_seq", 0) + 1
+        seq = self._ocr_preview_seq
+        pv_dst = os.path.join(WORK_DIR, "ocr_clips", f"_preview_{seq % 4}.png")
+        def _work():
+            return make_tk_preview_png(display_path, pv_dst, max_w=260, max_h=120)
+        def _done(res):
+            tag = f"【{label_tag}】" if label_tag else ""
+            if res:
+                pv_path, ow, oh = res
+                try:
+                    photo = tk.PhotoImage(file=pv_path)
+                    self._ocr_preview_photo = photo
+                    self._ocr_preview_lbl.configure(image=photo, text="")
+                except Exception:
+                    self._ocr_preview_lbl.configure(image="", text="已选择图片")
+                dim_txt = f"{ow}×{oh} px · " if ow and oh else ""
+                self.ocr_img_info_var.set(f"{tag}{os.path.basename(display_path)}\n{dim_txt}{sz_kb:.1f} KB")
+            else:
+                self._ocr_preview_lbl.configure(image="", text="已选择图片")
+                self.ocr_img_info_var.set(f"{tag}{os.path.basename(display_path)} · {sz_kb:.1f} KB")
+            self._sync_ocr_rendered_buttons()
+        self._async(
+            _work,
+            None,
+            _done,
+            valid=lambda s=seq: not self._closing and getattr(self, "_ocr_preview_seq", 0) == s,
+        )
+
+    def _set_ocr_image(self, path: str):
+        self.ocr_img_var.set(path)
+        self._ocr_blocks = []
+        self._ocr_rendered_path = ""
+        self._ocr_show_rendered = False
+        self._refresh_ocr_preview_display(path, "原图")
+
+    def _toggle_ocr_preview_view(self):
+        if not (self._ocr_rendered_path and os.path.isfile(self._ocr_rendered_path)):
+            return
+        self._ocr_show_rendered = not self._ocr_show_rendered
+        if self._ocr_show_rendered:
+            self._refresh_ocr_preview_display(self._ocr_rendered_path, "译图")
+        else:
+            self._refresh_ocr_preview_display(self.ocr_img_var.get().strip(), "原图")
+
+    def _save_ocr_rendered_image(self):
+        if not (self._ocr_rendered_path and os.path.isfile(self._ocr_rendered_path)):
+            messagebox.showinfo("提示", "尚未生成译图，请先执行「识别并回填译图」。")
+            return
+        src_name = os.path.splitext(os.path.basename(self.ocr_img_var.get().strip() or "translated"))[0]
+        dst = filedialog.asksaveasfilename(
+            title="保存中文译图",
+            initialfile=f"{src_name}_zh.png",
+            defaultextension=".png",
+            filetypes=[("PNG 图片", "*.png"), ("JPEG 图片", "*.jpg *.jpeg"), ("WebP 图片", "*.webp")],
+        )
+        if not dst:
+            return
+        try:
+            ext = os.path.splitext(dst)[1].lower()
+            if ext in (".jpg", ".jpeg", ".webp"):
+                from PIL import Image
+
+                with Image.open(self._ocr_rendered_path) as im:
+                    if ext in (".jpg", ".jpeg"):
+                        im.convert("RGB").save(dst, format="JPEG", quality=95)
+                    else:
+                        im.save(dst, format="WEBP", quality=92)
+            else:
+                shutil.copy2(self._ocr_rendered_path, dst)
+            self._log(f"[OCR] 已保存译图: {os.path.basename(dst)}")
+        except Exception as exc:
+            messagebox.showerror("保存译图失败", str(exc))
+
+    def _copy_ocr_rendered_image(self):
+        if not (self._ocr_rendered_path and os.path.isfile(self._ocr_rendered_path)):
+            return
+        if copy_image_to_clipboard(self._ocr_rendered_path):
+            self._log("[OCR] 已复制译图到剪贴板。")
+        else:
+            messagebox.showerror("复制失败", "未能将译图写入剪贴板，请使用「保存译图」。")
+
+    def _open_ocr_image_viewer(self):
+        orig_p = self.ocr_img_var.get().strip()
+        ren_p = self._ocr_rendered_path
+        if not (ren_p and os.path.isfile(ren_p)) and not (orig_p and os.path.isfile(orig_p)):
+            return
+        win = tk.Toplevel(self.root)
+        win.title("译图对比预览")
+        style_dark_toplevel(win)
+        win.transient(self.root)
+        state = {"show_ren": bool(ren_p and os.path.isfile(ren_p)), "photo": None, "seq": 0}
+        top_bar = ttk.Frame(win, padding=(12, 8))
+        top_bar.pack(fill="x")
+        info_var = tk.StringVar(value="")
+        ttk.Label(top_bar, textvariable=info_var, style="Sub.TLabel").pack(side="left")
+        lbl = ttk.Label(win, anchor="center")
+        lbl.pack(fill="both", expand=True, padx=12, pady=(0, 12))
+
+        def _render_view():
+            target = ren_p if (state["show_ren"] and ren_p and os.path.isfile(ren_p)) else orig_p
+            if not target or not os.path.isfile(target):
+                return
+            state["seq"] += 1
+            cur_seq = state["seq"]
+            pv = os.path.join(WORK_DIR, "ocr_clips", f"_viewer_{cur_seq % 4}.png")
+            tag = "译图" if (target == ren_p) else "原图"
+            def _w():
+                return make_tk_preview_png(target, pv, max_w=960, max_h=640)
+            def _d(res):
+                if state["seq"] != cur_seq or not win.winfo_exists():
+                    return
+                if res:
+                    pv_path, ow, oh = res
+                    photo = tk.PhotoImage(file=pv_path)
+                    state["photo"] = photo
+                    lbl.configure(image=photo, text="")
+                    info_var.set(f"当前：{tag} · {ow}×{oh} px · {os.path.basename(target)}")
+            self._async(_w, None, _d, valid=lambda: not self._closing and win.winfo_exists())
+
+        def _flip():
+            if ren_p and os.path.isfile(ren_p):
+                state["show_ren"] = not state["show_ren"]
+                _render_view()
+
+        ttk.Button(top_bar, text="关闭", command=win.destroy).pack(side="right")
+        if ren_p and os.path.isfile(ren_p):
+            ttk.Button(top_bar, text="复制译图", command=self._copy_ocr_rendered_image).pack(side="right", padx=(0, 8))
+            ttk.Button(top_bar, text="保存译图", style="Primary.TButton", command=self._save_ocr_rendered_image).pack(side="right", padx=(0, 8))
+            ttk.Button(top_bar, text="切换原图/译图", command=_flip).pack(side="right", padx=(0, 8))
+        self._fit_dialog_window(win, min_w=760, min_h=520)
+        _render_view()
+
+    def _copy_ocr_translation(self):
+        txt = self.ocr_dst_text.get("1.0", "end-1c").strip()
+        if not txt:
+            return
+        self.root.clipboard_clear()
+        self.root.clipboard_append(txt)
+        self._log("[OCR] 已复制译文到剪贴板。")
+
+    def _rerender_ocr_image_from_text(self):
+        if self.is_busy:
+            return
+        img_path = self.ocr_img_var.get().strip()
+        if not img_path or not os.path.isfile(img_path):
+            messagebox.showwarning("提示", "请先选择一张原图。")
+            return
+        if not self._ocr_blocks:
+            messagebox.showwarning("提示", "当前没有文字坐标框，请先执行一次「识别并回填译图」（需 PaddleOCR-VL 1.6 或 Windows OCR）。")
+            return
+        dst_lines = self.ocr_dst_text.get("1.0", "end-1c").replace("\r\n", "\n").replace("\r", "\n").split("\n")
+        updated_blocks = []
+        for idx, blk in enumerate(self._ocr_blocks):
+            tr = dst_lines[idx].strip() if idx < len(dst_lines) else (blk.translated or blk.text)
+            updated_blocks.append(OcrTextBlock(
+                lines=list(blk.lines),
+                text=blk.text,
+                bbox=blk.bbox,
+                polygons=list(blk.polygons),
+                vertical=blk.vertical,
+                translated=tr or blk.text,
+            ))
+        inpaint_mode = self.ocr_inpaint_mode_var.get()
+        need_dl_lama = False
+        if inpaint_mode == "lama" and not is_inpaint_model_ready()[0]:
+            ans = messagebox.askyesnocancel(
+                "未检测到 LaMa 修图模型",
+                f"当前选择了无痕修图 (LaMa)，但本地尚未下载 {LAMA_MODEL_SPEC['label']}。\n\n"
+                "• 是：立即下载 LaMa 并执行无痕修图（推荐）\n"
+                "• 否：本次临时回退为轻量边缘擦除模式\n"
+                "• 取消：中止重绘",
+                default="yes",
+            )
+            if ans is None:
+                return
+            if ans:
+                need_dl_lama = True
+            else:
+                inpaint_mode = "edge"
+
+        self.cancel_event.clear()
+        self._set_busy(True, "translate")
+        self._set_progress(20.0, "正在按当前译文重绘图片…")
+
+        def _worker():
+            try:
+                if need_dl_lama:
+                    download_inpaint_model(
+                        log_cb=self._log,
+                        progress_cb=lambda frac, txt: self._set_progress(frac * 60.0, txt),
+                        cancel_event=self.cancel_event,
+                    )
+                    self.root.after(0, self._refresh_inpaint_model_status)
+                out_png = os.path.join(WORK_DIR, "ocr_clips", f"rendered_{int(time.time() * 1000)}.png")
+                ren = render_translated_image(
+                    img_path,
+                    updated_blocks,
+                    out_png,
+                    inpaint_mode=inpaint_mode,
+                    log_cb=self._log,
+                )
+                def _apply_ren():
+                    self._ocr_blocks = updated_blocks
+                    self._ocr_rendered_path = ren.output_path
+                    self._ocr_show_rendered = True
+                    self._refresh_ocr_preview_display(ren.output_path, "译图")
+                self.root.after(0, _apply_ren)
+                self._set_progress(100.0, f"重绘完成（{ren.used_mode} · {ren.font_name}）")
+            except Exception as exc:
+                self._log(f"[OCR 重绘失败] {exc}")
+                self._set_progress(-1, "译图重绘失败")
+                if not self.cancel_event.is_set():
+                    self.root.after(0, lambda err=str(exc): messagebox.showerror("译图重绘失败", err))
+            finally:
+                self._set_busy(False)
+
+        threading.Thread(target=_worker, daemon=True).start()
+
+    def _start_ocr_job(self, do_ocr: bool = True, do_translate: bool = True, do_render: bool = True):
+        if self.is_busy:
+            return
+        img_path = self.ocr_img_var.get().strip()
+        if do_ocr and (not img_path or not os.path.isfile(img_path)):
+            messagebox.showwarning("提示", "请先选择或粘贴一张截图。")
+            return
+        existing_src = self.ocr_src_text.get("1.0", "end-1c").strip()
+        if not do_ocr and do_translate and not existing_src:
+            messagebox.showwarning("提示", "OCR 原文为空，请先识别截图或手动输入原文。")
+            return
+
+        route = self.ocr_route_var.get()
+        mk = resolve_ocr_model_key(self.ocr_model_key_var.get())
+        win_lang = self.ocr_win_lang_var.get()
+        inpaint_mode = self.ocr_inpaint_mode_var.get()
+        merge_lines = bool(self.ocr_merge_lines_var.get())
+
+        if do_ocr and do_render and route == "model" and not OCR_MODEL_CATALOG[mk].get("supports_spotting"):
+            sw = messagebox.askyesno(
+                "当前模型不支持定位框",
+                f"「{mk}」仅支持纯文本识别，不输出文字坐标，无法直接把译文放回原图位置。\n\n"
+                "是否切换为首选推荐模型「PaddleOCR-VL-1.6」（原生 Spotting 定位框，支持无痕嵌字）？\n"
+                "选「否」则继续仅执行文字识别与翻译。",
+                default="yes",
+            )
+            if sw:
+                mk = "PaddleOCR-VL-1.6"
+                self.ocr_model_key_var.set(mk)
+                self.ocr_model_label_var.set(str(OCR_MODEL_CATALOG[mk]["label"]))
+                self._refresh_ocr_model_status()
+                self._persist_ocr_settings()
+            else:
+                do_render = False
+
+        if do_ocr and route == "model":
+            ready, _ = is_ocr_model_ready(mk)
+            if not ready:
+                self._start_ocr_model_download()
+                return
+
+        need_dl_lama = False
+        if do_render and inpaint_mode == "lama" and not is_inpaint_model_ready()[0]:
+            ans = messagebox.askyesnocancel(
+                "未检测到 LaMa 无痕修图模型",
+                f"当前选择了「无痕修图 (LaMa)」，但本地尚未下载 {LAMA_MODEL_SPEC['label']}。\n\n"
+                "• 是：立即下载 LaMa 并执行无痕修图嵌字（推荐）\n"
+                "• 否：本次临时回退为轻量边缘擦除模式\n"
+                "• 取消：中止任务",
+                default="yes",
+            )
+            if ans is None:
+                return
+            if ans:
+                need_dl_lama = True
+            else:
+                inpaint_mode = "edge"
+
+        cfg = load_config()
+        cfg.ocr_route = route
+        cfg.ocr_model_key = mk
+        cfg.ocr_win_lang = win_lang
+        cfg.ocr_inpaint_mode = self.ocr_inpaint_mode_var.get()
+        cfg.ocr_merge_lines = merge_lines
+        try:
+            save_config(cfg)
+        except Exception:
+            pass
+        if do_translate and cfg.api_mode != "external":
+            llama_ok, model_ok, _ = check_ready()
+            if not (llama_ok and model_ok):
+                self._return_page = self._screen
+                self._show_page(self._env_page_idx)
+                messagebox.showwarning("环境未就绪", "请先在「运行环境」部署本地翻译模型，或配置外部 API。")
+                return
+
+        self.cancel_event.clear()
+        self._set_busy(True, "translate")
+        self._set_progress(10.0, "正在识别截图文字…" if do_ocr else "正在翻译原文…")
+
+        def _worker():
+            try:
+                cur_text = existing_src
+                src_lang = "auto"
+                cur_blocks: list[OcrTextBlock] = list(self._ocr_blocks)
+                if do_ocr:
+                    if route == "model":
+                        res = run_model_ocr(
+                            img_path,
+                            cfg,
+                            model_key=mk,
+                            log_cb=self._log,
+                            cancel_event=self.cancel_event,
+                            detect_boxes=do_render,
+                            merge_lines=merge_lines,
+                        )
+                    else:
+                        res = run_windows_ocr(
+                            img_path,
+                            lang_tag=win_lang,
+                            log_cb=self._log,
+                            merge_lines=merge_lines,
+                        )
+                    cur_text = res.text
+                    cur_blocks = list(res.blocks)
+                    src_lang = res.language if res.language != "auto" else win_lang_code_from_tag(win_lang) if route == "windows" else "auto"
+                    def _fill_src(t=cur_text, bs=cur_blocks):
+                        self._ocr_blocks = list(bs)
+                        self.ocr_src_text.delete("1.0", "end")
+                        self.ocr_src_text.insert("1.0", t)
+                    self.root.after(0, _fill_src)
+                    if not cur_text.strip():
+                        self._set_progress(100.0, "未在截图中识别到文字")
+                        return
+                elif route == "windows":
+                    src_lang = win_lang_code_from_tag(win_lang)
+
+                if do_translate and not self.cancel_event.is_set():
+                    self._set_progress(45.0, "正在调用本地模型翻译…")
+                    if do_ocr and cur_blocks:
+                        cur_blocks, zh_text, model_lbl = translate_ocr_blocks(
+                            cur_blocks,
+                            cfg,
+                            source_lang=src_lang,
+                            log_cb=self._log,
+                            cancel_event=self.cancel_event,
+                        )
+                    else:
+                        zh_text, model_lbl = translate_ocr_text(
+                            cur_text,
+                            cfg,
+                            source_lang=src_lang,
+                            log_cb=self._log,
+                            cancel_event=self.cancel_event,
+                        )
+                    def _fill_dst(t=zh_text, bs=cur_blocks):
+                        if do_ocr:
+                            self._ocr_blocks = list(bs)
+                        self.ocr_dst_text.delete("1.0", "end")
+                        self.ocr_dst_text.insert("1.0", t)
+                    self.root.after(0, _fill_dst)
+                    self._log(f"[OCR:完成] 已完成翻译（{model_lbl}）。")
+
+                    if do_render and not self.cancel_event.is_set():
+                        if not cur_blocks:
+                            self._log("[回填渲染] 当前识别结果未返回文字坐标框，已跳过图片回填。")
+                            self._set_progress(100.0, f"翻译完成（未检测到坐标框 · {model_lbl}）")
+                        else:
+                            if need_dl_lama:
+                                self._set_progress(68.0, "正在下载 LaMa 无痕修图模型…")
+                                download_inpaint_model(
+                                    log_cb=self._log,
+                                    progress_cb=lambda frac, txt: self._set_progress(68.0 + frac * 18.0, txt),
+                                    cancel_event=self.cancel_event,
+                                )
+                                self.root.after(0, self._refresh_inpaint_model_status)
+                            self._set_progress(88.0, "正在执行无痕修图与系统字体嵌字…")
+                            out_png = os.path.join(WORK_DIR, "ocr_clips", f"rendered_{int(time.time() * 1000)}.png")
+                            ren = render_translated_image(
+                                img_path,
+                                cur_blocks,
+                                out_png,
+                                inpaint_mode=inpaint_mode,
+                                log_cb=self._log,
+                            )
+                            def _show_ren():
+                                self._ocr_rendered_path = ren.output_path
+                                self._ocr_show_rendered = True
+                                self._refresh_ocr_preview_display(ren.output_path, "译图")
+                            self.root.after(0, _show_ren)
+                            self._set_progress(100.0, f"译图回填完成（{ren.used_mode} · {ren.font_name}）")
+                    else:
+                        self._set_progress(100.0, f"截图识别与翻译完成（{model_lbl}）")
+                else:
+                    self._set_progress(100.0, "OCR 识别完成")
+            except WindowsOcrLanguageMissingError as miss:
+                self._log(f"[OCR:Windows] 缺少离线语言包: {miss.lang_tag}")
+                self._set_progress(-1, f"缺少 Windows 离线 OCR 语言包: {miss.lang_tag}")
+                self.root.after(0, self._show_win_ocr_guide)
+            except Exception as exc:
+                self._log(f"[OCR 失败] {exc}")
+                self._set_progress(-1, "OCR 任务已取消或失败")
+                if not self.cancel_event.is_set():
+                    self.root.after(0, lambda err=str(exc): messagebox.showerror("截图识别失败", err))
+            finally:
+                self._set_busy(False)
+
+        threading.Thread(target=_worker, daemon=True).start()
 
     def _request_cancel(self):
         if getattr(self, "_mode", "") == "apk":

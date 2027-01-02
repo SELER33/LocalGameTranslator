@@ -45,9 +45,11 @@ class TestBuildExeOptimizations(unittest.TestCase):
         self.assertIn("--jobs=20", cmd_rel)
         self.assertIn("--lto=no", cmd_rel)
         self.assertIn(
-            "--nofollow-import-to=numpy.testing,numpy.f2py,numpy.ma,numpy.polynomial,pytest,unittest",
+            f"--nofollow-import-to={build_exe.NOFOLLOW_IMPORTS}",
             cmd_rel,
         )
+        for mod_name in ("numpy.testing", "numpy.f2py", "numpy.ma", "numpy.polynomial", "pytest", "unittest", "sympy", "mpmath"):
+            self.assertIn(mod_name, build_exe.NOFOLLOW_IMPORTS)
         self.assertNotIn("--onefile-no-compression", cmd_rel)
         self.assertIn("--onefile-no-compression", cmd_fast)
 

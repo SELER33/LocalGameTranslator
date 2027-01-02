@@ -95,6 +95,11 @@ class AppConfig:
     snapshot_every: int = 10000
     kv_budget_ratio: float = 0.90
     vram_watchdog_min_free_mb: int = 384
+    ocr_route: str = "model"
+    ocr_model_key: str = "PaddleOCR-VL-1.6"
+    ocr_win_lang: str = "ja-JP"
+    ocr_inpaint_mode: str = "lama"
+    ocr_merge_lines: bool = True
     server_host: str = "127.0.0.1"
     server_port: int = 0
     extra: Dict[str, Any] = field(default_factory=dict)

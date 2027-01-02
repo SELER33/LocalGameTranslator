@@ -14,7 +14,7 @@ import time
 
 ROOT = os.path.dirname(os.path.abspath(__file__))
 SRC_DIR = os.path.join(ROOT, "30_src")
-NOFOLLOW_IMPORTS = "numpy.testing,numpy.f2py,numpy.ma,numpy.polynomial,pytest,unittest"
+NOFOLLOW_IMPORTS = "numpy.testing,numpy.f2py,numpy.ma,numpy.polynomial,pytest,unittest,sympy,mpmath,onnxruntime.tools,onnxruntime.quantization,onnxruntime.transformers,onnxruntime.training,PIL.ImageQt,PIL.ImageShow,PIL.PyAccess"
 
 
 def load_default_version(src_dir: str = SRC_DIR) -> str:

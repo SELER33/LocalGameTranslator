@@ -9,10 +9,15 @@ nuitka-crash-report.xml
 10_model/*.gguf
 10_model/*.bin
 10_model/*.safetensors
+10_model/**/*.gguf
+10_model/**/*.onnx
+10_model/ocr/
+10_model/inpaint/
 
 # User game data, checkpoints, outputs, logs & local handoff/backups
 00_input/*.json
 40_work/*.jsonl
+40_work/ocr_clips/
 50_output/*
 60_logs/*
 HANDOFF.md

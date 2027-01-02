@@ -1,9 +1,3 @@
-- 新增 **「05 图片识别」双路线本地截图 OCR 与译图反向回填模块**（`30_src/image_ocr.py`、`30_src/image_inpaint.py`、`30_src/gui.py`、`30_src/config.py`）：
-  - 路线一（推荐）：复用现有 `llama-server.exe (--mmproj)` 本地推理，首选模型为 **PaddleOCR-VL-1.6（`PaddlePaddle/PaddleOCR-VL-1.6-GGUF`，0.9B，Apache-2.0，1.69 GB）**，支持 `--special` 原生 `"Spotting:"` 四点定位坐标输出；保留 **GLM-OCR Q8_0（MIT，1.34 GB）** 作为纯文本识别备选；模型均通过 33Turbo + SHA-256 校验按需下载至 `10_model/ocr/`，与翻译模型完全隔离。
-  - 路线二：调用 Windows 系统离线 OCR（WinRT `Windows.Media.Ocr`），前置询问识别语言并引导安装对应系统语言包，同步提取词级 `BoundingRect` 像素坐标。
-- 新增 **多行合并与语序保持 + 无痕修图与系统默认字体嵌字渲染**（`30_src/image_ocr.py`、`30_src/image_inpaint.py`、`requirements.txt`、`build_exe.py`）：
-  - 基于几何规则自动完成同行碎片合并、横排段落与日文竖排分列聚类，保持自然阅读语序并消除英文断词连字符与中日文多余空格，按块调用本地模型与术语表翻译。
-  - 接入 OpenCV 官方 **LaMa ONNX 无痕修图模型**（`inpainting_lama_2025jan.onnx`，88.3 MB，Apache-2.0，SHA-256 固定，按需下载至 `10_model/inpaint/`），采用局部带上下文裁剪推理与羽化掩码回贴，仅修改文字区域、完整保留非文字原图与 **RGBA 透明通道**，并提供轻量边缘擦除与半透明字幕底条回退模式。
-  - 引入 **Pillow** 轻量化升级：加速截图预览与剪贴板导入（原生支持 WebP/PNG/JPG/BMP 与 EXIF 自动纠偏），使用 Windows 系统默认字体（微软雅黑等）自动二分拟合字号、对比色与描边回填译文，支持原图/译图对比、查看大图、按编辑后译文重绘、保存与复制译图。
-- 修复 **Windows 拖入文件/图片偶发 `0xc0000409` 闪退及异步回调失效问题**（`30_src/gui.py`）：重构 `_install_drop` Win32 窗口子类化回调，禁止在回调内直接重入 Tkinter，改为纯 Python 线程安全队列 + 主线程轮询消费，补齐 64 位 `ctypes.WinDLL` 签名并在 `WM_NCDESTROY` 时安全卸载钩子；同步修复 `_async` 在 `valid=None` 时的回调丢弃与预览槽位竞态。
-- 测试与构建优化（`tests/test_image_ocr.py`、`tests/test_build_exe.py`、`build_exe.py`）：在 Nuitka 构建中排除 `sympy`/`mpmath`/`onnxruntime.tools` 等非运行时依赖以保持单文件精简；补齐 Spotting 坐标解析、多行合并、LaMa 局部裁剪修复、Pillow 系统字体/RGBA 渲染及实机 `WM_DROPFILES` 回归测试（共 `214` 项离线单元测试全部通过）。
+- 升级内置静默下载引擎至 **33Turbo v1.7.0 (STB)**（`30_src/turbo_dl.py`、`README.md`、`build_exe.py`）：更新官方固定 SHA-256 白名单并补充 `gh-proxy.org` 镜像源，支持 v1.7.0 动态自适应并发、不支持 Range 站点的断线自动重试与 Windows 大文件提前磁盘同步。
+- 对齐 v1.7.0 镜像与校验参数契约（`30_src/turbo_dl.py`、`30_src/image_ocr.py`）：提供 64 位 `--sha256` 时启用最多 8 镜像并联分片校验下载，无哈希时自动改走单源顺序回退；新增 URL 去重、可选 `--no-proxy` 透传、`完成！保存至:` 进度里程碑识别及尾部 `下载失败:` 日志摘录；OCR 与修图模型下载线程提升至 `32`。
+- 补齐无哈希禁用 `--mirror` 顺序回退、`--no-proxy` / URL 去重 / 错误日志摘录与完成行解析回归测试（共 `217` 项离线单元测试全部通过）。

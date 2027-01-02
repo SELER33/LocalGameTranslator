@@ -81,7 +81,7 @@ def build_nuitka_cmd(
         "--enable-plugin=tk-inter",
         "--include-package=gt_core",
         "--include-package-data=py3langid",
-        "--onefile-tempdir-spec={PROGRAM_DIR}/20_env/app_cache/{VERSION}-desktop-turbo161-ui3",
+        "--onefile-tempdir-spec={PROGRAM_DIR}/20_env/app_cache/{VERSION}-desktop-turbo170-ui3",
         "--onefile-cache-mode=cached",
         "--company-name=LocalGameTranslator",
         "--product-name=LocalGameTranslator",

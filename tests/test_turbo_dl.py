@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""33Turbo v1.6.1 静默多连接下载调度与安全边界单元测试。"""
+"""33Turbo v1.7.0 (STB) 静默多连接下载调度与安全边界单元测试。"""
 from __future__ import annotations
 
 import hashlib
@@ -77,9 +77,9 @@ class TestTurboDlIntegration(unittest.TestCase):
         shutil.rmtree(self.tmp, ignore_errors=True)
 
     def test_turbo_version_and_sha256_pinned(self):
-        self.assertEqual(turbo_dl.TURBO_VERSION, "v1.6.1")
-        self.assertEqual(turbo_dl.TURBO_EXPECTED_SHA256, "8ac376843e25be2313c67e96e71aac89cc84793e13c72cdbf3cdd310d746267c")
-        self.assertTrue(all("/v1.6.1/" in u for u in turbo_dl.TURBO_DOWNLOAD_URLS))
+        self.assertEqual(turbo_dl.TURBO_VERSION, "v1.7.0")
+        self.assertEqual(turbo_dl.TURBO_EXPECTED_SHA256, "fc027fb11cdfd7387226efd562211fc44eef5f72384aa597ca093f93f3a338c1")
+        self.assertTrue(all("/v1.7.0/" in u for u in turbo_dl.TURBO_DOWNLOAD_URLS))
 
     def test_bad_path_and_cache_preserved(self):
         with open(self.fake_exe, "wb") as f:
@@ -115,6 +115,68 @@ class TestTurboDlIntegration(unittest.TestCase):
         self.assertEqual(r2[0], 0.99)
 
         self.assertIsNone(turbo_dl.parse_33turbo_progress("[  ?.?%] 0 B / ?", "model.gguf"))
+
+    def test_parse_33turbo_progress_completion_line(self):
+        r3 = turbo_dl.parse_33turbo_progress("完成！保存至: D:\\demo.bin", "demo.bin")
+        self.assertIsNotNone(r3)
+        self.assertGreaterEqual(r3[0], 0.99)
+        self.assertIn("写入与磁盘同步完成", r3[1])
+
+    def test_mirror_flag_omitted_without_sha256_and_sequential_fallback(self):
+        dest = os.path.join(self.tmp, "nomirror.bin")
+        cmds = []
+
+        def _fake_popen(cmd, **kwargs):
+            cmds.append(list(cmd))
+            if len(cmds) == 1:
+                return _FakeProc("下载失败: 连接重置\n".encode("utf-8"), rc=1)
+            def _writer():
+                with open(cmd[cmd.index("-o") + 1], "wb") as wf:
+                    wf.write(b"OK_NO_SHA")
+            return _FakeProc("完成！保存至: demo\n".encode("utf-8"), rc=0, write_file=_writer)
+
+        with mock.patch.object(subprocess, "Popen", side_effect=_fake_popen):
+            ok = turbo_dl.download_with_33turbo(
+                ["https://m1.example/f.bin", "https://m2.example/f.bin"],
+                dest,
+                expected_sha256=None,
+                turbo_exe_override=self.fake_exe,
+            )
+        self.assertTrue(ok)
+        self.assertEqual(len(cmds), 2)
+        for cmd in cmds:
+            self.assertNotIn("--mirror", cmd)
+            self.assertNotIn("--sha256", cmd)
+        self.assertEqual(cmds[0][2], "https://m1.example/f.bin")
+        self.assertEqual(cmds[1][2], "https://m2.example/f.bin")
+        with open(dest, "rb") as f:
+            self.assertEqual(f.read(), b"OK_NO_SHA")
+
+    def test_no_proxy_flag_forwarded_and_error_detail_logged(self):
+        dest = os.path.join(self.tmp, "err.bin")
+        captured = []
+        logs = []
+        sha = hashlib.sha256(b"payload").hexdigest()
+
+        def _fake_popen(cmd, **kwargs):
+            captured.append(list(cmd))
+            return _FakeProc("下载失败: HTTP 503 Service Unavailable\n".encode("utf-8"), rc=1)
+
+        with mock.patch.object(subprocess, "Popen", side_effect=_fake_popen):
+            ok = turbo_dl.download_with_33turbo(
+                ["https://a.example/f.bin", "https://a.example/f.bin", "https://b.example/f.bin"],
+                dest,
+                expected_sha256=sha,
+                turbo_exe_override=self.fake_exe,
+                no_proxy=True,
+                log_cb=logs.append,
+            )
+        self.assertFalse(ok)
+        cmd = captured[0]
+        self.assertIn("--no-proxy", cmd)
+        # 重复 URL 已去重，仅保留 1 个 --mirror
+        self.assertEqual(cmd.count("--mirror"), 1)
+        self.assertTrue(any("HTTP 503 Service Unavailable" in ln for ln in logs))
 
     def test_download_with_33turbo_silent_cli_progress_and_double_sha256(self):
         payload = b"hello-33turbo-verified-payload"

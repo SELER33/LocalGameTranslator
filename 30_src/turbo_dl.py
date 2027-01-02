@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""33Turbo v1.6.1 静默多连接下载调度模块（无黑窗 / 不写注册表 / 不驻留后台 / SHA-256 双重校验 / 无感回退）。"""
+"""33Turbo v1.7.0 (STB) 静默多连接下载调度模块（无黑窗 / 不写注册表 / 不驻留后台 / 多镜像并联分片 / SHA-256 双重校验 / 无感回退）。"""
 from __future__ import annotations
 
 import hashlib
@@ -19,14 +19,15 @@ import httpx
 from .config import ROOT
 
 STALL_SECONDS = 180.0
-TURBO_VERSION = "v1.6.1"
+TURBO_VERSION = "v1.7.0"
 TURBO_EXE_NAME = "33Turbo.exe"
-TURBO_EXPECTED_SHA256 = "8ac376843e25be2313c67e96e71aac89cc84793e13c72cdbf3cdd310d746267c"
+TURBO_EXPECTED_SHA256 = "fc027fb11cdfd7387226efd562211fc44eef5f72384aa597ca093f93f3a338c1"
 TURBO_TOOLS_DIR = os.path.join(ROOT, "20_env", "tools")
 
 TURBO_DOWNLOAD_URLS: Tuple[str, ...] = (
     f"https://github.com/SELER33/33Turbo/releases/download/{TURBO_VERSION}/{TURBO_EXE_NAME}",
     f"https://ghfast.top/https://github.com/SELER33/33Turbo/releases/download/{TURBO_VERSION}/{TURBO_EXE_NAME}",
+    f"https://gh-proxy.org/https://github.com/SELER33/33Turbo/releases/download/{TURBO_VERSION}/{TURBO_EXE_NAME}",
     f"https://gh-proxy.com/https://github.com/SELER33/33Turbo/releases/download/{TURBO_VERSION}/{TURBO_EXE_NAME}",
 )
 
@@ -64,6 +65,8 @@ def parse_33turbo_progress(segment: str, display_name: str) -> Optional[Tuple[fl
         return None
     if "SHA-256 OK" in s:
         return 0.99, f"[33Turbo] {display_name} SHA-256 校验通过"
+    if "完成！保存至:" in s:
+        return 0.995, f"[33Turbo] {display_name} 写入与磁盘同步完成"
     m = _PROGRESS_RE.search(s)
     if m:
         pct = max(0.0, min(100.0, float(m.group(1))))
@@ -108,7 +111,7 @@ def ensure_33turbo_exe(
     dest = os.path.join(tdir, TURBO_EXE_NAME)
     part = dest + "." + uuid.uuid4().hex + ".part"
 
-    headers = {"User-Agent": "LocalGameTranslator/2.1"}
+    headers = {"User-Agent": "LocalGameTranslator/2.6"}
     for url in TURBO_DOWNLOAD_URLS:
         if cancel_event and cancel_event.is_set():
             raise RuntimeError("用户取消下载")
@@ -173,10 +176,28 @@ def download_with_33turbo(
     log_cb: Optional[Callable[[str], None]] = None,
     progress_cb: Optional[Callable[[float, str], None]] = None,
     cancel_event: Optional[threading.Event] = None,
+    no_proxy: bool = False,
 ) -> bool:
-    clean_urls = [u.strip() for u in urls if isinstance(u, str) and u.strip()]
+    clean_urls: List[str] = []
+    seen = set()
+    for u in urls:
+        if isinstance(u, str):
+            s = u.strip()
+            if s and s not in seen:
+                seen.add(s)
+                clean_urls.append(s)
     if not clean_urls:
         return False
+
+    norm_sha: Optional[str] = None
+    if expected_sha256 is not None:
+        cand_sha = str(expected_sha256).strip().lower()
+        if cand_sha:
+            if not re.fullmatch(r"[0-9a-f]{64}", cand_sha):
+                if log_cb:
+                    log_cb("[33Turbo] 期望的 SHA-256 格式无效（需 64 位十六进制），回退内置下载器。")
+                return False
+            norm_sha = cand_sha
 
     turbo_exe = turbo_exe_override or ensure_33turbo_exe(
         tools_dir=tools_dir,
@@ -199,8 +220,31 @@ def download_with_33turbo(
         with tempfile.TemporaryDirectory(prefix=".lgt-", dir=os.path.dirname(dest_abs),
                                          ignore_cleanup_errors=True) as tmp:
             staged = os.path.join(tmp, fname)
-            if not _run_get(turbo_exe, clean_urls, staged, expected_sha256, threads,
-                            log_cb, progress_cb, cancel_event):
+            if norm_sha:
+                ok = _run_get(
+                    turbo_exe, clean_urls, staged, norm_sha, threads,
+                    log_cb, progress_cb, cancel_event, no_proxy=no_proxy,
+                )
+            else:
+                # 33Turbo v1.7.0 要求 --mirror 必须同时提供 --sha256；无哈希时逐源顺序尝试
+                ok = False
+                for idx, single_url in enumerate(clean_urls):
+                    if cancel_event and cancel_event.is_set():
+                        raise RuntimeError("用户取消下载")
+                    if os.path.exists(staged):
+                        try:
+                            os.remove(staged)
+                        except OSError:
+                            pass
+                    if _run_get(
+                        turbo_exe, [single_url], staged, None, threads,
+                        log_cb, progress_cb, cancel_event, no_proxy=no_proxy,
+                    ):
+                        ok = True
+                        break
+                    if idx + 1 < len(clean_urls) and log_cb:
+                        log_cb("[33Turbo] 当前源未交付有效文件，切换下一个候选源...")
+            if not ok:
                 return False
             if cancel_event and cancel_event.is_set():
                 raise RuntimeError("用户取消下载")
@@ -212,23 +256,26 @@ def download_with_33turbo(
     if progress_cb:
         progress_cb(1.0, f"[33Turbo] {fname} 下载完成")
     if log_cb:
-        log_cb(f"[33Turbo 完成] {fname}" + ("，SHA-256 已复核" if expected_sha256 else ""))
+        log_cb(f"[33Turbo 完成] {fname}" + ("，SHA-256 已复核" if norm_sha else ""))
     return True
 
 
 def _run_get(turbo_exe, clean_urls, dest_abs, expected_sha256, threads,
-             log_cb, progress_cb, cancel_event):
+             log_cb, progress_cb, cancel_event, no_proxy=False):
     fname = os.path.basename(dest_abs)
     cmd: List[str] = [turbo_exe, "get", clean_urls[0]]
-    for mirror_url in clean_urls[1:9]:
-        cmd.extend(["--mirror", mirror_url])
     if expected_sha256:
+        for mirror_url in clean_urls[1:9]:
+            cmd.extend(["--mirror", mirror_url])
         cmd.extend(["--sha256", expected_sha256.lower()])
+    if no_proxy:
+        cmd.append("--no-proxy")
     cmd.extend(["-o", dest_abs, "-t", str(max(1, min(64, int(threads))))])
 
     if log_cb:
+        mirror_cnt = min(len(clean_urls), 9) if expected_sha256 else 1
         log_cb(
-            f"[33Turbo] 启动静默加速下载 {fname}（线程={threads}，镜像数={min(len(clean_urls), 9)}，无黑窗/无常驻）..."
+            f"[33Turbo] 启动静默加速下载 {fname}（线程={threads}，镜像数={mirror_cnt}，无黑窗/无常驻）..."
         )
     if progress_cb:
         progress_cb(0.01, f"[33Turbo] 正在连接最快镜像下载 {fname}...")
@@ -251,6 +298,22 @@ def _run_get(turbo_exe, clean_urls, dest_abs, expected_sha256, threads,
     last_change = [time.monotonic()]
     last_sample = [None]
 
+    def _note_line(seg: str):
+        tail_lines.append(seg)
+        if len(tail_lines) > 20:
+            del tail_lines[:-20]
+        parsed = parse_33turbo_progress(seg, fname)
+        sample = seg.split("|", 1)[0].strip()
+        is_milestone = ("SHA-256 OK" in seg) or ("完成！保存至:" in seg)
+        if is_milestone or ((parsed or "%" in sample) and sample != last_sample[0]):
+            last_sample[0] = sample
+            last_change[0] = time.monotonic()
+        if parsed and progress_cb:
+            now = time.time()
+            if now - last_emit[0] >= 0.15 or parsed[0] >= 0.99:
+                last_emit[0] = now
+                progress_cb(min(0.995, parsed[0]), parsed[1])
+
     def _reader():
         assert proc.stdout is not None
         buf = bytearray()
@@ -270,30 +333,11 @@ def _run_get(turbo_exe, clean_urls, dest_abs, expected_sha256, threads,
                 del buf[: cut + 1]
                 if not seg:
                     continue
-                tail_lines.append(seg)
-                if len(tail_lines) > 20:
-                    del tail_lines[:-20]
-                parsed = parse_33turbo_progress(seg, fname)
-                sample = seg.split("|", 1)[0].strip()
-                if (parsed or "%" in sample) and sample != last_sample[0]:
-                    last_sample[0] = sample
-                    last_change[0] = time.monotonic()
-                if parsed and progress_cb:
-                    now = time.time()
-                    if now - last_emit[0] >= 0.15 or parsed[0] >= 0.99:
-                        last_emit[0] = now
-                        progress_cb(min(0.99, parsed[0]), parsed[1])
+                _note_line(seg)
         if buf:
             seg = bytes(buf).decode("utf-8", errors="replace").strip()
             if seg:
-                tail_lines.append(seg)
-                parsed = parse_33turbo_progress(seg, fname)
-                sample = seg.split("|", 1)[0].strip()
-                if (parsed or "%" in sample) and sample != last_sample[0]:
-                    last_sample[0] = sample
-                    last_change[0] = time.monotonic()
-                if parsed and progress_cb:
-                    progress_cb(min(0.99, parsed[0]), parsed[1])
+                _note_line(seg)
 
     th = threading.Thread(target=_reader, daemon=True)
     th.start()
@@ -325,7 +369,12 @@ def _run_get(turbo_exe, clean_urls, dest_abs, expected_sha256, threads,
     rc = proc.returncode
     if rc != 0 or not os.path.isfile(dest_abs) or os.path.getsize(dest_abs) == 0:
         if log_cb:
-            log_cb(f"[33Turbo] 未交付有效文件（退出码 {rc}），回退内置下载器。")
+            detail = ""
+            for ln in reversed(tail_lines):
+                if "下载失败:" in ln:
+                    detail = f" · {ln[:160]}"
+                    break
+            log_cb(f"[33Turbo] 未交付有效文件（退出码 {rc}{detail}），回退内置下载器。")
         return False
     if expected_sha256 and _sha256_file(dest_abs) != expected_sha256.lower():
         if log_cb:

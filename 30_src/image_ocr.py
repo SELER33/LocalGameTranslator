@@ -273,7 +273,7 @@ def _download_single_verified_file(
             urls,
             dest,
             expected_sha256=expected,
-            threads=16,
+            threads=32,
             log_cb=log_cb,
             progress_cb=progress_cb,
             cancel_event=cancel_event,
